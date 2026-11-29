@@ -49,6 +49,8 @@ struct GLShader
     GLBinding bindings[ShaderDesc::kMaxBindings];
 };
 
+const std::uint32_t kMaxMipViews = 16;
+
 struct GLTexture
 {
     GLuint id = 0;
@@ -61,6 +63,8 @@ struct GLTexture
     std::uint32_t samples = 1;
     TextureFormat format = TextureFormat::RGBA8;
     std::uint32_t usage = 0;
+    GLuint mipViews[kMaxMipViews] = {};
+    mutable bool mipRestricted = false;
 };
 
 struct GLAttachment
@@ -774,7 +778,11 @@ public:
         {
             if (texture.samples > 1) glDeleteRenderbuffers(1, &texture.id);
             else
+            {
+                for (GLuint view: texture.mipViews)
+                    if (view) glDeleteTextures(1, &view);
                 glDeleteTextures(1, &texture.id);
+            }
         }
         for (GLSampler& sampler: samplers_) glDeleteSamplers(1, &sampler.id);
         if (copyFramebuffers_[0]) glDeleteFramebuffers(2, copyFramebuffers_);
@@ -1631,6 +1639,12 @@ public:
         if (texture->samples > 1) glDeleteRenderbuffers(1, &texture->id);
         else
         {
+            for (GLuint view: texture->mipViews)
+            {
+                if (!view) continue;
+                glDeleteTextures(1, &view);
+                state_.textureDeleted(view);
+            }
             glDeleteTextures(1, &texture->id);
             state_.textureDeleted(texture->id);
         }
@@ -1928,7 +1942,36 @@ public:
             log("bindTexture: invalid texture handle, sampler handle or slot");
             return;
         }
+        restoreMipRange(*texture);
         state_.bindTexture(slot, texture->target, texture->id);
+        state_.bindSampler(slot, sampler->id);
+    }
+
+    void bindTextureMip(std::uint32_t slot, TextureHandle textureHandle, std::uint32_t mip,
+            SamplerHandle samplerHandle) override
+    {
+        GLTexture* texture = textures_.get(handleCast<TextureSlot>(textureHandle));
+        const GLSampler* sampler = samplers_.get(handleCast<SamplerSlot>(samplerHandle));
+        if (!texture || !sampler || texture->samples > 1 || isDepthFormat(texture->format) ||
+                mip >= texture->mipLevels || mip >= kMaxMipViews ||
+                slot >= GLState::kMaxTextureUnits)
+        {
+            log("bindTextureMip: invalid texture handle, mip, sampler handle or slot");
+            return;
+        }
+#ifdef PRISMA_GLES
+        state_.bindTexture(slot, texture->target, texture->id);
+        state_.activeTexture(slot);
+        glTexParameteri(texture->target, GL_TEXTURE_BASE_LEVEL, static_cast<GLint>(mip));
+        glTexParameteri(texture->target, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(mip));
+        if (!texture->mipRestricted)
+        {
+            texture->mipRestricted = true;
+            restrictedTextures_.push_back(textureHandle);
+        }
+#else
+        state_.bindTexture(slot, texture->target, mipView(*texture, mip));
+#endif
         state_.bindSampler(slot, sampler->id);
     }
 
@@ -2154,7 +2197,11 @@ public:
         glMemoryBarrier(GL_ALL_BARRIER_BITS);
     }
 
-    void endComputePass() override { computeActive_ = false; }
+    void endComputePass() override
+    {
+        computeActive_ = false;
+        restoreMipRanges();
+    }
 
     void endRenderPass() override
     {
@@ -2165,6 +2212,7 @@ public:
             endQuery(openOcclusion_);
         }
         passActive_ = false;
+        restoreMipRanges();
         if (storageUsedInPass_ && caps_.compute) glMemoryBarrier(GL_ALL_BARRIER_BITS);
         storageUsedInPass_ = false;
         if (passOffscreen_) resolvePass();
@@ -2945,8 +2993,44 @@ private:
         buffer->updatedFrame = frameNumber_;
     }
 
+#ifndef PRISMA_GLES
+    GLuint mipView(GLTexture& texture, std::uint32_t mip)
+    {
+        if (texture.mipViews[mip]) return texture.mipViews[mip];
+        const std::uint32_t layers =
+                texture.type == TextureType::Texture3D ? 1 : layerCount(texture, 0);
+        glGenTextures(1, &texture.mipViews[mip]);
+        glTextureView(texture.mipViews[mip], texture.target, texture.id,
+                toGLFormat(texture.format).internal, mip, 1, 0, layers);
+        return texture.mipViews[mip];
+    }
+#endif
+
+    void restoreMipRange(const GLTexture& texture)
+    {
+        if (!texture.mipRestricted) return;
+        texture.mipRestricted = false;
+        state_.bindTexture(0, texture.target, texture.id);
+        state_.activeTexture(0);
+        glTexParameteri(texture.target, GL_TEXTURE_BASE_LEVEL, 0);
+        glTexParameteri(texture.target, GL_TEXTURE_MAX_LEVEL,
+                static_cast<GLint>(texture.mipLevels - 1));
+    }
+
+    void restoreMipRanges()
+    {
+        for (std::size_t i = 0; i < restrictedTextures_.size(); ++i)
+        {
+            const GLTexture* texture =
+                    textures_.get(handleCast<TextureSlot>(restrictedTextures_[i]));
+            if (texture) restoreMipRange(*texture);
+        }
+        restrictedTextures_.clear();
+    }
+
     void bindForEdit(const GLTexture& texture)
     {
+        restoreMipRange(texture);
         state_.bindTexture(0, texture.target, texture.id);
         state_.activeTexture(0);
     }
@@ -3210,6 +3294,7 @@ private:
     bool occlusionActive_ = false;
     QueryHandle openOcclusion_;
     ct::Vector<GLFramebuffer> framebuffers_;
+    ct::Vector<TextureHandle> restrictedTextures_;
     GLuint colorResolves_[RenderPassDesc::kMaxColorTargets] = {};
     GLuint copyFramebuffers_[2] = { 0, 0 };
     bool computeActive_ = false;

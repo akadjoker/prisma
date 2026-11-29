@@ -101,6 +101,7 @@ public:
     void bindIndexBuffer(BufferHandle) override {}
     void bindUniformBuffer(std::uint32_t, BufferHandle, std::uint32_t, std::uint32_t) override {}
     void bindTexture(std::uint32_t, TextureHandle, SamplerHandle) override {}
+    void bindTextureMip(std::uint32_t, TextureHandle, std::uint32_t, SamplerHandle) override {}
     void draw(std::uint32_t, std::uint32_t, std::uint32_t) override {}
     void drawIndexed(std::uint32_t, std::uint32_t, std::uint32_t) override {}
     void drawIndirect(BufferHandle, std::uint32_t, std::uint32_t, std::uint32_t) override {}

@@ -93,6 +93,10 @@ public:
     virtual void bindUniformBuffer(std::uint32_t slot, BufferHandle handle, std::uint32_t offset,
             std::uint32_t size) = 0;
     virtual void bindTexture(std::uint32_t slot, TextureHandle texture, SamplerHandle sampler) = 0;
+    // Binds one mip level of a texture as a texture of that single level: the shader reads it as
+    // level 0, so a compute pass can write another level of the same texture.
+    virtual void bindTextureMip(std::uint32_t slot, TextureHandle texture, std::uint32_t mip,
+            SamplerHandle sampler) = 0;
     virtual void draw(std::uint32_t vertexCount, std::uint32_t firstVertex,
             std::uint32_t instanceCount = 1) = 0;
     virtual void drawIndexed(std::uint32_t indexCount, std::uint32_t firstIndex,

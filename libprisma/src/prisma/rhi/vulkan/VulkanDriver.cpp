@@ -211,10 +211,13 @@ struct VulkanSampler
     VkSampler sampler = VK_NULL_HANDLE;
 };
 
+const std::uint32_t kAllMips = 0xFFFFFFFFu;
+
 struct TextureSlot
 {
     TextureHandle texture;
     SamplerHandle sampler;
+    std::uint32_t mip = kAllMips;
 };
 
 const std::uint32_t kQuerySlots = 4;
@@ -2296,6 +2299,25 @@ public:
         }
         textureBindings_[slot].texture = texture;
         textureBindings_[slot].sampler = sampler;
+        textureBindings_[slot].mip = kAllMips;
+        textureDirty_ = true;
+    }
+
+    void bindTextureMip(std::uint32_t slot, TextureHandle texture, std::uint32_t mip,
+            SamplerHandle sampler) override
+    {
+        const VulkanTexture* bound = textures_.get(handleCast<TextureSlotHandle>(texture));
+        if (slot >= kMaxTextureSlots || !bound || bound->samples > 1 ||
+                isDepthFormat(bound->format) || mip >= bound->mipLevels ||
+                mip >= VulkanTexture::kMaxMipViews ||
+                !samplers_.contains(handleCast<SamplerSlotHandle>(sampler)))
+        {
+            log("bindTextureMip: invalid texture handle, mip, sampler handle or slot");
+            return;
+        }
+        textureBindings_[slot].texture = texture;
+        textureBindings_[slot].sampler = sampler;
+        textureBindings_[slot].mip = mip;
         textureDirty_ = true;
     }
 
@@ -3569,8 +3591,7 @@ private:
         for (std::uint32_t i = 0; i < pipeline.textureCount; ++i)
         {
             const TextureSlot& binding = textureBindings_[pipeline.textureSlots[i]];
-            const VulkanTexture* texture =
-                    textures_.get(handleCast<TextureSlotHandle>(binding.texture));
+            VulkanTexture* texture = textures_.get(handleCast<TextureSlotHandle>(binding.texture));
             const VulkanSampler* sampler =
                     samplers_.get(handleCast<SamplerSlotHandle>(binding.sampler));
             if (!texture || !sampler)
@@ -3578,7 +3599,12 @@ private:
                 log("draw: a texture the pipeline needs is not bound");
                 return false;
             }
-            views[i] = texture->view;
+            views[i] = binding.mip == kAllMips ? texture->view : mipView(*texture, binding.mip);
+            if (!views[i])
+            {
+                log("draw: could not create the view of a texture level the pipeline needs");
+                return false;
+            }
             samplers[i] = sampler->sampler;
         }
 
@@ -3952,7 +3978,7 @@ private:
         return true;
     }
 
-    VkImageView storageView(VulkanTexture& texture, std::uint32_t mip)
+    VkImageView mipView(VulkanTexture& texture, std::uint32_t mip)
     {
         if (mip >= VulkanTexture::kMaxMipViews) return VK_NULL_HANDLE;
         if (texture.mipViews[mip]) return texture.mipViews[mip];
@@ -3985,7 +4011,7 @@ private:
         {
             const ImageSlot& binding = imageBindings_[pipeline.imageSlots[i]];
             VulkanTexture* texture = textures_.get(handleCast<TextureSlotHandle>(binding.texture));
-            infos[i].imageView = texture ? storageView(*texture, binding.mip) : VK_NULL_HANDLE;
+            infos[i].imageView = texture ? mipView(*texture, binding.mip) : VK_NULL_HANDLE;
             infos[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
             if (!infos[i].imageView)
             {
