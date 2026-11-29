@@ -89,6 +89,7 @@ struct GLFramebuffer
 const GLenum kStorageBufferOffsetAlignment = 0x90DF;
 const GLenum kMaxComputeShaderStorageBlocks = 0x90DB;
 const GLenum kMaxComputeImageUniforms = 0x91BD;
+const GLenum kShaderStorageBarrierBit = 0x2000;
 const GLenum kTextureMaxAnisotropy = 0x84FE;
 const GLenum kMaxTextureMaxAnisotropy = 0x84FF;
 static_assert(static_cast<int>(GLState::kMaxTextureUnits) >=
@@ -1233,7 +1234,7 @@ public:
         glClearNamedBufferSubData(buffer->id, GL_R32UI, offset, size, GL_RED_INTEGER,
                 GL_UNSIGNED_INT, &value);
 #endif
-        if (caps_.compute) glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+        if (caps_.compute) glMemoryBarrier(kShaderStorageBarrierBit);
     }
 
     SamplerHandle createSampler(const SamplerDesc& desc) override
