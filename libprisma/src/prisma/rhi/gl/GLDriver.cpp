@@ -787,6 +787,7 @@ public:
         }
         for (GLSampler& sampler: samplers_) glDeleteSamplers(1, &sampler.id);
         if (copyFramebuffers_[0]) glDeleteFramebuffers(2, copyFramebuffers_);
+        if (clearFramebuffer_) glDeleteFramebuffers(1, &clearFramebuffer_);
         for (GLQuery& query: queries_) glDeleteQueries(kQuerySlots * 2, &query.ids[0][0]);
         for (GLReadback& readback: readbacks_)
         {
@@ -1235,6 +1236,58 @@ public:
                 GL_UNSIGNED_INT, &value);
 #endif
         if (caps_.compute) glMemoryBarrier(kShaderStorageBarrierBit);
+    }
+
+    void clearDepth(TextureHandle handle, float depth) override
+    {
+        const GLTexture* texture = textures_.get(handleCast<TextureSlot>(handle));
+        if (passActive_ || !texture || !isDepthFormat(texture->format) || texture->samples > 1 ||
+                !(texture->usage & kTextureRenderTarget))
+        {
+            log("clearDepth: not a depth render target, or called inside a render pass");
+            return;
+        }
+        const bool stencil = texture->format == TextureFormat::Depth24Stencil8;
+        const GLenum point = stencil ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT;
+        const GLbitfield mask =
+                stencil ? GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT : GL_DEPTH_BUFFER_BIT;
+        if (!clearFramebuffer_)
+        {
+            glGenFramebuffers(1, &clearFramebuffer_);
+            state_.bindFramebuffer(clearFramebuffer_);
+            const GLenum none = GL_NONE;
+            glDrawBuffers(1, &none);
+        }
+        state_.bindFramebuffer(clearFramebuffer_);
+        state_.scissorTest(false);
+        state_.depthMask(true);
+        state_.clearDepth(depth);
+        state_.stencilWriteMask(0xFF);
+        state_.clearStencil(0);
+#ifdef PRISMA_GLES
+        // a whole texture is attached from OpenGL ES 3.2 on
+        const bool layered = caps_.versionMajor > 3 ||
+                             (caps_.versionMajor == 3 && caps_.versionMinor >= 2);
+#else
+        const bool layered = true;
+#endif
+        const std::uint32_t layers = layerCount(*texture, 0);
+        if (layered && layers > 1)
+        {
+            attachWhole(point, texture->id);
+            glClear(mask);
+        }
+        else
+        {
+            for (std::uint32_t layer = 0; layer < layers; ++layer)
+            {
+                RenderTarget target;
+                target.layer = layer;
+                attach(point, *texture, target);
+                glClear(mask);
+            }
+        }
+        glFramebufferTexture2D(GL_FRAMEBUFFER, point, GL_TEXTURE_2D, 0, 0);
     }
 
     SamplerHandle createSampler(const SamplerDesc& desc) override
@@ -2861,6 +2914,17 @@ private:
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, passFramebuffer_);
     }
 
+    // every layer of a texture at once; WebGL has no such call
+    static void attachWhole(GLenum point, GLuint texture)
+    {
+#ifdef __EMSCRIPTEN__
+        (void) point;
+        (void) texture;
+#else
+        glFramebufferTexture(GL_FRAMEBUFFER, point, texture, 0);
+#endif
+    }
+
     static void attach(GLenum point, const GLTexture& texture, const RenderTarget& target)
     {
         if (texture.samples > 1)
@@ -3298,6 +3362,7 @@ private:
     ct::Vector<TextureHandle> restrictedTextures_;
     GLuint colorResolves_[RenderPassDesc::kMaxColorTargets] = {};
     GLuint copyFramebuffers_[2] = { 0, 0 };
+    GLuint clearFramebuffer_ = 0;
     bool computeActive_ = false;
     bool copyImage_ = false;
     bool vertexBinding_ = false;

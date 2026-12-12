@@ -50,6 +50,10 @@ public:
     // reads and writes that follow.
     virtual void fillBuffer(BufferHandle handle, std::uint32_t offset, std::uint32_t size,
             std::uint32_t value) = 0;
+    // Clears the first mip of every layer of a depth render target, outside a render pass. On some
+    // OpenGL drivers (radeonsi) only a clear of all the layers at once lets the shaders read the
+    // depth without decompressing the whole texture after each pass that draws to it.
+    virtual void clearDepth(TextureHandle handle, float depth) = 0;
     virtual void destroy(BufferHandle handle) = 0;
     virtual void destroy(ShaderHandle handle) = 0;
     virtual void destroy(PipelineHandle handle) = 0;

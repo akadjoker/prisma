@@ -1564,6 +1564,28 @@ public:
         transferBarrier(commands);
     }
 
+    void clearDepth(TextureHandle handle, float depth) override
+    {
+        const VulkanTexture* texture = textures_.get(handleCast<TextureSlotHandle>(handle));
+        if (passActive_ || !texture || !isDepthFormat(texture->format) ||
+                !(texture->usage & kTextureRenderTarget))
+        {
+            log("clearDepth: not a depth render target, or called inside a render pass");
+            return;
+        }
+        const std::uint32_t layers = layerCount(*texture, 0);
+        for (std::uint32_t layer = 0; layer < layers; ++layer)
+        {
+            RenderPassDesc pass;
+            pass.depth.texture = handle;
+            pass.depth.layer = layer;
+            pass.clearDepth = depth;
+            beginRenderPass(pass);
+            if (!passActive_) return;
+            endRenderPass();
+        }
+    }
+
     SamplerHandle createSampler(const SamplerDesc& desc) override
     {
         VkSamplerCreateInfo info = {};
