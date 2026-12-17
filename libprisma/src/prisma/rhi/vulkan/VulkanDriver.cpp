@@ -2095,8 +2095,16 @@ public:
                     passTargetCount_ = 0;
                     return;
                 }
-                width = mipSize(texture->width, target.mip);
-                height = mipSize(texture->height, target.mip);
+                const std::uint32_t targetWidth = mipSize(texture->width, target.mip);
+                const std::uint32_t targetHeight = mipSize(texture->height, target.mip);
+                if (passTargetCount_ > 0 && (targetWidth != width || targetHeight != height))
+                {
+                    log("beginRenderPass: the render targets have different sizes");
+                    passTargetCount_ = 0;
+                    return;
+                }
+                width = targetWidth;
+                height = targetHeight;
                 if (isDepth) formats.depth = texture->format;
                 else
                     formats.colors[i] = texture->format;
@@ -2165,7 +2173,13 @@ public:
                     colors[i].resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
                 }
                 for (int c = 0; c < 4; ++c)
-                    colors[i].clearValue.color.float32[c] = desc.clearColor[c];
+                {
+                    if (formats.colors[i] == TextureFormat::R32UInt)
+                        colors[i].clearValue.color.uint32[c] =
+                                static_cast<std::uint32_t>(desc.clearColor[c]);
+                    else
+                        colors[i].clearValue.color.float32[c] = desc.clearColor[c];
+                }
             }
             rendering.colorAttachmentCount = desc.colorCount;
             rendering.pColorAttachments = colors;

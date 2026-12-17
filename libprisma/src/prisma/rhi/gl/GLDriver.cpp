@@ -2041,11 +2041,27 @@ public:
         state_.scissorTest(false);
 
         GLbitfield mask = 0;
-        if (desc.colorLoad == LoadOp::Clear && (!passOffscreen_ || desc.colorCount > 0))
+        if (desc.colorLoad == LoadOp::Clear && !passOffscreen_)
         {
             writeAllColors();
             state_.clearColor(desc.clearColor);
             mask |= GL_COLOR_BUFFER_BIT;
+        }
+        if (desc.colorLoad == LoadOp::Clear && passOffscreen_ && desc.colorCount > 0)
+        {
+            writeAllColors();
+            for (std::uint32_t i = 0; i < passFormats_.colorCount; ++i)
+            {
+                if (passFormats_.colors[i] == TextureFormat::R32UInt)
+                {
+                    GLuint values[4];
+                    for (int c = 0; c < 4; ++c)
+                        values[c] = static_cast<GLuint>(desc.clearColor[c]);
+                    glClearBufferuiv(GL_COLOR, static_cast<GLint>(i), values);
+                }
+                else
+                    glClearBufferfv(GL_COLOR, static_cast<GLint>(i), desc.clearColor);
+            }
         }
         if (desc.depthLoad == LoadOp::Clear && passHasDepth_)
         {
@@ -3123,8 +3139,12 @@ private:
             framebuffer.colors[i].mip = desc.colors[i].mip;
             framebuffer.colors[i].layer = desc.colors[i].layer;
             framebuffer.formats.colors[i] = colors[i]->format;
-            framebuffer.width = mipSize(colors[i]->width, desc.colors[i].mip);
-            framebuffer.height = mipSize(colors[i]->height, desc.colors[i].mip);
+            const std::uint32_t width = mipSize(colors[i]->width, desc.colors[i].mip);
+            const std::uint32_t height = mipSize(colors[i]->height, desc.colors[i].mip);
+            if (i > 0 && (width != framebuffer.width || height != framebuffer.height))
+                return nullptr;
+            framebuffer.width = width;
+            framebuffer.height = height;
         }
 
         const GLTexture* depth = nullptr;
@@ -3137,8 +3157,12 @@ private:
             framebuffer.depth.texture = desc.depth.texture.bits();
             framebuffer.depth.mip = desc.depth.mip;
             framebuffer.depth.layer = desc.depth.layer;
-            framebuffer.width = mipSize(depth->width, desc.depth.mip);
-            framebuffer.height = mipSize(depth->height, desc.depth.mip);
+            const std::uint32_t width = mipSize(depth->width, desc.depth.mip);
+            const std::uint32_t height = mipSize(depth->height, desc.depth.mip);
+            if (desc.colorCount > 0 && (width != framebuffer.width || height != framebuffer.height))
+                return nullptr;
+            framebuffer.width = width;
+            framebuffer.height = height;
             framebuffer.stencil = depth->format == TextureFormat::Depth24Stencil8;
             framebuffer.formats.depth = depth->format;
         }
