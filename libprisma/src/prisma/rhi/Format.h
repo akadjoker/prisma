@@ -135,7 +135,43 @@ inline bool validRegion(TextureFormat format, std::uint32_t levelWidth, std::uin
     if (region.x % block.width != 0 || region.y % block.height != 0) return false;
     if (region.width % block.width != 0 && right != levelWidth) return false;
     if (region.height % block.height != 0 && bottom != levelHeight) return false;
+    if (region.depth == 0) return false;
+    if (region.rowLength != 0 &&
+            (region.rowLength < region.width || region.rowLength % block.width != 0))
+        return false;
+    if (region.imageHeight != 0 &&
+            (region.imageHeight < region.height || region.imageHeight % block.height != 0))
+        return false;
     return true;
+}
+
+struct UploadLayout
+{
+    std::size_t rowBytes;
+    std::size_t rowPitch;
+    std::size_t imagePitch;
+    std::size_t size;
+    std::uint32_t rows;
+};
+
+inline UploadLayout uploadLayout(TextureFormat format, const TextureRegion& region)
+{
+    const FormatBlock block = formatBlock(format);
+    const std::uint32_t rowLength = region.rowLength ? region.rowLength : region.width;
+    const std::uint32_t imageHeight = region.imageHeight ? region.imageHeight : region.height;
+    UploadLayout layout;
+    layout.rows = (region.height + block.height - 1) / block.height;
+    layout.rowBytes = levelBytes(format, region.width, 1);
+    layout.rowPitch = levelBytes(format, rowLength, 1);
+    layout.imagePitch = layout.rowPitch * ((imageHeight + block.height - 1) / block.height);
+    layout.size = layout.imagePitch * (region.depth - 1) + layout.rowPitch * (layout.rows - 1) +
+                  layout.rowBytes;
+    return layout;
+}
+
+inline bool tightLayout(const UploadLayout& layout)
+{
+    return layout.rowPitch == layout.rowBytes && layout.imagePitch == layout.rowPitch * layout.rows;
 }
 
 inline bool isAdjacency(Topology topology)

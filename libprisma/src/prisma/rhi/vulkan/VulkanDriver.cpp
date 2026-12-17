@@ -1843,7 +1843,8 @@ public:
         const VulkanTexture* texture = textures_.get(handleCast<TextureSlotHandle>(handle));
         if (passActive_ || !texture || !data || isDepthFormat(texture->format) ||
                 texture->samples > 1 || region.mip >= texture->mipLevels ||
-                region.layer >= layerCount(*texture, region.mip) ||
+                static_cast<std::uint64_t>(region.layer) + region.depth >
+                        layerCount(*texture, region.mip) ||
                 !validRegion(texture->format, mipSize(texture->width, region.mip),
                         mipSize(texture->height, region.mip), region))
         {
@@ -1851,9 +1852,7 @@ public:
                 "render pass");
             return;
         }
-        const bool volume = texture->type == TextureType::Texture3D;
-        recordCopy(*texture, region.mip, volume ? 0 : region.layer, region.x, region.y,
-                volume ? region.layer : 0, region.width, region.height, 1, data);
+        recordCopy(*texture, region, data);
     }
 
     void generateMipmaps(TextureHandle handle) override
@@ -3927,48 +3926,59 @@ private:
             const void* data)
     {
         const bool volume = texture.type == TextureType::Texture3D;
-        recordCopy(texture, mip, volume ? 0 : layer, 0, 0, 0, mipSize(texture.width, mip),
-                mipSize(texture.height, mip), volume ? mipSize(texture.depth, mip) : 1, data);
+        TextureRegion region;
+        region.mip = mip;
+        region.layer = volume ? 0 : layer;
+        region.width = mipSize(texture.width, mip);
+        region.height = mipSize(texture.height, mip);
+        region.depth = volume ? mipSize(texture.depth, mip) : 1;
+        recordCopy(texture, region, data);
     }
 
-    void recordCopy(const VulkanTexture& texture, std::uint32_t mip, std::uint32_t firstLayer,
-            std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint32_t width,
-            std::uint32_t height, std::uint32_t depth, const void* data)
+    void recordCopy(const VulkanTexture& texture, const TextureRegion& region, const void* data)
     {
+        const UploadLayout layout = uploadLayout(texture.format, region);
         VulkanBuffer staging;
-        staging.size = levelBytes(texture.format, width, height) * depth;
+        staging.size = static_cast<std::uint32_t>(layout.size);
         staging.vkUsage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
         if (!createVersion(staging, nullptr))
         {
             log("Vulkan: could not create the upload buffer of a texture");
             return;
         }
-        memcpy(staging.versions[0].mapped, data, staging.size);
+        memcpy(staging.versions[0].mapped, data, layout.size);
         Garbage item;
         item.frame = frameNumber_;
         item.buffer = staging.versions[0].buffer;
         item.allocation = staging.versions[0].allocation;
         garbage_.push_back(item);
 
+        const bool volume = texture.type == TextureType::Texture3D;
+        const std::uint32_t firstLayer = volume ? 0 : region.layer;
+        const std::uint32_t layers = volume ? 1 : region.depth;
         VkCommandBuffer commands = transferCommands();
-        imageBarrier(commands, texture.image, VK_IMAGE_ASPECT_COLOR_BIT, mip, 1, firstLayer, 1,
-                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        imageBarrier(commands, texture.image, VK_IMAGE_ASPECT_COLOR_BIT, region.mip, 1, firstLayer,
+                layers, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         VkBufferImageCopy copy = {};
+        copy.bufferRowLength = region.rowLength;
+        copy.bufferImageHeight = region.imageHeight;
         copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        copy.imageSubresource.mipLevel = mip;
+        copy.imageSubresource.mipLevel = region.mip;
         copy.imageSubresource.baseArrayLayer = firstLayer;
-        copy.imageSubresource.layerCount = 1;
-        copy.imageOffset.x = static_cast<std::int32_t>(x);
-        copy.imageOffset.y = static_cast<std::int32_t>(y);
-        copy.imageOffset.z = static_cast<std::int32_t>(z);
-        copy.imageExtent.width = width;
-        copy.imageExtent.height = height;
-        copy.imageExtent.depth = depth;
+        copy.imageSubresource.layerCount = layers;
+        copy.imageOffset.x = static_cast<std::int32_t>(region.x);
+        copy.imageOffset.y = static_cast<std::int32_t>(region.y);
+        copy.imageOffset.z = static_cast<std::int32_t>(volume ? region.layer : 0);
+        copy.imageExtent.width = region.width;
+        copy.imageExtent.height = region.height;
+        copy.imageExtent.depth = volume ? region.depth : 1;
         vkCmdCopyBufferToImage(commands, staging.versions[0].buffer, texture.image,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-        imageBarrier(commands, texture.image, VK_IMAGE_ASPECT_COLOR_BIT, mip, 1, firstLayer, 1,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        stagingUsed(staging.size);
+        imageBarrier(commands, texture.image, VK_IMAGE_ASPECT_COLOR_BIT, region.mip, 1, firstLayer,
+                layers, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        stagingUsed(layout.size);
     }
 
     void stagingUsed(std::uint64_t bytes)

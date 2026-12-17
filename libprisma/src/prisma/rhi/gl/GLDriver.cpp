@@ -1363,7 +1363,8 @@ public:
         const GLTexture* texture = textures_.get(handleCast<TextureSlot>(handle));
         if (passActive_ || !texture || !data || isDepthFormat(texture->format) ||
                 texture->samples > 1 || region.mip >= texture->mipLevels ||
-                region.layer >= layerCount(*texture, region.mip) ||
+                static_cast<std::uint64_t>(region.layer) + region.depth >
+                        layerCount(*texture, region.mip) ||
                 !validRegion(texture->format, mipSize(texture->width, region.mip),
                         mipSize(texture->height, region.mip), region))
         {
@@ -1371,8 +1372,38 @@ public:
                 "render pass");
             return;
         }
-        upload(*texture, region.mip, region.layer, region.x, region.y, region.width, region.height,
-                1, data);
+        UploadLayout layout = uploadLayout(texture->format, region);
+        const char* bytes = static_cast<const char*>(data);
+        const bool tight = tightLayout(layout);
+        if (!tight && isCompressedFormat(texture->format))
+        {
+            uploadScratch_.resize(layout.rowBytes * layout.rows * region.depth);
+            char* packed = reinterpret_cast<char*>(uploadScratch_.data());
+            for (std::uint32_t z = 0; z < region.depth; ++z)
+                for (std::uint32_t row = 0; row < layout.rows; ++row)
+                    memcpy(packed + (z * layout.rows + row) * layout.rowBytes,
+                            bytes + z * layout.imagePitch + row * layout.rowPitch,
+                            layout.rowBytes);
+            bytes = packed;
+            layout.imagePitch = layout.rowBytes * layout.rows;
+        }
+        else if (!tight)
+        {
+            glPixelStorei(GL_UNPACK_ROW_LENGTH, static_cast<GLint>(region.rowLength));
+            glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, static_cast<GLint>(region.imageHeight));
+        }
+        if (texture->type == TextureType::TextureCube)
+            for (std::uint32_t face = 0; face < region.depth; ++face)
+                upload(*texture, region.mip, region.layer + face, region.x, region.y,
+                        region.width, region.height, 1, bytes + face * layout.imagePitch);
+        else
+            upload(*texture, region.mip, region.layer, region.x, region.y, region.width,
+                    region.height, region.depth, bytes);
+        if (!tight && !isCompressedFormat(texture->format))
+        {
+            glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+            glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, 0);
+        }
     }
 
     void generateMipmaps(TextureHandle handle) override
@@ -4175,6 +4206,7 @@ private:
     BlobCache blobs_;
     bool programBinaries_ = false;
     ct::Vector<unsigned char> blobBuffer_;
+    ct::Vector<unsigned char> uploadScratch_;
     GLuint emptyFragment_ = 0;
 
     // WebGL links no program without a fragment shader, feedback ones included.

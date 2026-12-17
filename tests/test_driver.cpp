@@ -401,6 +401,85 @@ void checkBlobCache(DriverDesc desc, PlatformWindow* window)
     }
 }
 
+// Fills layers or slices 1 and 2 of each texture from data with a padded row and a padded
+// image, in one call, and reads every texel back.
+void checkPitchedUploads(Driver* driver)
+{
+    const TextureType types[3] = { TextureType::Texture2DArray, TextureType::Texture3D,
+        TextureType::TextureCube };
+    for (TextureType type: types)
+    {
+        const std::uint32_t layers = type == TextureType::TextureCube ? 6 : 4;
+        unsigned char initial[6 * 4 * 4 * 4];
+        memset(initial, 0x11, sizeof(initial));
+        TextureDesc desc;
+        desc.type = type;
+        desc.width = 4;
+        desc.height = 4;
+        desc.depth = type == TextureType::TextureCube ? 1 : layers;
+        desc.usage = kTextureSampled | kTextureRenderTarget;
+        desc.data = initial;
+        const TextureHandle texture = driver->createTexture(desc);
+        CHECK(texture.valid());
+
+        unsigned char data[2 * 3 * 3 * 4];
+        memset(data, 0xEE, sizeof(data));
+        for (int z = 0; z < 2; ++z)
+            for (int y = 0; y < 2; ++y)
+                for (int x = 0; x < 2; ++x)
+                    for (int c = 0; c < 4; ++c)
+                        data[((z * 3 + y) * 3 + x) * 4 + c] =
+                                static_cast<unsigned char>(40 + z * 80 + y * 20 + x * 10 + c);
+        TextureRegion region;
+        region.layer = 1;
+        region.x = 1;
+        region.y = 2;
+        region.width = 2;
+        region.height = 2;
+        region.depth = 2;
+        region.rowLength = 3;
+        region.imageHeight = 3;
+        messages = 0;
+        driver->updateTextureRegion(texture, region, data);
+        CHECK(messages == 0);
+
+        bool same = true;
+        for (std::uint32_t layer = 0; layer < layers; ++layer)
+        {
+            unsigned char texels[4 * 4 * 4] = {};
+            RenderTarget target;
+            target.texture = texture;
+            target.layer = layer;
+            Rect rect;
+            rect.width = 4;
+            rect.height = 4;
+            same = same && driver->readPixels(target, rect, texels);
+            for (int y = 0; y < 4; ++y)
+                for (int x = 0; x < 4; ++x)
+                    for (int c = 0; c < 4; ++c)
+                    {
+                        const bool inside = layer >= 1 && layer <= 2 && x >= 1 && x <= 2 &&
+                                            y >= 2;
+                        const int z = static_cast<int>(layer) - 1;
+                        const int expected =
+                                inside ? 40 + z * 80 + (y - 2) * 20 + (x - 1) * 10 + c : 0x11;
+                        same = same && texels[(y * 4 + x) * 4 + c] == expected;
+                    }
+        }
+        CHECK(same);
+
+        TextureRegion past = region;
+        past.layer = layers - 1;
+        driver->updateTextureRegion(texture, past, data);
+        TextureRegion narrow = region;
+        narrow.rowLength = 1;
+        driver->updateTextureRegion(texture, narrow, data);
+        CHECK(messages == 2);
+        messages = 0;
+        driver->destroy(texture);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -2167,6 +2246,7 @@ int main(int argc, char** argv)
             if (messages) printf("unexpected: %s\n", lastMessage);
             driver->destroy(many);
         }
+        checkPitchedUploads(driver);
 
         {
             const ShaderHandle blocksVertex = makeShader(driver, no_buffer_vert);
@@ -3056,6 +3136,35 @@ int main(int argc, char** argv)
                 driver->endRenderPass();
                 CHECK(pixelIs(80, 120, 255, 0, 0));
                 CHECK(pixelIs(240, 120, 0, 0, 255));
+
+                unsigned char tallData[64] = {};
+                for (int i = 0; i < 4; ++i) memcpy(tallData + i * 16, kRedBlock, 8);
+                TextureDesc tallDesc = bcDesc;
+                tallDesc.height = 8;
+                tallDesc.mipLevels = 1;
+                tallDesc.data = tallData;
+                const TextureHandle tall = driver->createTexture(tallDesc);
+                unsigned char pitched[32];
+                memset(pitched, 0xAB, sizeof(pitched));
+                memcpy(pitched, kBlueBlock, 8);
+                memcpy(pitched + 16, kGreenBlock, 8);
+                TextureRegion column;
+                column.x = 4;
+                column.width = 4;
+                column.height = 8;
+                column.rowLength = 8;
+                driver->updateTextureRegion(tall, column, pitched);
+                CHECK(messages == 0);
+                driver->beginRenderPass(black);
+                driver->bindPipeline(textured);
+                driver->bindVertexBuffer(0, buffer, 0);
+                driver->bindTexture(3, tall, nearest);
+                driver->draw(3, 0);
+                driver->endRenderPass();
+                CHECK(pixelIs(80, 60, 255, 0, 0) && pixelIs(80, 180, 255, 0, 0));
+                CHECK((pixelIs(240, 60, 0, 0, 255) && pixelIs(240, 180, 0, 255, 0)) ||
+                        (pixelIs(240, 60, 0, 255, 0) && pixelIs(240, 180, 0, 0, 255)));
+                driver->destroy(tall);
             }
             if (etcTexture.valid())
             {

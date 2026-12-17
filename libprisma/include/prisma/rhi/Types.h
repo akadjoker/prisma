@@ -215,6 +215,8 @@ struct TextureDesc
     const char* debugName = nullptr;
 };
 
+// layer is the first layer, or the first slice of a 3D texture; depth is how many. rowLength
+// (texels) and imageHeight (rows) describe the data: 0 means as wide and as tall as the region.
 struct TextureRegion
 {
     std::uint32_t mip = 0;
@@ -223,6 +225,9 @@ struct TextureRegion
     std::uint32_t y = 0;
     std::uint32_t width = 0;
     std::uint32_t height = 0;
+    std::uint32_t depth = 1;
+    std::uint32_t rowLength = 0;
+    std::uint32_t imageHeight = 0;
 };
 
 struct TextureCopy
