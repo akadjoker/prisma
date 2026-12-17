@@ -97,6 +97,20 @@ using QueryHandle = ct::Handle32<QueryTag>;
 using ReadbackHandle = ct::Handle32<ReadbackTag>;
 using SwapchainHandle = ct::Handle32<SwapchainTag>;
 
+enum class Queue : std::uint8_t
+{
+    Graphics,
+    Compute,
+    Transfer
+};
+
+struct CommandListHandle
+{
+    std::uint32_t id = 0;
+
+    bool valid() const { return id != 0; }
+};
+
 struct SwapchainDesc
 {
     GLPlatform gl;

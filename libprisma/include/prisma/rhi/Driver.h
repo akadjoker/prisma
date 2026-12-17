@@ -132,6 +132,29 @@ public:
     // does it after a while without new pipelines and when it is destroyed.
     virtual void savePipelineCache() {}
 
+    // Command lists (Caps::commandLists). Inside a frame, on the thread that called beginFrame:
+    // reserves the next place in the order the frame's commands reach the GPU, after everything
+    // recorded so far; what that thread records later without a list goes after it. A Compute
+    // list records compute passes, copies, fills and uploads; a Transfer list only copies, fills
+    // and uploads. Lists do not draw to windows, and queries and readbacks stay on the frame's
+    // own list. Bindings start empty in each list. A list sees everything recorded before it
+    // was created; what comes after it sees its work only through waitCommandList.
+    virtual CommandListHandle createCommandList(Queue queue = Queue::Graphics)
+    {
+        (void) queue;
+        return CommandListHandle();
+    }
+    // The calling thread records into list from now on, until it sets another; one thread per
+    // list at a time, and every list's passes closed by endFrame, which the threads must have
+    // finished before. An invalid handle sends the thread back to the frame's own list. Creating
+    // resources, destroying them and updating buffers still happen on the frame's thread, while
+    // no other thread records. A readback or readPixels inside the frame submits every list so
+    // far; they cannot be recorded after.
+    virtual void setCommandList(CommandListHandle list) { (void) list; }
+    // The calling thread's list starts its work only after every command of other, a list
+    // created before it (on another queue this is what orders the two).
+    virtual void waitCommandList(CommandListHandle other) { (void) other; }
+
     virtual void beginFrame() = 0;
     // A pass starts with no pipeline, vertex or index buffer bound; uniform buffers, textures,
     // storage buffers and storage textures stay bound from earlier passes.

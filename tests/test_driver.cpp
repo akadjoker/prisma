@@ -20,6 +20,7 @@
 #include "instanced.vert.h"
 #include "limits.frag.h"
 #include "lod.frag.h"
+#include <ct/thread.hpp>
 #include <ct/vector.hpp>
 
 #include "blocks.frag.h"
@@ -663,6 +664,170 @@ void checkBufferAddresses(Driver* driver, PlatformWindow* window)
     driver->destroy(shader);
 }
 
+struct CellPush
+{
+    float red;
+    std::int32_t green;
+    std::uint32_t blue;
+    std::uint32_t on;
+};
+
+void recordCells(Driver* driver, CommandListHandle list, PipelineHandle pipeline,
+        BufferHandle quad, BufferHandle quadIndices, const TextureHandle* cells,
+        std::uint32_t first, std::uint32_t count)
+{
+    driver->setCommandList(list);
+    const float shift = 0.0f;
+    for (std::uint32_t i = first; i < first + count; ++i)
+    {
+        RenderPassDesc pass;
+        pass.colors[0].texture = cells[i];
+        pass.colorCount = 1;
+        driver->beginRenderPass(pass);
+        driver->bindPipeline(pipeline);
+        driver->bindVertexBuffer(0, quad, 0);
+        driver->bindIndexBuffer(quadIndices);
+        const CellPush push = { 1.0f, static_cast<std::int32_t>(i * 10), i, 1 };
+        driver->setPushConstants(0, &shift, sizeof(shift));
+        driver->setPushConstants(4, &push, sizeof(push));
+        driver->drawIndexed(6, 0);
+        driver->endRenderPass();
+    }
+    driver->setCommandList(CommandListHandle());
+}
+
+std::uint32_t wrongCells(Driver* driver, const TextureHandle* cells, std::uint32_t count)
+{
+    std::uint32_t wrong = 0;
+    Rect rect;
+    rect.width = 1;
+    rect.height = 1;
+    for (std::uint32_t i = 0; i < count; ++i)
+    {
+        RenderTarget target;
+        target.texture = cells[i];
+        unsigned char texel[4] = {};
+        if (!driver->readPixels(target, rect, texel) || texel[0] != 255 ||
+                texel[1] != i * 10 + 1 || texel[2] != i)
+            ++wrong;
+    }
+    return wrong;
+}
+
+void checkCommandLists(Driver* driver, PlatformWindow* window, BufferHandle quad,
+        BufferHandle quadIndices)
+{
+    messages = 0;
+    if (!driver->caps().commandLists)
+    {
+        CHECK(!driver->createCommandList().valid());
+        return;
+    }
+    printf("command lists: async compute %d, async transfer %d\n", driver->caps().asyncCompute,
+            driver->caps().asyncTransfer);
+    const ShaderHandle vertex = makeShader(driver, push_vert);
+    const ShaderHandle fragment = makeShader(driver, push_frag);
+    PipelineDesc desc;
+    desc.vertexShader = vertex;
+    desc.fragmentShader = fragment;
+    desc.vertexBuffers[0].stride = sizeof(float) * 2;
+    desc.vertexBufferCount = 1;
+    desc.attributeCount = 1;
+    desc.attributes[0].format = VertexFormat::Float2;
+    desc.targets.window = false;
+    desc.targets.colorCount = 1;
+    desc.targets.colors[0] = TextureFormat::RGBA8;
+    const PipelineHandle pipeline = driver->createPipeline(desc);
+
+    const ShaderHandle compute = makeShader(driver, push_comp);
+    ComputePipelineDesc computeDesc;
+    computeDesc.shader = compute;
+    computeDesc.storageBufferCount = 1;
+    computeDesc.storageBuffers[0].name = "Results";
+    computeDesc.storageBuffers[0].slot = 0;
+    const PipelineHandle computePipeline = driver->createComputePipeline(computeDesc);
+    BufferDesc resultsDesc;
+    resultsDesc.usage = BufferUsage::Storage;
+    resultsDesc.size = sizeof(std::uint32_t) * 4;
+    const BufferHandle results = driver->createBuffer(resultsDesc);
+
+    const std::uint32_t kCells = 9;
+    TextureHandle cells[kCells];
+    TextureDesc cellDesc;
+    cellDesc.width = 4;
+    cellDesc.height = 4;
+    cellDesc.format = TextureFormat::RGBA8;
+    cellDesc.usage = kTextureSampled | kTextureRenderTarget;
+    for (TextureHandle& cell: cells) cell = driver->createTexture(cellDesc);
+    CHECK(pipeline.valid() && computePipeline.valid() && results.valid() && cells[8].valid());
+
+    pump(window);
+    driver->beginFrame();
+    recordCells(driver, CommandListHandle(), pipeline, quad, quadIndices, cells, 0, 1);
+    const CommandListHandle computeList = driver->createCommandList(Queue::Compute);
+    const CommandListHandle first = driver->createCommandList();
+    const CommandListHandle second = driver->createCommandList();
+    CHECK(computeList.valid() && first.valid() && second.valid());
+    {
+        ct::Thread one([&]() {
+            driver->setCommandList(first);
+            driver->waitCommandList(computeList);
+            recordCells(driver, first, pipeline, quad, quadIndices, cells, 1, 4);
+        });
+        ct::Thread two([&]() {
+            recordCells(driver, second, pipeline, quad, quadIndices, cells, 5, 3);
+        });
+        driver->setCommandList(computeList);
+        const std::uint32_t values[3] = { 9, 11, 0x40400000u };
+        driver->setPushConstants(0, values, sizeof(values));
+        driver->beginComputePass();
+        driver->bindPipeline(computePipeline);
+        driver->bindStorageBuffer(0, results, 0, sizeof(std::uint32_t) * 4);
+        driver->dispatch(1, 1, 1);
+        driver->endComputePass();
+        RenderPassDesc refused;
+        refused.colors[0].texture = cells[8];
+        refused.colorCount = 1;
+        driver->beginRenderPass(refused);
+        driver->setCommandList(CommandListHandle());
+        one.join();
+        two.join();
+    }
+    CHECK(messages == 1);
+    messages = 0;
+    driver->waitCommandList(second);
+    recordCells(driver, CommandListHandle(), pipeline, quad, quadIndices, cells, 8, 1);
+    driver->endFrame();
+    driver->present();
+    CHECK(wrongCells(driver, cells, kCells) == 0);
+    std::uint32_t values[4] = {};
+    CHECK(driver->readBuffer(results, 0, sizeof(values), values));
+    CHECK(values[0] == 9 && values[1] == 111 && values[2] == 12 && values[3] == 7);
+
+    for (int frame = 0; frame < 3; ++frame)
+    {
+        pump(window);
+        driver->beginFrame();
+        driver->setCommandList(first);
+        const CommandListHandle list = driver->createCommandList();
+        CHECK(list.valid());
+        recordCells(driver, list, pipeline, quad, quadIndices, cells, 0, 2);
+        driver->endFrame();
+        driver->present();
+    }
+    CHECK(messages == 3);
+    CHECK(wrongCells(driver, cells, 2) == 0);
+    messages = 0;
+
+    driver->destroy(pipeline);
+    driver->destroy(vertex);
+    driver->destroy(fragment);
+    driver->destroy(computePipeline);
+    driver->destroy(compute);
+    driver->destroy(results);
+    for (TextureHandle cell: cells) driver->destroy(cell);
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1076,6 +1241,7 @@ int main(int argc, char** argv)
 
         checkBindless(driver, window, quad, quadIndices);
         if (driver->caps().compute) checkBufferAddresses(driver, window);
+        checkCommandLists(driver, window, quad, quadIndices);
 
         if (driver->caps().compute)
         {

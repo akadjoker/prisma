@@ -49,6 +49,12 @@ struct Caps
     bool memorylessTargets = false;
     // Driver::createTextureView.
     bool textureViews = false;
+    // Driver::createCommandList: commands recorded on several threads, and on compute and
+    // transfer lists. asyncCompute and asyncTransfer: those lists run on queues of their own,
+    // beside the graphics work; without them they run on the graphics queue, in order.
+    bool commandLists = false;
+    bool asyncCompute = false;
+    bool asyncTransfer = false;
     std::uint32_t maxTextureSize = 0;
     std::uint32_t maxCubeTextureSize = 0;
     std::uint32_t max3DTextureSize = 0;
