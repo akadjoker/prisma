@@ -56,6 +56,32 @@ struct GLShader
     GLBinding bindings[ShaderDesc::kMaxBindings];
     ct::Vector<char> source;
     ct::Vector<char> innerSource;
+    // Content hashes of the source and the inner source, for the program binary keys.
+    std::uint64_t textHash[4] = {};
+};
+
+// Two 64-bit hashes of the same bytes, as the key of a program binary between runs.
+struct GLContentHash
+{
+    std::uint64_t first = 1469598103934665603ull;
+    std::uint64_t second = 0x9E3779B97F4A7C15ull;
+
+    void add(const void* data, std::size_t size)
+    {
+        const unsigned char* bytes = static_cast<const unsigned char*>(data);
+        for (std::size_t i = 0; i < size; ++i)
+        {
+            first = (first ^ bytes[i]) * 1099511628211ull;
+            second = (second + bytes[i] + 1) * 0xFF51AFD7ED558CCDull;
+            second ^= second >> 29;
+        }
+    }
+};
+
+struct GLBlobKey
+{
+    char tag[8] = { 'p', 'r', 'i', 's', 'm', 'a', 'g', 'l' };
+    std::uint64_t hash[2] = {};
 };
 
 const std::uint32_t kMaxMipViews = 16;
@@ -499,6 +525,7 @@ struct GLPipeline
     bool wireframe = false;
     bool alphaToCoverage = false;
     bool feedback = false;
+    bool binary = false;
     std::uint32_t blockCount = 0;
     std::uint32_t blockSlots[PipelineDesc::kMaxUniformBlocks] = {};
     std::uint32_t blockSizes[PipelineDesc::kMaxUniformBlocks] = {};
@@ -725,12 +752,22 @@ class GLDriver final : public Driver
 {
 public:
     GLDriver(const GLPlatform& platform, void (*log)(const char*), bool debug, int major, int minor,
-            bool webProfile)
+            bool webProfile, const BlobCache& blobs)
             : platform_(platform),
               log_(log),
               debug_(debug && glDebugMessageCallback != nullptr),
-              webProfile_(webProfile)
+              webProfile_(webProfile),
+              blobs_(blobs)
     {
+#ifndef __EMSCRIPTEN__
+        if (!webProfile_)
+        {
+            GLint formats = 0;
+            glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &formats);
+            caps_.pipelineCache = formats > 0;
+        }
+#endif
+        programBinaries_ = caps_.pipelineCache && (blobs_.retrieve || blobs_.insert);
         if (debug_)
         {
             glEnable(GL_DEBUG_OUTPUT);
@@ -1042,16 +1079,23 @@ public:
             return PipelineHandle();
         }
 
-        const GLuint id = specializeShader(*shader, false, desc.specializationConstants,
-                desc.specializationConstantCount, desc.debugName);
-        if (!id) return PipelineHandle();
         GLPipeline pipeline;
         pipeline.compute = true;
-        pipeline.program = glCreateProgram();
-        glAttachShader(pipeline.program, id);
-        glLinkProgram(pipeline.program);
-        glDetachShader(pipeline.program, id);
-        if (id != shader->id) glDeleteShader(id);
+        const GLBlobKey key = programBinaries_ ? blobKey(computeKey(desc, *shader)) : GLBlobKey();
+        if (programBinaries_ && blobs_.retrieve) pipeline.program = loadProgram(key);
+        pipeline.binary = pipeline.program != 0;
+        if (!pipeline.binary)
+        {
+            const GLuint id = specializeShader(*shader, false, desc.specializationConstants,
+                    desc.specializationConstantCount, desc.debugName);
+            if (!id) return PipelineHandle();
+            pipeline.program = glCreateProgram();
+            retrievable(pipeline.program);
+            glAttachShader(pipeline.program, id);
+            glLinkProgram(pipeline.program);
+            glDetachShader(pipeline.program, id);
+            if (id != shader->id) glDeleteShader(id);
+        }
         GLint linked = GL_FALSE;
         glGetProgramiv(pipeline.program, GL_LINK_STATUS, &linked);
         if (!linked)
@@ -1062,6 +1106,8 @@ public:
             glDeleteProgram(pipeline.program);
             return PipelineHandle();
         }
+        if (!pipeline.binary && programBinaries_ && blobs_.insert)
+            storeProgram(key, pipeline.program);
         label(GL_PROGRAM, pipeline.program, desc.debugName);
 
         for (std::uint32_t i = 0; i < desc.uniformBlockCount; ++i)
@@ -1149,6 +1195,8 @@ public:
         }
         GLShader shader;
         shader.stage = desc.stage;
+        hashText(desc.source, shader.textHash);
+        if (desc.innerSource) hashText(desc.innerSource, shader.textHash + 2);
         const GLenum type = toGLShaderType(desc.stage);
         shader.id = compileShader(type, desc.source, desc.debugName);
         if (!shader.id) return ShaderHandle();
@@ -1617,6 +1665,16 @@ public:
             pipeline.feedback = desc.feedbackVaryingCount > 0;
             return true;
         }
+        if (programBinaries_ && blobs_.retrieve)
+        {
+            pipeline.program = loadProgram(blobKey(programKey(desc, true)));
+            if (pipeline.program)
+            {
+                pipeline.binary = true;
+                pipeline.feedback = desc.feedbackVaryingCount > 0;
+                return true;
+            }
+        }
         const bool extraStages = geometry || control;
         const GLShader* stages[5] = { vertex, fragment, geometry, control, evaluation };
         const bool inner[5] = { extraStages && vertex->innerId != 0, false, false, false,
@@ -1635,6 +1693,7 @@ public:
             return false;
         }
         pipeline.program = glCreateProgram();
+        retrievable(pipeline.program);
         if (!fragment) ids[1] = plain[1] = emptyFragmentShader();
         for (std::uint32_t i = 0; i < 5; ++i)
         {
@@ -1691,6 +1750,8 @@ public:
             if (!shared) glDeleteProgram(pipeline.program);
             return false;
         }
+        if (!shared && !pipeline.binary && programBinaries_ && blobs_.insert)
+            storeProgram(blobKey(programKey(desc, true)), pipeline.program);
 
         pipeline.topology = toGLTopology(desc.topology);
         pipeline.patchVertices = patches ? static_cast<GLint>(desc.patchControlPoints) : 0;
@@ -1854,18 +1915,31 @@ public:
         const GLuint shared = cached ? *cached : 0;
         GLPipeline pipeline;
         if (!beginPipeline(desc, pipeline, shared)) return PipelineHandle();
-        if (!shared) glLinkProgram(pipeline.program);
+        if (!shared && !pipeline.binary) glLinkProgram(pipeline.program);
         if (!finishPipeline(desc, pipeline, shared != 0)) return PipelineHandle();
         keepProgram(key, pipeline.program);
         return handleCast<PipelineHandle>(pipelines_.insert(pipeline));
     }
 
-    GLProgramKey programKey(const PipelineDesc& desc) const
+    // content: the shaders by the hashes of their text instead of their handles, a key that
+    // holds between runs.
+    GLProgramKey programKey(const PipelineDesc& desc, bool content = false) const
     {
         GLProgramKey key;
         const ShaderHandle stages[5] = { desc.vertexShader, desc.fragmentShader,
             desc.geometryShader, desc.tessControlShader, desc.tessEvalShader };
-        for (const ShaderHandle& stage: stages) key.add(&stage, sizeof stage);
+        for (const ShaderHandle& stage: stages)
+        {
+            if (!content)
+            {
+                key.add(&stage, sizeof stage);
+                continue;
+            }
+            const GLShader* shader =
+                    stage.valid() ? shaders_.get(handleCast<ShaderSlot>(stage)) : nullptr;
+            const std::uint64_t none[4] = {};
+            key.add(shader ? shader->textHash : none, sizeof none);
+        }
         key.add(&desc.feedbackVaryingCount, sizeof desc.feedbackVaryingCount);
         for (std::uint32_t i = 0; desc.feedbackVaryings && i < desc.feedbackVaryingCount; ++i)
             key.addName(desc.feedbackVaryings[i]);
@@ -1936,6 +2010,12 @@ public:
             return createPipeline(desc);
         GLPipeline pipeline;
         if (!beginPipeline(desc, pipeline)) return PipelineHandle();
+        if (pipeline.binary)
+        {
+            if (!finishPipeline(desc, pipeline)) return PipelineHandle();
+            keepProgram(programKey(desc), pipeline.program);
+            return handleCast<PipelineHandle>(pipelines_.insert(pipeline));
+        }
         GLPendingLink* link = new GLPendingLink();
         link->keepNames(desc);
         link->program = pipeline.program;
@@ -3139,6 +3219,121 @@ private:
         return caps_.textureASTC;
     }
 
+    static void hashText(const char* text, std::uint64_t* hash)
+    {
+        GLContentHash content;
+        content.add(text, strlen(text));
+        hash[0] = content.first;
+        hash[1] = content.second;
+    }
+
+    static GLBlobKey blobKey(const GLProgramKey& key)
+    {
+        GLContentHash content;
+        content.add(key.bytes.data(), key.bytes.size());
+        GLBlobKey blob;
+        blob.hash[0] = content.first;
+        blob.hash[1] = content.second;
+        return blob;
+    }
+
+    GLProgramKey computeKey(const ComputePipelineDesc& desc, const GLShader& shader) const
+    {
+        GLProgramKey key;
+        key.add(shader.textHash, sizeof shader.textHash);
+        const auto names = [&key](const auto* bindings, std::uint32_t count)
+        {
+            key.add(&count, sizeof count);
+            for (std::uint32_t i = 0; i < count; ++i)
+            {
+                key.add(&bindings[i].slot, sizeof bindings[i].slot);
+                key.addName(bindings[i].name);
+            }
+        };
+        names(desc.uniformBlocks, desc.uniformBlockCount);
+        names(desc.textures, desc.textureCount);
+        names(desc.storageBuffers, desc.storageBufferCount);
+        names(desc.storageTextures, desc.storageTextureCount);
+        key.add(&desc.specializationConstantCount, sizeof desc.specializationConstantCount);
+        for (std::uint32_t i = 0; i < desc.specializationConstantCount; ++i)
+        {
+            key.add(&desc.specializationConstants[i].id, sizeof desc.specializationConstants[i].id);
+            key.add(&desc.specializationConstants[i].u, sizeof desc.specializationConstants[i].u);
+        }
+        return key;
+    }
+
+    // Errors left by earlier calls, of the driver or of the application, so that the next
+    // glGetError answers for the call that follows.
+    static void clearErrors()
+    {
+        for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; ++i)
+        {
+        }
+    }
+
+    void retrievable(GLuint program)
+    {
+#ifndef __EMSCRIPTEN__
+        if (programBinaries_ && blobs_.insert)
+            glProgramParameteri(program, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
+#else
+        (void) program;
+#endif
+    }
+
+    // A program linked in an earlier run, or 0 when there is none or the driver no longer takes
+    // it (after a driver update, for one).
+    GLuint loadProgram(const GLBlobKey& key)
+    {
+#ifndef __EMSCRIPTEN__
+        if (blobBuffer_.size() < 65536) blobBuffer_.resize(65536);
+        std::size_t size = blobs_.retrieve(blobs_.user, &key, sizeof key, blobBuffer_.data(),
+                blobBuffer_.size());
+        if (size > blobBuffer_.size())
+        {
+            blobBuffer_.resize(size);
+            size = blobs_.retrieve(blobs_.user, &key, sizeof key, blobBuffer_.data(), size);
+        }
+        if (size <= sizeof(GLenum) || size > blobBuffer_.size()) return 0;
+        GLenum format;
+        memcpy(&format, blobBuffer_.data(), sizeof format);
+        clearErrors();
+        const GLuint program = glCreateProgram();
+        glProgramBinary(program, format, blobBuffer_.data() + sizeof format,
+                static_cast<GLsizei>(size - sizeof format));
+        const GLenum error = glGetError();
+        GLint linked = GL_FALSE;
+        if (error == GL_NO_ERROR) glGetProgramiv(program, GL_LINK_STATUS, &linked);
+        if (linked) return program;
+        glDeleteProgram(program);
+#else
+        (void) key;
+#endif
+        return 0;
+    }
+
+    void storeProgram(const GLBlobKey& key, GLuint program)
+    {
+#ifndef __EMSCRIPTEN__
+        GLint length = 0;
+        glGetProgramiv(program, GL_PROGRAM_BINARY_LENGTH, &length);
+        if (length <= 0) return;
+        const std::size_t size = sizeof(GLenum) + static_cast<std::size_t>(length);
+        if (blobBuffer_.size() < size) blobBuffer_.resize(size);
+        GLenum format = 0;
+        clearErrors();
+        glGetProgramBinary(program, length, &length, &format, blobBuffer_.data() + sizeof format);
+        if (glGetError() != GL_NO_ERROR || length <= 0) return;
+        memcpy(blobBuffer_.data(), &format, sizeof format);
+        blobs_.insert(blobs_.user, &key, sizeof key, blobBuffer_.data(),
+                sizeof format + static_cast<std::size_t>(length));
+#else
+        (void) key;
+        (void) program;
+#endif
+    }
+
     static void detachShaders(GLuint program)
     {
         GLuint shaders[5];
@@ -3977,6 +4172,9 @@ private:
     void (*log_)(const char*);
     bool debug_;
     bool webProfile_;
+    BlobCache blobs_;
+    bool programBinaries_ = false;
+    ct::Vector<unsigned char> blobBuffer_;
     GLuint emptyFragment_ = 0;
 
     // WebGL links no program without a fragment shader, feedback ones included.
@@ -4122,7 +4320,7 @@ Driver* createGLDriver(const DriverDesc& desc, DriverError* error)
         return nullptr;
     }
     *error = DriverError::None;
-    return new GLDriver(*gl, desc.log, desc.debug, major, minor, desc.webProfile);
+    return new GLDriver(*gl, desc.log, desc.debug, major, minor, desc.webProfile, desc.blobCache);
 }
 
 } // namespace prisma

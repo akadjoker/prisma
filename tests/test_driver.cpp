@@ -247,6 +247,160 @@ bool pixelIs(int x, int y, int r, int g, int b, int tolerance = 1)
     return same;
 }
 
+
+using namespace prisma;
+
+struct MemoryBlobs
+{
+    struct Entry
+    {
+        ct::Vector<unsigned char> key;
+        ct::Vector<unsigned char> value;
+    };
+    ct::Vector<Entry> entries;
+    int inserts = 0;
+    int hits = 0;
+
+    Entry* find(const void* key, std::size_t size)
+    {
+        for (Entry& entry: entries)
+            if (entry.key.size() == size && memcmp(entry.key.data(), key, size) == 0) return &entry;
+        return nullptr;
+    }
+
+    static std::size_t retrieve(void* user, const void* key, std::size_t keySize, void* value,
+            std::size_t valueSize)
+    {
+        MemoryBlobs* blobs = static_cast<MemoryBlobs*>(user);
+        Entry* entry = blobs->find(key, keySize);
+        if (!entry) return 0;
+        if (entry->value.size() <= valueSize)
+        {
+            memcpy(value, entry->value.data(), entry->value.size());
+            ++blobs->hits;
+        }
+        return entry->value.size();
+    }
+
+    static void insert(void* user, const void* key, std::size_t keySize, const void* value,
+            std::size_t valueSize)
+    {
+        MemoryBlobs* blobs = static_cast<MemoryBlobs*>(user);
+        Entry* entry = blobs->find(key, keySize);
+        if (!entry)
+        {
+            blobs->entries.push_back(Entry());
+            entry = &blobs->entries.back();
+            entry->key.resize(keySize);
+            memcpy(entry->key.data(), key, keySize);
+        }
+        entry->value.resize(valueSize);
+        memcpy(entry->value.data(), value, valueSize);
+        ++blobs->inserts;
+    }
+};
+
+// Three drivers in a row share one blob cache: the first fills it, the second draws and
+// dispatches with what it finds there, the third with a cache of garbage.
+void checkBlobCache(DriverDesc desc, PlatformWindow* window)
+{
+    MemoryBlobs blobs;
+    desc.blobCache.user = &blobs;
+    desc.blobCache.retrieve = MemoryBlobs::retrieve;
+    desc.blobCache.insert = MemoryBlobs::insert;
+    for (int round = 0; round < 3; ++round)
+    {
+        if (round == 2)
+            for (MemoryBlobs::Entry& entry: blobs.entries)
+                for (unsigned char& byte: entry.value) byte ^= 0x5A;
+        blobs.hits = 0;
+        blobs.inserts = 0;
+        DriverError error = DriverError::None;
+        Driver* driver = createDriver(desc, &error);
+        CHECK(driver != nullptr);
+        if (!driver) return;
+        readDriver = driver;
+        const bool cached = driver->caps().pipelineCache;
+        const ShaderHandle vertex = makeShader(driver, spec_vert);
+        const ShaderHandle fragment = makeShader(driver, spec_frag);
+        PipelineDesc pipelineDesc;
+        pipelineDesc.vertexShader = vertex;
+        pipelineDesc.fragmentShader = fragment;
+        pipelineDesc.vertexBuffers[0].stride = sizeof(float) * 2;
+        pipelineDesc.vertexBufferCount = 1;
+        pipelineDesc.attributeCount = 1;
+        pipelineDesc.attributes[0].format = VertexFormat::Float2;
+        pipelineDesc.specializationConstantCount = 1;
+        pipelineDesc.specializationConstants[0].id = 1;
+        pipelineDesc.specializationConstants[0].f = 1.0f;
+        const PipelineHandle pipeline = driver->createPipeline(pipelineDesc);
+        const float corners[] = { -1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f,
+            -1.0f, 1.0f };
+        BufferDesc bufferDesc;
+        bufferDesc.size = sizeof(corners);
+        bufferDesc.data = corners;
+        const BufferHandle quad = driver->createBuffer(bufferDesc);
+        CHECK(pipeline.valid() && quad.valid());
+        PipelineHandle compute;
+        ShaderHandle computeShader;
+        BufferHandle results;
+        if (driver->caps().compute)
+        {
+            computeShader = makeShader(driver, push_comp);
+            ComputePipelineDesc computeDesc;
+            computeDesc.shader = computeShader;
+            computeDesc.storageBufferCount = 1;
+            computeDesc.storageBuffers[0].name = "Results";
+            computeDesc.storageBuffers[0].slot = 0;
+            compute = driver->createComputePipeline(computeDesc);
+            BufferDesc resultsDesc;
+            resultsDesc.usage = BufferUsage::Storage;
+            resultsDesc.size = sizeof(std::uint32_t) * 4;
+            results = driver->createBuffer(resultsDesc);
+            CHECK(compute.valid() && results.valid());
+        }
+        pump(window);
+        driver->beginFrame();
+        driver->beginRenderPass(RenderPassDesc());
+        driver->bindPipeline(pipeline);
+        driver->bindVertexBuffer(0, quad, 0);
+        driver->draw(6, 0);
+        driver->endRenderPass();
+        CHECK(pixelIs(160, 120, 255, 255, 0));
+        if (compute.valid())
+        {
+            const std::uint32_t first = 9;
+            driver->setPushConstants(0, &first, 4);
+            driver->beginComputePass();
+            driver->bindPipeline(compute);
+            driver->bindStorageBuffer(0, results, 0, sizeof(std::uint32_t) * 4);
+            driver->dispatch(1, 1, 1);
+            driver->endComputePass();
+        }
+        driver->endFrame();
+        driver->present();
+        if (compute.valid())
+        {
+            std::uint32_t values[4] = {};
+            CHECK(driver->readBuffer(results, 0, sizeof(values), values));
+            CHECK(values[0] == 9 && values[3] == 7);
+            driver->destroy(results);
+            driver->destroy(compute);
+            driver->destroy(computeShader);
+        }
+        driver->destroy(quad);
+        driver->destroy(pipeline);
+        driver->destroy(fragment);
+        driver->destroy(vertex);
+        const int hits = blobs.hits;
+        destroyDriver(driver);
+        readDriver = nullptr;
+        if (round == 0) CHECK(!cached || blobs.inserts > 0);
+        if (round == 1) CHECK(!cached || (hits > 0 && blobs.inserts == 0));
+        if (round == 2) CHECK(!cached || blobs.inserts > 0);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -4758,6 +4912,8 @@ int main(int argc, char** argv)
         driver->destroy(buffer);
         destroyDriver(driver);
     }
+
+    checkBlobCache(desc, window);
 
     if (headlessMode)
     {

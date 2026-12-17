@@ -33,6 +33,8 @@ struct Caps
     bool compressedTextureCopy = false;
     bool occlusionQueries = false;
     bool timerQueries = false;
+    // Compiled pipelines can be kept between runs through DriverDesc::blobCache.
+    bool pipelineCache = false;
     std::uint32_t maxTextureSize = 0;
     std::uint32_t maxCubeTextureSize = 0;
     std::uint32_t max3DTextureSize = 0;

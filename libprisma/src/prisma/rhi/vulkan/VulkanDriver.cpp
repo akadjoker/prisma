@@ -18,6 +18,11 @@ namespace
 {
 
 const std::uint32_t kFramesInFlight = 2;
+// Frames without a new pipeline before the pipeline cache is handed to the application: the first
+// frames of a scene create pipelines frame after frame, and saving inside that burst would only
+// mean saving again.
+const std::uint32_t kPipelineCacheQuietFrames = 120;
+const char kPipelineCacheKey[] = "prisma.vulkan.VkPipelineCache";
 const std::uint64_t kStagingBudget = 64u * 1024u * 1024u;
 const char* const kValidationLayer = "VK_LAYER_KHRONOS_validation";
 
@@ -777,9 +782,10 @@ VkBlendFactor toVkBlendFactor(BlendFactor factor)
 class VulkanDriver final : public Driver
 {
 public:
-    VulkanDriver(const VulkanPlatform& platform, void (*log)(const char*))
+    VulkanDriver(const VulkanPlatform& platform, void (*log)(const char*), const BlobCache& blobs)
             : platform_(platform),
-              log_(log)
+              log_(log),
+              blobs_(blobs)
     {
     }
 
@@ -788,6 +794,8 @@ public:
         if (device_)
         {
             vkDeviceWaitIdle(device_);
+            if (pipelinesCreated_ > 0) savePipelineCache();
+            if (pipelineCache_) vkDestroyPipelineCache(device_, pipelineCache_, nullptr);
             for (VulkanWindow* extra: swapchains_) destroyWindow(extra);
             for (VulkanPipeline& pipeline: pipelines_)
                 vkDestroyPipeline(device_, pipeline.pipeline, nullptr);
@@ -866,10 +874,77 @@ public:
 
         if (!pickPhysicalDevice()) return DriverError::VersionTooLow;
         if (!createDevice()) return DriverError::ContextFailed;
+        createPipelineCache();
+        caps_.pipelineCache = pipelineCache_ != VK_NULL_HANDLE;
         if (!createFrames() || !createDescriptorPools() || !createQueryPools())
             return DriverError::ContextFailed;
         rebuildSwapchain();
         return DriverError::None;
+    }
+
+    // Whether data is a pipeline cache written by this device and driver. The spec has a driver
+    // ignore anything else, but not every driver does.
+    bool compatiblePipelineCache(const ct::Vector<unsigned char>& data) const
+    {
+        if (data.size() < sizeof(VkPipelineCacheHeaderVersionOne)) return false;
+        VkPhysicalDeviceProperties properties;
+        vkGetPhysicalDeviceProperties(physicalDevice_, &properties);
+        VkPipelineCacheHeaderVersionOne header;
+        memcpy(&header, data.data(), sizeof(header));
+        return header.headerSize == sizeof(VkPipelineCacheHeaderVersionOne) &&
+               header.headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+               header.vendorID == properties.vendorID && header.deviceID == properties.deviceID &&
+               memcmp(header.pipelineCacheUUID, properties.pipelineCacheUUID, VK_UUID_SIZE) == 0;
+    }
+
+    void createPipelineCache()
+    {
+        ct::Vector<unsigned char> initial;
+        if (blobs_.retrieve)
+        {
+            unsigned char probe = 0;
+            const std::size_t size = blobs_.retrieve(blobs_.user, kPipelineCacheKey,
+                    sizeof(kPipelineCacheKey), &probe, 0);
+            if (size > 0)
+            {
+                initial.resize(size);
+                if (blobs_.retrieve(blobs_.user, kPipelineCacheKey, sizeof(kPipelineCacheKey),
+                            initial.data(), size) != size)
+                    initial.clear();
+            }
+            if (!compatiblePipelineCache(initial)) initial.clear();
+        }
+        VkPipelineCacheCreateInfo info = {};
+        info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        info.initialDataSize = initial.size();
+        info.pInitialData = initial.data();
+        VkResult result = vkCreatePipelineCache(device_, &info, nullptr, &pipelineCache_);
+        if (result != VK_SUCCESS && !initial.empty())
+        {
+            info.initialDataSize = 0;
+            info.pInitialData = nullptr;
+            result = vkCreatePipelineCache(device_, &info, nullptr, &pipelineCache_);
+            initial.clear();
+        }
+        if (result != VK_SUCCESS) pipelineCache_ = VK_NULL_HANDLE;
+        savedCacheSize_ = initial.size();
+    }
+
+    void savePipelineCache() override
+    {
+        savedPipelines_ = pipelinesCreated_;
+        quietFrames_ = 0;
+        if (!blobs_.insert || !pipelineCache_) return;
+        std::size_t size = 0;
+        if (vkGetPipelineCacheData(device_, pipelineCache_, &size, nullptr) != VK_SUCCESS ||
+                size == 0 || size == savedCacheSize_)
+            return;
+        ct::Vector<unsigned char> data;
+        data.resize(size);
+        if (vkGetPipelineCacheData(device_, pipelineCache_, &size, data.data()) != VK_SUCCESS)
+            return;
+        blobs_.insert(blobs_.user, kPipelineCacheKey, sizeof(kPipelineCacheKey), data.data(), size);
+        savedCacheSize_ = size;
     }
 
     DriverType type() const override { return DriverType::Vulkan; }
@@ -1026,7 +1101,7 @@ public:
             info.stage.pSpecializationInfo = specialization.fill(desc.specializationConstants,
                     desc.specializationConstantCount, &shader, 1);
             info.layout = pipeline.layout;
-            created = vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &info, nullptr,
+            created = vkCreateComputePipelines(device_, pipelineCache_, 1, &info, nullptr,
                               &pipeline.pipeline) == VK_SUCCESS;
         }
         if (!created)
@@ -1035,6 +1110,8 @@ public:
             return PipelineHandle();
         }
         setName(VK_OBJECT_TYPE_PIPELINE, (std::uint64_t) pipeline.pipeline, desc.debugName);
+        ++pipelinesCreated_;
+        quietFrames_ = 0;
         return handleCast<PipelineHandle>(pipelines_.insert(pipeline));
     }
 
@@ -1536,13 +1613,15 @@ public:
         info.pColorBlendState = &blend;
         info.pDynamicState = &dynamic;
         info.layout = pipeline.layout;
-        if (vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &info, nullptr,
+        if (vkCreateGraphicsPipelines(device_, pipelineCache_, 1, &info, nullptr,
                     &pipeline.pipeline) != VK_SUCCESS)
         {
             log("createPipeline: could not create the pipeline");
             return PipelineHandle();
         }
         setName(VK_OBJECT_TYPE_PIPELINE, (std::uint64_t) pipeline.pipeline, desc.debugName);
+        ++pipelinesCreated_;
+        quietFrames_ = 0;
         return handleCast<PipelineHandle>(pipelines_.insert(pipeline));
     }
 
@@ -2852,6 +2931,8 @@ public:
         if (frameReady_) endFrame();
         if (!framePending_) return;
         framePending_ = false;
+        if (pipelinesCreated_ != savedPipelines_ && ++quietFrames_ >= kPipelineCacheQuietFrames)
+            savePipelineCache();
 
         VulkanWindow* windows[kMaxWindows];
         VkSwapchainKHR chains[kMaxWindows];
@@ -5448,6 +5529,12 @@ private:
     VkInstance instance_ = VK_NULL_HANDLE;
     VkDebugUtilsMessengerEXT messenger_ = VK_NULL_HANDLE;
     VkPhysicalDevice physicalDevice_ = VK_NULL_HANDLE;
+    BlobCache blobs_;
+    VkPipelineCache pipelineCache_ = VK_NULL_HANDLE;
+    std::size_t savedCacheSize_ = 0;
+    std::uint64_t pipelinesCreated_ = 0;
+    std::uint64_t savedPipelines_ = 0;
+    std::uint32_t quietFrames_ = 0;
     VkDevice device_ = VK_NULL_HANDLE;
     VkQueue queue_ = VK_NULL_HANDLE;
     std::uint32_t queueFamily_ = 0;
@@ -5592,7 +5679,7 @@ Driver* createVulkanDriver(const DriverDesc& desc, DriverError* error)
         return nullptr;
     }
 
-    VulkanDriver* driver = new VulkanDriver(*vulkan, desc.log);
+    VulkanDriver* driver = new VulkanDriver(*vulkan, desc.log, desc.blobCache);
     *error = driver->init(desc.debug);
     if (*error != DriverError::None)
     {

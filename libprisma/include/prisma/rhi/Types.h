@@ -45,6 +45,20 @@ struct VulkanPlatform
     void (*framebufferSize)(void* user, std::uint32_t* width, std::uint32_t* height) = nullptr;
 };
 
+// Storage the application keeps between runs, for compiled pipelines: OpenGL program binaries
+// and the Vulkan pipeline cache. retrieve returns the size of the value stored for the key, 0 if
+// none, and copies it into value only when it fits in valueSize. insert is called on the render
+// thread; an application that writes files may want to hand the value to another thread. Either
+// function may be null.
+struct BlobCache
+{
+    void* user = nullptr;
+    std::size_t (*retrieve)(void* user, const void* key, std::size_t keySize, void* value,
+            std::size_t valueSize) = nullptr;
+    void (*insert)(void* user, const void* key, std::size_t keySize, const void* value,
+            std::size_t valueSize) = nullptr;
+};
+
 struct DriverDesc
 {
     DriverType type = DriverType::Null;
@@ -55,6 +69,7 @@ struct DriverDesc
     // Limits the capabilities to what WebGL 2 (OpenGL ES 3.0) offers, so a desktop build
     // exercises the same paths as the web.
     bool webProfile = false;
+    BlobCache blobCache;
 };
 
 enum class PipelineStatus : std::uint8_t

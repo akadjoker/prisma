@@ -93,6 +93,10 @@ public:
     // by the first beginFrame that finds the window back.
     virtual void releaseSurface() {}
 
+    // Hands what was compiled since the last save to DriverDesc::blobCache now. The driver also
+    // does it after a while without new pipelines and when it is destroyed.
+    virtual void savePipelineCache() {}
+
     virtual void beginFrame() = 0;
     // A pass starts with no pipeline, vertex or index buffer bound; uniform buffers, textures,
     // storage buffers and storage textures stay bound from earlier passes.
