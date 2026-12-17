@@ -392,6 +392,15 @@ inline bool validAlias(const TextureDesc& desc, std::uint32_t aliasUsage)
            !(aliasUsage & kTextureTransient);
 }
 
+// Pipeline state that needs a capability.
+inline bool rasterFits(const PipelineDesc& desc, const Caps& caps)
+{
+    return (!desc.depthClamp || caps.depthClamp) &&
+           (desc.depthBiasClamp == 0.0f || caps.depthBiasClamp) &&
+           (desc.minSampleShading == 0.0f || caps.sampleShading) && desc.minSampleShading >= 0.0f &&
+           desc.minSampleShading <= 1.0f;
+}
+
 inline bool validTransient(const TextureDesc& desc)
 {
     if (!(desc.usage & kTextureTransient)) return true;

@@ -833,6 +833,87 @@ void checkAliasing(Driver* driver, PlatformWindow* window)
     driver->destroy(second);
 }
 
+void checkPipelineExtras(Driver* driver, PlatformWindow* window)
+{
+    messages = 0;
+    const ShaderHandle vertex = makeShader(driver, spec_vert);
+    const ShaderHandle fragment = makeShader(driver, spec_frag);
+    PipelineDesc desc;
+    desc.vertexShader = vertex;
+    desc.fragmentShader = fragment;
+    desc.vertexBuffers[0].stride = sizeof(float) * 2;
+    desc.vertexBufferCount = 1;
+    desc.attributeCount = 1;
+    desc.attributes[0].format = VertexFormat::Float2;
+    desc.specializationConstantCount = 1;
+    desc.specializationConstants[0].id = 1;
+    desc.specializationConstants[0].f = 1.0f;
+    desc.blend = true;
+    desc.srcColor = BlendFactor::ConstantColor;
+    desc.dstColor = BlendFactor::Zero;
+    desc.srcAlpha = BlendFactor::One;
+    desc.dstAlpha = BlendFactor::Zero;
+    const PipelineHandle tinted = driver->createPipeline(desc);
+    const float corners[] = { -1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f,
+        -1.0f, 1.0f };
+    BufferDesc bufferDesc;
+    bufferDesc.size = sizeof(corners);
+    bufferDesc.data = corners;
+    const BufferHandle quad = driver->createBuffer(bufferDesc);
+    CHECK(tinted.valid() && quad.valid());
+
+    const float half[4] = { 0.5f, 1.0f, 0.0f, 1.0f };
+    pump(window);
+    driver->beginFrame();
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        driver->beginRenderPass(RenderPassDesc());
+        if (pass == 0) driver->setBlendConstants(half);
+        driver->bindPipeline(tinted);
+        driver->bindVertexBuffer(0, quad, 0);
+        driver->draw(6, 0);
+        driver->endRenderPass();
+        if (pass == 0) CHECK(pixelIs(160, 120, 128, 255, 0, 2));
+        else
+            CHECK(pixelIs(160, 120, 0, 0, 0));
+    }
+    driver->endFrame();
+    driver->present();
+    CHECK(messages == 0);
+    if (messages) printf("unexpected: %s\n", lastMessage);
+    messages = 0;
+
+    const Caps& caps = driver->caps();
+    printf("depth clamp %d, bias clamp %d, sample shading %d\n", caps.depthClamp,
+            caps.depthBiasClamp, caps.sampleShading);
+    desc.blend = false;
+    desc.depthClamp = true;
+    PipelineHandle extra = driver->createPipeline(desc);
+    CHECK(extra.valid() == caps.depthClamp);
+    driver->destroy(extra);
+    desc.depthClamp = false;
+    desc.depthBiasConstant = 4.0f;
+    desc.depthBiasClamp = 0.01f;
+    extra = driver->createPipeline(desc);
+    CHECK(extra.valid() == caps.depthBiasClamp);
+    driver->destroy(extra);
+    desc.depthBiasClamp = 0.0f;
+    desc.minSampleShading = 0.5f;
+    extra = driver->createPipeline(desc);
+    CHECK(extra.valid() == caps.sampleShading);
+    driver->destroy(extra);
+    desc.minSampleShading = 2.0f;
+    CHECK(!driver->createPipeline(desc).valid());
+    const int refused = 1 + !caps.depthClamp + !caps.depthBiasClamp + !caps.sampleShading;
+    CHECK(messages == refused);
+    messages = 0;
+
+    driver->destroy(quad);
+    driver->destroy(tinted);
+    driver->destroy(vertex);
+    driver->destroy(fragment);
+}
+
 struct CellPush
 {
     float red;
@@ -1439,6 +1520,7 @@ int main(int argc, char** argv)
         checkCommandLists(driver, window, quad, quadIndices);
         checkMemoryUsage(driver);
         checkAliasing(driver, window);
+        checkPipelineExtras(driver, window);
 
         if (driver->caps().compute)
         {

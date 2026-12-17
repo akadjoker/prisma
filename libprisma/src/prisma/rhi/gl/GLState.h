@@ -59,7 +59,10 @@ public:
     void stencil(const Stencil& stencil);
     void stencilWriteMask(std::uint32_t mask);
     void clearStencil(std::uint32_t value);
-    void depthBias(float constant, float slope);
+    void depthBias(float constant, float slope, float clamp);
+    void blendColor(const float color[4]);
+    void depthClamp(bool enabled);
+    void sampleShading(float minimum);
     void wireframe(bool enabled);
     void alphaToCoverage(bool enabled);
     void invalidateBlend();
@@ -109,7 +112,10 @@ private:
         kClearStencil = 1u << 24,
         kDepthBias = 1u << 25,
         kWireframe = 1u << 26,
-        kAlphaToCoverage = 1u << 27
+        kAlphaToCoverage = 1u << 27,
+        kBlendColor = 1u << 28,
+        kDepthClamp = 1u << 29,
+        kSampleShading = 1u << 30
     };
 
     struct UniformRange
@@ -157,7 +163,10 @@ private:
     std::uint32_t colorMask_ = 15;
     Stencil stencil_;
     std::uint32_t clearStencil_ = 0;
-    float depthBias_[2] = { 0.0f, 0.0f };
+    float depthBias_[3] = { 0.0f, 0.0f, 0.0f };
+    float blendColor_[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    bool depthClamp_ = false;
+    float sampleShading_ = 0.0f;
     bool wireframe_ = false;
     bool alphaToCoverage_ = false;
     std::uint32_t blendFunc_[4] = { 0, 0, 0, 0 };

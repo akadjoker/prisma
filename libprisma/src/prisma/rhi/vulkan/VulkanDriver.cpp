@@ -834,6 +834,12 @@ VkBlendFactor toVkBlendFactor(BlendFactor factor)
             return VK_BLEND_FACTOR_DST_ALPHA;
         case BlendFactor::OneMinusDstAlpha:
             return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+        case BlendFactor::ConstantColor:
+            return VK_BLEND_FACTOR_CONSTANT_COLOR;
+        case BlendFactor::OneMinusConstantColor:
+            return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
+        case BlendFactor::SrcAlphaSaturate:
+            return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
     }
     return VK_BLEND_FACTOR_ONE;
 }
@@ -1563,6 +1569,7 @@ public:
         for (std::uint32_t i = 0; valid && i < desc.uniformBlockCount; ++i)
             if (desc.uniformBlocks[i].slot >= kMaxUniformSlots) valid = false;
         valid = valid && vertexLayoutFits(desc, caps_) && bindingsFit(desc, caps_) &&
+                rasterFits(desc, caps_) &&
                 specializationFits(desc.specializationConstants, desc.specializationConstantCount);
         if (desc.geometryShader.valid() &&
                 (!geometry || geometry->stage != ShaderStage::Geometry || !caps_.geometryShaders))
@@ -1671,6 +1678,8 @@ public:
         raster.depthBiasEnable = desc.depthBiasConstant != 0.0f || desc.depthBiasSlope != 0.0f;
         raster.depthBiasConstantFactor = desc.depthBiasConstant;
         raster.depthBiasSlopeFactor = desc.depthBiasSlope;
+        raster.depthBiasClamp = desc.depthBiasClamp;
+        raster.depthClampEnable = desc.depthClamp;
         raster.cullMode = VK_CULL_MODE_NONE;
         if (desc.cullMode == CullMode::Front) raster.cullMode = VK_CULL_MODE_FRONT_BIT;
         if (desc.cullMode == CullMode::Back) raster.cullMode = VK_CULL_MODE_BACK_BIT;
@@ -1680,6 +1689,8 @@ public:
         VkPipelineMultisampleStateCreateInfo multisample = {};
         multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
         multisample.alphaToCoverageEnable = desc.alphaToCoverage;
+        multisample.sampleShadingEnable = desc.minSampleShading > 0.0f;
+        multisample.minSampleShading = desc.minSampleShading;
         multisample.rasterizationSamples =
                 desc.targets.window ? VK_SAMPLE_COUNT_1_BIT : toSampleCount(desc.targets.samples);
 
@@ -1736,12 +1747,12 @@ public:
         blend.attachmentCount = colorCount;
         blend.pAttachments = blends;
 
-        const VkDynamicState dynamicStates[4] = { VK_DYNAMIC_STATE_VIEWPORT,
+        const VkDynamicState dynamicStates[5] = { VK_DYNAMIC_STATE_VIEWPORT,
             VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_FRONT_FACE,
-            VK_DYNAMIC_STATE_STENCIL_REFERENCE };
+            VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_BLEND_CONSTANTS };
         VkPipelineDynamicStateCreateInfo dynamic = {};
         dynamic.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-        dynamic.dynamicStateCount = 4;
+        dynamic.dynamicStateCount = 5;
         dynamic.pDynamicStates = dynamicStates;
 
         VkPipelineRenderingCreateInfo rendering = {};
@@ -2851,6 +2862,8 @@ public:
         vkCmdBeginRendering(commands, &rendering);
 
         vkCmdSetStencilReference(commands, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
+        const float noColor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        vkCmdSetBlendConstants(commands, noColor);
 
         rec.passActive_ = true;
         rec.passFormats_ = formats;
@@ -2928,6 +2941,12 @@ public:
     {
         if (!r().passActive_) return;
         vkCmdSetStencilReference(cmd(), VK_STENCIL_FACE_FRONT_AND_BACK, reference);
+    }
+
+    void setBlendConstants(const float color[4]) override
+    {
+        if (!r().passActive_ || !color) return;
+        vkCmdSetBlendConstants(cmd(), color);
     }
 
     void bindPipeline(PipelineHandle handle) override
@@ -6276,6 +6295,9 @@ private:
                                    : (counts & VK_SAMPLE_COUNT_2_BIT) ? 2
                                                                       : 1;
                 caps_.wireframe = features.features.fillModeNonSolid;
+                caps_.depthClamp = features.features.depthClamp;
+                caps_.depthBiasClamp = features.features.depthBiasClamp;
+                caps_.sampleShading = features.features.sampleRateShading;
                 caps_.textureBC = features.features.textureCompressionBC;
                 caps_.textureETC2 = features.features.textureCompressionETC2;
                 caps_.textureASTC = features.features.textureCompressionASTC_LDR;
@@ -6441,6 +6463,9 @@ private:
         VkPhysicalDeviceFeatures enabled = {};
         enabled.samplerAnisotropy = caps_.maxAnisotropy > 1.0f;
         enabled.fillModeNonSolid = caps_.wireframe;
+        enabled.depthClamp = caps_.depthClamp;
+        enabled.depthBiasClamp = caps_.depthBiasClamp;
+        enabled.sampleRateShading = caps_.sampleShading;
         enabled.textureCompressionBC = caps_.textureBC;
         enabled.textureCompressionETC2 = caps_.textureETC2;
         enabled.textureCompressionASTC_LDR = caps_.textureASTC;

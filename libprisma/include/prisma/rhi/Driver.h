@@ -171,6 +171,8 @@ public:
     virtual void setViewport(const Viewport& viewport) = 0;
     virtual void setScissor(const Rect& rect) = 0;
     virtual void setStencilReference(std::uint32_t reference) = 0;
+    // The colour of BlendFactor::ConstantColor, inside a pass; each pass starts with 0.
+    virtual void setBlendConstants(const float color[4]) = 0;
     virtual void bindPipeline(PipelineHandle handle) = 0;
     virtual void bindVertexBuffer(std::uint32_t slot, BufferHandle handle,
             std::uint32_t offset) = 0;

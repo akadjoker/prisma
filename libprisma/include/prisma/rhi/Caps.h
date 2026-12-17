@@ -58,6 +58,10 @@ struct Caps
     bool memoryBudget = false;
     // TextureDesc::alias shares memory; without it the texture gets its own.
     bool memoryAliasing = false;
+    // PipelineDesc::depthClamp, depthBiasClamp and minSampleShading.
+    bool depthClamp = false;
+    bool depthBiasClamp = false;
+    bool sampleShading = false;
     bool asyncCompute = false;
     bool asyncTransfer = false;
     std::uint32_t maxTextureSize = 0;

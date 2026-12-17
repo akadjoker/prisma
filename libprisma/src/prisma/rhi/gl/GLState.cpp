@@ -303,19 +303,59 @@ void GLState::clearStencil(std::uint32_t value)
     glClearStencil(static_cast<GLint>(value));
 }
 
-void GLState::depthBias(float constant, float slope)
+void GLState::depthBias(float constant, float slope, float clamp)
 {
-    if ((known_ & kDepthBias) && depthBias_[0] == constant && depthBias_[1] == slope) return;
+    if ((known_ & kDepthBias) && depthBias_[0] == constant && depthBias_[1] == slope &&
+            depthBias_[2] == clamp)
+        return;
     if (constant != 0.0f || slope != 0.0f)
     {
         glEnable(GL_POLYGON_OFFSET_FILL);
-        glPolygonOffset(slope, constant);
+#ifndef PRISMA_GLES
+        if (clamp != 0.0f) glPolygonOffsetClamp(slope, constant, clamp);
+        else
+#endif
+            glPolygonOffset(slope, constant);
     }
     else
         glDisable(GL_POLYGON_OFFSET_FILL);
     depthBias_[0] = constant;
     depthBias_[1] = slope;
+    depthBias_[2] = clamp;
     known_ |= kDepthBias;
+}
+
+void GLState::blendColor(const float color[4])
+{
+    if ((known_ & kBlendColor) && blendColor_[0] == color[0] && blendColor_[1] == color[1] &&
+            blendColor_[2] == color[2] && blendColor_[3] == color[3])
+        return;
+    glBlendColor(color[0], color[1], color[2], color[3]);
+    for (int i = 0; i < 4; ++i) blendColor_[i] = color[i];
+    known_ |= kBlendColor;
+}
+
+void GLState::depthClamp(bool enabled)
+{
+    if (same(kDepthClamp, depthClamp_, enabled)) return;
+    const GLenum kDepthClampEnum = 0x864F;
+    if (enabled) glEnable(kDepthClampEnum);
+    else
+        glDisable(kDepthClampEnum);
+}
+
+void GLState::sampleShading(float minimum)
+{
+    if ((known_ & kSampleShading) && sampleShading_ == minimum) return;
+    if (minimum > 0.0f)
+    {
+        glEnable(GL_SAMPLE_SHADING);
+        glMinSampleShading(minimum);
+    }
+    else
+        glDisable(GL_SAMPLE_SHADING);
+    sampleShading_ = minimum;
+    known_ |= kSampleShading;
 }
 
 void GLState::invalidateBlend() { known_ &= ~(kBlend | kBlendFunc | kBlendEquation | kColorMask); }

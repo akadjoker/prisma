@@ -488,7 +488,11 @@ enum class BlendFactor : std::uint8_t
     DstColor,
     OneMinusDstColor,
     DstAlpha,
-    OneMinusDstAlpha
+    OneMinusDstAlpha,
+    // The colour of Driver::setBlendConstants.
+    ConstantColor,
+    OneMinusConstantColor,
+    SrcAlphaSaturate
 };
 
 enum class StencilOp : std::uint8_t
@@ -705,6 +709,14 @@ struct PipelineDesc
     float depthBiasSlope = 0.0f;
     bool wireframe = false;
     bool alphaToCoverage = false;
+    // Depth past the near and far planes is clamped instead of clipped (Caps::depthClamp), as
+    // for shadow casters behind the light's near plane.
+    bool depthClamp = false;
+    // The largest depth bias, 0 for none (Caps::depthBiasClamp).
+    float depthBiasClamp = 0.0f;
+    // With multisampling, the fragment shader runs for at least this fraction of the samples
+    // of a pixel, 0 to 1; 0 runs it once per pixel (Caps::sampleShading).
+    float minSampleShading = 0.0f;
 
     SpecializationConstant specializationConstants[kMaxSpecializationConstants];
     std::uint32_t specializationConstantCount = 0;

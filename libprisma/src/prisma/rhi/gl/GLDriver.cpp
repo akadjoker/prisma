@@ -530,6 +530,9 @@ struct GLPipeline
     GLState::Stencil stencil;
     float depthBiasConstant = 0.0f;
     float depthBiasSlope = 0.0f;
+    float depthBiasClamp = 0.0f;
+    bool depthClamp = false;
+    float minSampleShading = 0.0f;
     bool wireframe = false;
     bool alphaToCoverage = false;
     bool feedback = false;
@@ -728,6 +731,9 @@ GLenum toGLCompare(CompareOp op)
     return GL_LESS;
 }
 
+const GLenum kConstantColor = 0x8001;
+const GLenum kOneMinusConstantColor = 0x8002;
+
 GLenum toGLBlendFactor(BlendFactor factor)
 {
     switch (factor)
@@ -752,6 +758,12 @@ GLenum toGLBlendFactor(BlendFactor factor)
             return GL_DST_ALPHA;
         case BlendFactor::OneMinusDstAlpha:
             return GL_ONE_MINUS_DST_ALPHA;
+        case BlendFactor::ConstantColor:
+            return kConstantColor;
+        case BlendFactor::OneMinusConstantColor:
+            return kOneMinusConstantColor;
+        case BlendFactor::SrcAlphaSaturate:
+            return GL_SRC_ALPHA_SATURATE;
     }
     return GL_ONE;
 }
@@ -914,6 +926,15 @@ public:
             caps_.maxPatchControlPoints = static_cast<std::uint32_t>(value);
         }
         caps_.transformFeedback = true;
+#ifdef PRISMA_GLES
+        caps_.depthClamp = hasExtension("EXT_depth_clamp");
+        caps_.sampleShading = glMinSampleShading != nullptr && (major > 3 || minor >= 2);
+#else
+        caps_.wireframe = true;
+        caps_.depthClamp = true;
+        caps_.depthBiasClamp = glPolygonOffsetClamp != nullptr;
+        caps_.sampleShading = glMinSampleShading != nullptr;
+#endif
 #if !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
         caps_.multipleWindows = true;
         if (webProfile_)
@@ -931,6 +952,9 @@ public:
             caps_.cubeArrays = false;
             caps_.independentBlend = false;
             caps_.wireframe = false;
+            caps_.depthClamp = false;
+            caps_.depthBiasClamp = false;
+            caps_.sampleShading = false;
             const auto atMost = [](std::uint32_t& value, std::uint32_t limit) {
                 if (value > limit) value = limit;
             };
@@ -976,9 +1000,6 @@ public:
         caps_.timerQueries = glESExt::EXT_disjoint_timer_query;
 #else
         caps_.timerQueries = true;
-#endif
-#ifndef PRISMA_GLES
-        caps_.wireframe = true;
 #endif
 #ifdef PRISMA_GLES
         caps_.floatColorTargets = glESExt::EXT_color_buffer_float;
@@ -1845,9 +1866,11 @@ public:
                 desc.textureCount > PipelineDesc::kMaxTextures ||
                 desc.storageBufferCount > PipelineDesc::kMaxStorageBuffers ||
                 (desc.storageBufferCount > 0 && !caps_.storageBuffersInGraphics) ||
-                desc.targets.colorCount > TargetFormats::kMaxColors || !vertexLayoutFits(desc, caps_))
+                desc.targets.colorCount > TargetFormats::kMaxColors ||
+                !vertexLayoutFits(desc, caps_) || !rasterFits(desc, caps_))
         {
-            log("createPipeline: invalid shader handle or too many attributes or uniform blocks");
+            log("createPipeline: invalid shader handle, too many attributes or uniform blocks, or "
+                "a depth clamp, bias clamp or sample shading the device lacks");
             return false;
         }
         if (!specializationFits(desc.specializationConstants, desc.specializationConstantCount))
@@ -1998,6 +2021,9 @@ public:
         pipeline.stencil.writeMask = desc.stencilWriteMask;
         pipeline.depthBiasConstant = desc.depthBiasConstant;
         pipeline.depthBiasSlope = desc.depthBiasSlope;
+        pipeline.depthBiasClamp = desc.depthBiasClamp;
+        pipeline.depthClamp = desc.depthClamp;
+        pipeline.minSampleShading = desc.minSampleShading;
         pipeline.wireframe = desc.wireframe && caps_.wireframe;
         pipeline.alphaToCoverage = desc.alphaToCoverage;
 
@@ -2573,6 +2599,8 @@ public:
         indexDirty_ = true;
         state_.framebufferSrgb(passOffscreen_);
         stencilReference_ = 0;
+        const float noColor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        state_.blendColor(noColor);
         passWidth_ = width;
         passHeight_ = height;
         state_.viewport(0, 0, static_cast<std::int32_t>(width), static_cast<std::int32_t>(height));
@@ -2642,6 +2670,11 @@ public:
     }
 
     void setStencilReference(std::uint32_t reference) override { stencilReference_ = reference; }
+
+    void setBlendConstants(const float color[4]) override
+    {
+        if (passActive_ && color) state_.blendColor(color);
+    }
 
     void bindPipeline(PipelineHandle handle) override
     {
@@ -4422,7 +4455,10 @@ private:
         GLState::Stencil stencil = pipeline->stencil;
         stencil.reference = stencilReference_;
         state_.stencil(stencil);
-        state_.depthBias(pipeline->depthBiasConstant, pipeline->depthBiasSlope);
+        state_.depthBias(pipeline->depthBiasConstant, pipeline->depthBiasSlope,
+                pipeline->depthBiasClamp);
+        if (caps_.depthClamp) state_.depthClamp(pipeline->depthClamp);
+        if (caps_.sampleShading) state_.sampleShading(pipeline->minSampleShading);
         state_.wireframe(pipeline->wireframe);
         state_.alphaToCoverage(pipeline->alphaToCoverage);
 
