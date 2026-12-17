@@ -1757,6 +1757,70 @@ int main(int argc, char** argv)
         }
         CHECK(!driver->deviceLost());
 
+        {
+            const std::uint32_t kRounds = 40;
+            BufferDesc changingDesc;
+            changingDesc.usage = BufferUsage::Uniform;
+            changingDesc.size = sizeof(Params);
+            changingDesc.update = BufferUpdate::Stream;
+            const BufferHandle changing = driver->createBuffer(changingDesc);
+            TextureDesc cellDesc;
+            cellDesc.width = 1;
+            cellDesc.height = 1;
+            cellDesc.usage = kTextureRenderTarget | kTextureSampled;
+            TextureHandle cells[kRounds];
+            for (TextureHandle& cell: cells) cell = driver->createTexture(cellDesc);
+            PipelineDesc cellPipelineDesc = flatPipelineDesc;
+            cellPipelineDesc.blend = false;
+            cellPipelineDesc.depthTest = false;
+            cellPipelineDesc.targets = TargetFormats();
+            cellPipelineDesc.targets.window = false;
+            cellPipelineDesc.targets.colorCount = 1;
+            cellPipelineDesc.targets.colors[0] = TextureFormat::RGBA8;
+            const PipelineHandle cellPipeline = driver->createPipeline(cellPipelineDesc);
+            CHECK(changing.valid() && cellPipeline.valid());
+
+            messages = 0;
+            pump(window);
+            driver->beginFrame();
+            for (std::uint32_t i = 0; i < kRounds; ++i)
+            {
+                const Params value = { { static_cast<float>(i) / 255.0f, 0.0f, 1.0f, 1.0f },
+                    { 0.0f, 0.0f, 0.0f, 0.0f } };
+                driver->updateBuffer(changing, 0, &value, sizeof value);
+                RenderPassDesc cellPass;
+                cellPass.colors[0].texture = cells[i];
+                cellPass.colorCount = 1;
+                driver->beginRenderPass(cellPass);
+                driver->bindUniformBuffer(2, changing, 0, sizeof(Params));
+                driver->bindPipeline(cellPipeline);
+                driver->bindVertexBuffer(0, buffer, 0);
+                driver->draw(3, 0);
+                driver->endRenderPass();
+            }
+            Rect cellRect;
+            cellRect.width = 1;
+            cellRect.height = 1;
+            std::uint32_t wrong = 0;
+            for (std::uint32_t i = 0; i < kRounds; ++i)
+            {
+                RenderTarget cellTarget;
+                cellTarget.texture = cells[i];
+                unsigned char texel[4] = {};
+                CHECK(driver->readPixels(cellTarget, cellRect, texel));
+                if (texel[0] != i || texel[2] != 255) ++wrong;
+            }
+            CHECK(wrong == 0);
+            if (wrong) printf("updated uniforms: %u of %u cells wrong\n", wrong, kRounds);
+            driver->endFrame();
+            driver->present();
+            CHECK(messages == 0);
+            if (messages) printf("unexpected: %s\n", lastMessage);
+            for (TextureHandle& cell: cells) driver->destroy(cell);
+            driver->destroy(cellPipeline);
+            driver->destroy(changing);
+        }
+
         if (headlessMode)
         {
             TextureDesc hiddenDesc;

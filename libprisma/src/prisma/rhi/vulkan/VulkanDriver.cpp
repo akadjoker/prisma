@@ -52,10 +52,10 @@ struct VulkanBuffer
 {
     enum : std::uint32_t
     {
-        kMaxVersions = 16
+        kMaxVersions = 256
     };
 
-    BufferVersion versions[kMaxVersions];
+    ct::Vector<BufferVersion> versions;
     std::uint32_t versionCount = 0;
     std::uint32_t current = 0;
     std::uint32_t size = 0;
@@ -1023,8 +1023,11 @@ public:
                     memset(buffer->versions[next].mapped, 0, buffer->size);
                 else
                 {
-                    log("updateBuffer: too many versions of this buffer are still in use");
-                    next = previous;
+                    flush();
+                    vkQueueWaitIdle(queue_);
+                    next = previous == 0 ? 1 % buffer->versionCount : 0;
+                    for (std::uint32_t i = 0; i < buffer->versionCount; ++i)
+                        if (i != previous) buffer->versions[i].lastUsedFrame = kNeverUsed;
                 }
             }
             if (next != previous)
@@ -3395,7 +3398,8 @@ private:
         }
         version.mapped = visible ? version.allocation.mapped : nullptr;
         setName(VK_OBJECT_TYPE_BUFFER, (std::uint64_t) version.buffer, name);
-        buffer.versions[buffer.versionCount++] = version;
+        buffer.versions.push_back(version);
+        ++buffer.versionCount;
         return true;
     }
 
