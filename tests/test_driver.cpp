@@ -753,7 +753,10 @@ void checkMemoryUsage(Driver* driver)
             static_cast<unsigned long long>(during.budget >> 20),
             static_cast<unsigned long long>(before.usage >> 20),
             static_cast<unsigned long long>(during.usage >> 20), driver->caps().memoryBudget);
-    CHECK(during.usage >= before.usage + size);
+    // The system's figure is an estimate (lavapipe counts pages touched), so only our own bytes
+    // are certain.
+    CHECK(during.usage >= size);
+    if (driver->type() != DriverType::Vulkan) CHECK(during.usage == before.usage + size);
     CHECK(driver->type() != DriverType::Vulkan || during.budget > during.usage);
     if (driver->type() != DriverType::Vulkan) CHECK(after.usage == before.usage);
     CHECK(messages == 0);

@@ -4782,16 +4782,15 @@ private:
         for (std::uint32_t heap = 0; heap < memory.memoryHeapCount; ++heap)
         {
             if (!(memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
-            if (caps_.memoryBudget)
-            {
-                usage.budget += budget.heapBudget[heap];
-                usage.usage += budget.heapUsage[heap];
-            }
-            else
-            {
-                usage.budget += memory.memoryHeaps[heap].size * 8 / 10;
-                usage.usage += memory_.heapBytes(heap);
-            }
+            const VkDeviceSize size = memory.memoryHeaps[heap].size;
+            const VkDeviceSize own = memory_.heapBytes(heap);
+            VkDeviceSize granted = caps_.memoryBudget ? budget.heapBudget[heap] : 0;
+            VkDeviceSize used = caps_.memoryBudget ? budget.heapUsage[heap] : 0;
+            if (granted == 0) granted = size * 8 / 10;
+            if (granted > size) granted = size;
+            if (used < own) used = own;
+            usage.budget += granted;
+            usage.usage += used;
         }
         return usage;
     }
