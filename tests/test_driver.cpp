@@ -3248,6 +3248,90 @@ int main(int argc, char** argv)
         CHECK(messages == 0);
         if (messages) printf("unexpected: %s\n", lastMessage);
 
+        {
+            TextureDesc transientDesc = msaaDesc;
+            transientDesc.format = TextureFormat::RGBA8;
+            transientDesc.usage = kTextureRenderTarget | kTextureTransient;
+            const TextureHandle transientColor = driver->createTexture(transientDesc);
+            transientDesc.format = TextureFormat::Depth32F;
+            const TextureHandle transientDepth = driver->createTexture(transientDesc);
+            CHECK(transientColor.valid() && transientDepth.valid());
+            messages = 0;
+            transientDesc.usage = kTextureSampled | kTextureRenderTarget | kTextureTransient;
+            CHECK(!driver->createTexture(transientDesc).valid());
+            transientDesc.usage = kTextureRenderTarget | kTextureTransient;
+            transientDesc.mipLevels = 0;
+            CHECK(!driver->createTexture(transientDesc).valid());
+            CHECK(messages == 2);
+            messages = 0;
+
+            RenderPassDesc transientPass;
+            transientPass.colors[0].texture = transientColor;
+            transientPass.colorCount = 1;
+            transientPass.depth.texture = transientDepth;
+            transientPass.resolves[0].texture = resolvedColor;
+            transientPass.colorStore = StoreOp::Discard;
+            transientPass.depthStore = StoreOp::Discard;
+            RenderTarget resolvedTarget;
+            resolvedTarget.texture = resolvedColor;
+            Rect one;
+            one.width = 1;
+            one.height = 1;
+            for (int round = 0; round < 2; ++round)
+            {
+                pump(window);
+                driver->beginFrame();
+                transientPass.clearColor[1] = round == 0 ? 0.0f : 1.0f;
+                driver->beginRenderPass(transientPass);
+                driver->bindUniformBuffer(2, params, kParamRedMid * stride, sizeof(Params));
+                driver->bindPipeline(msaaPipeline);
+                driver->bindVertexBuffer(0, wedge, 0);
+                driver->draw(3, 0);
+                driver->endRenderPass();
+                unsigned char inside[4] = { 0, 0, 0, 0 };
+                unsigned char outside[4] = { 9, 9, 9, 9 };
+                one.x = 40;
+                one.y = 120;
+                CHECK(driver->readPixels(resolvedTarget, one, inside));
+                one.x = 300;
+                one.y = 20;
+                CHECK(driver->readPixels(resolvedTarget, one, outside));
+                CHECK(inside[0] == 255 && inside[1] == 0 && inside[2] == 0);
+                CHECK(outside[0] == 0 && outside[1] == (round == 0 ? 0 : 255) && outside[2] == 0);
+                driver->endFrame();
+                driver->present();
+            }
+            CHECK(messages == 0);
+            if (messages) printf("unexpected: %s\n", lastMessage);
+
+            pump(window);
+            driver->beginFrame();
+            RenderPassDesc loaded = transientPass;
+            loaded.colorLoad = LoadOp::Load;
+            driver->beginRenderPass(loaded);
+            driver->endRenderPass();
+            RenderTarget transientTarget;
+            transientTarget.texture = transientColor;
+            unsigned char texel[4];
+            CHECK(!driver->readPixels(transientTarget, one, texel));
+            driver->bindTexture(3, transientColor, nearest);
+            driver->generateMipmaps(transientColor);
+            driver->clearDepth(transientDepth, 1.0f);
+            TextureCopy copy;
+            copy.source = transientColor;
+            copy.destination = resolvedColor;
+            copy.width = 1;
+            copy.height = 1;
+            driver->copyTexture(copy);
+            CHECK(messages == 6);
+            if (messages != 6) printf("transient refusals: %d\n", messages);
+            messages = 0;
+            driver->endFrame();
+            driver->present();
+            driver->destroy(transientColor);
+            driver->destroy(transientDepth);
+        }
+
         driver->destroy(singlePipeline);
         driver->destroy(msaaPipeline);
         driver->destroy(resolvedDepth);

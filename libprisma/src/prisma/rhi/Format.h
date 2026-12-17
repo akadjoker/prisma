@@ -383,4 +383,18 @@ inline bool validBufferCopy(bool valid, bool sameBuffer, bool sourceIndex, bool 
            static_cast<std::uint64_t>(destinationOffset) + size <= destinationSize;
 }
 
+inline bool validTransient(const TextureDesc& desc)
+{
+    if (!(desc.usage & kTextureTransient)) return true;
+    return desc.usage == (kTextureRenderTarget | kTextureTransient) && desc.mipLevels == 1 &&
+           !desc.data && !desc.generateMipmaps;
+}
+
+inline bool transientLoad(const RenderPassDesc& desc, std::uint32_t usage, bool depth)
+{
+    if (!(usage & kTextureTransient)) return false;
+    return depth ? desc.depthLoad == LoadOp::Load || desc.stencilLoad == LoadOp::Load
+                 : desc.colorLoad == LoadOp::Load;
+}
+
 } // namespace prisma

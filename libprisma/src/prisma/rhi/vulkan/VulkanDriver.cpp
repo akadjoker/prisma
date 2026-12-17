@@ -294,6 +294,7 @@ struct PassTarget
     std::uint32_t mip = 0;
     std::uint32_t layer = 0;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    bool transient = false;
 };
 
 struct VulkanSampler
@@ -551,7 +552,8 @@ bool validSamples(const TextureDesc& desc, std::uint32_t maxSamples)
     if (desc.samples == 1) return true;
     return (desc.samples == 2 || desc.samples == 4 || desc.samples == 8) &&
            desc.samples <= maxSamples && desc.type == TextureType::Texture2D &&
-           desc.mipLevels == 1 && desc.usage == kTextureRenderTarget && !desc.data;
+           desc.mipLevels == 1 && (desc.usage & ~kTextureTransient) == kTextureRenderTarget &&
+           !desc.data;
 }
 
 VkSampleCountFlagBits toSampleCount(std::uint32_t samples)
@@ -1801,8 +1803,7 @@ public:
         setName(VK_OBJECT_TYPE_IMAGE, (std::uint64_t) texture.image, desc.debugName);
 
         imageBarrier(transferCommands(), texture.image, aspectOf(texture.format), 0,
-                texture.mipLevels, 0, layers, VK_IMAGE_LAYOUT_UNDEFINED,
-                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                texture.mipLevels, 0, layers, VK_IMAGE_LAYOUT_UNDEFINED, restLayout(texture));
         if (desc.data && !depth)
         {
             const std::uint32_t images = volume ? 1 : layers;
@@ -1812,7 +1813,7 @@ public:
             if (desc.generateMipmaps && canGenerateMipmaps(desc.format, caps_.floatLinearFiltering))
                 recordMipmaps(texture);
         }
-        texture.bindlessIndex = addBindless(texture.view);
+        if (!(texture.usage & kTextureTransient)) texture.bindlessIndex = addBindless(texture.view);
         return handleCast<TextureHandle>(textures_.insert(texture));
     }
 
@@ -1825,7 +1826,7 @@ public:
                 !validCopy(source, destination, copy,
                         source ? layerCount(*source, copy.sourceMip) : 0,
                         destination ? layerCount(*destination, copy.destinationMip) : 0) ||
-                !destination->copyDestination)
+                !destination->copyDestination || (source->usage & kTextureTransient))
         {
             log("copyTexture: invalid textures, formats or rectangles, or called inside a render "
                 "pass");
@@ -1925,7 +1926,7 @@ public:
     void clearDepth(TextureHandle handle, float depth) override
     {
         const VulkanTexture* texture = textures_.get(handleCast<TextureSlotHandle>(handle));
-        if (passActive_ || !texture || !isDepthFormat(texture->format) ||
+        if (passActive_ || !texture || (texture->usage & kTextureTransient) || !isDepthFormat(texture->format) ||
                 !(texture->usage & kTextureRenderTarget))
         {
             log("clearDepth: not a depth render target, or called inside a render pass");
@@ -1981,7 +1982,7 @@ public:
             const void* data) override
     {
         const VulkanTexture* texture = textures_.get(handleCast<TextureSlotHandle>(handle));
-        if (passActive_ || !texture || !data || isDepthFormat(texture->format) ||
+        if (passActive_ || !texture || (texture->usage & kTextureTransient) || !data || isDepthFormat(texture->format) ||
                 texture->samples > 1 || mip >= texture->mipLevels ||
                 (texture->type != TextureType::Texture3D && layer >= layerCount(*texture, mip)))
         {
@@ -1995,7 +1996,7 @@ public:
             const void* data) override
     {
         const VulkanTexture* texture = textures_.get(handleCast<TextureSlotHandle>(handle));
-        if (passActive_ || !texture || !data || isDepthFormat(texture->format) ||
+        if (passActive_ || !texture || (texture->usage & kTextureTransient) || !data || isDepthFormat(texture->format) ||
                 texture->samples > 1 || region.mip >= texture->mipLevels ||
                 static_cast<std::uint64_t>(region.layer) + region.depth >
                         layerCount(*texture, region.mip) ||
@@ -2012,7 +2013,7 @@ public:
     void generateMipmaps(TextureHandle handle) override
     {
         const VulkanTexture* texture = textures_.get(handleCast<TextureSlotHandle>(handle));
-        if (passActive_ || !texture || texture->samples > 1 ||
+        if (passActive_ || !texture || (texture->usage & kTextureTransient) || texture->samples > 1 ||
                 !canGenerateMipmaps(texture->format, caps_.floatLinearFiltering))
         {
             log("generateMipmaps: invalid handle, a format that cannot be filtered, or called "
@@ -2453,6 +2454,12 @@ public:
                 else
                     formats.colors[i] = texture->format;
 
+                if (transientLoad(desc, texture->usage, isDepth))
+                {
+                    log("beginRenderPass: a transient render target cannot be loaded");
+                    passTargetCount_ = 0;
+                    return;
+                }
                 PassTarget& pass = passTargets_[passTargetCount_++];
                 pass.image = texture->image;
                 pass.aspect = aspectOf(texture->format);
@@ -2460,6 +2467,7 @@ public:
                 pass.layer = texture->type == TextureType::Texture3D ? 0 : target.layer;
                 pass.layout = isDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
                                       : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                pass.transient = (texture->usage & kTextureTransient) != 0;
             }
             for (std::uint32_t i = 0; i <= desc.colorCount; ++i)
             {
@@ -2471,6 +2479,7 @@ public:
                         textures_.get(handleCast<TextureSlotHandle>(target.texture));
                 const TextureFormat format = isDepth ? formats.depth : formats.colors[i];
                 if (!texture || !(texture->usage & kTextureRenderTarget) || formats.samples < 2 ||
+                        (texture->usage & kTextureTransient) ||
                         texture->samples != 1 || texture->format != format ||
                         target.mip >= texture->mipLevels ||
                         target.layer >= layerCount(*texture, target.mip) ||
@@ -2499,7 +2508,9 @@ public:
             for (std::uint32_t i = 0; i < passTargetCount_; ++i)
                 imageBarrier(commands, passTargets_[i].image, passTargets_[i].aspect,
                         passTargets_[i].mip, 1, passTargets_[i].layer, 1,
-                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, passTargets_[i].layout);
+                        passTargets_[i].transient ? passTargets_[i].layout
+                                                  : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        passTargets_[i].layout);
 
             for (std::uint32_t i = 0; i < desc.colorCount; ++i)
             {
@@ -2720,7 +2731,7 @@ public:
     void bindTexture(std::uint32_t slot, TextureHandle texture, SamplerHandle sampler) override
     {
         const VulkanTexture* bound = textures_.get(handleCast<TextureSlotHandle>(texture));
-        if (slot >= kMaxTextureSlots || !bound || bound->samples > 1 ||
+        if (slot >= kMaxTextureSlots || !bound || (bound->usage & kTextureTransient) || bound->samples > 1 ||
                 !samplers_.contains(handleCast<SamplerSlotHandle>(sampler)))
         {
             log("bindTexture: invalid texture handle, sampler handle or slot");
@@ -2757,7 +2768,7 @@ public:
             SamplerHandle sampler) override
     {
         const VulkanTexture* bound = textures_.get(handleCast<TextureSlotHandle>(texture));
-        if (slot >= kMaxTextureSlots || !bound || bound->samples > 1 ||
+        if (slot >= kMaxTextureSlots || !bound || (bound->usage & kTextureTransient) || bound->samples > 1 ||
                 isDepthFormat(bound->format) || mip >= bound->mipLevels ||
                 mip >= VulkanTexture::kMaxMipViews ||
                 !samplers_.contains(handleCast<SamplerSlotHandle>(sampler)))
@@ -3062,9 +3073,10 @@ public:
             storageUsedInPass_ = false;
         }
         for (std::uint32_t i = 0; i < passTargetCount_; ++i)
-            imageBarrier(commands, passTargets_[i].image, passTargets_[i].aspect,
-                    passTargets_[i].mip, 1, passTargets_[i].layer, 1, passTargets_[i].layout,
-                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            if (!passTargets_[i].transient)
+                imageBarrier(commands, passTargets_[i].image, passTargets_[i].aspect,
+                        passTargets_[i].mip, 1, passTargets_[i].layer, 1, passTargets_[i].layout,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         passTargetCount_ = 0;
     }
 
@@ -3551,7 +3563,7 @@ public:
         {
             const VulkanTexture* texture =
                     textures_.get(handleCast<TextureSlotHandle>(source.texture));
-            if (!texture || texture->samples > 1 ||
+            if (!texture || texture->samples > 1 || (texture->usage & kTextureTransient) ||
                     (texture->format != TextureFormat::RGBA8 &&
                             texture->format != TextureFormat::RGBA8Srgb) ||
                     source.mip >= texture->mipLevels ||
@@ -3649,8 +3661,15 @@ private:
                 "mip, no data and a supported sample count");
             return false;
         }
+        if (!validTransient(desc))
+        {
+            log("createTexture: a transient texture is a render target only, with one mip and no "
+                "data");
+            return false;
+        }
 
         const bool depth = isDepthFormat(desc.format);
+        const bool transient = (desc.usage & kTextureTransient) != 0;
         const bool volume = desc.type == TextureType::Texture3D;
         const bool target = (desc.usage & kTextureRenderTarget) != 0;
         texture.type = desc.type;
@@ -3694,6 +3713,11 @@ private:
         if (target)
             image.usage |= depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
                                  : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        if (transient)
+            image.usage = VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
+                          (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+                                 : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+        texture.copyDestination = texture.copyDestination && !transient;
         if (desc.usage & kTextureStorage)
         {
             VkFormatProperties properties = {};
@@ -3744,8 +3768,13 @@ private:
         view.subresourceRange.levelCount = texture.mipLevels;
         view.subresourceRange.layerCount = layers;
 
-        if (!memory_.allocate(requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                    VulkanMemoryKind::Image, &texture.allocation) ||
+        const bool lazy = transient &&
+                          memory_.allocate(requirements,
+                                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                          VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT,
+                                  VulkanMemoryKind::Image, &texture.allocation);
+        if ((!lazy && !memory_.allocate(requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                              VulkanMemoryKind::Image, &texture.allocation)) ||
                 vkBindImageMemory(device_, texture.image, texture.allocation.memory,
                         texture.allocation.offset) != VK_SUCCESS ||
                 vkCreateImageView(device_, &view, nullptr, &texture.view) != VK_SUCCESS)
@@ -3763,6 +3792,13 @@ private:
         return a.type == b.type && a.format == b.format && a.width == b.width &&
                a.height == b.height && a.depth == b.depth && a.mipLevels == b.mipLevels &&
                a.samples == b.samples && a.usage == b.usage;
+    }
+
+    static VkImageLayout restLayout(const VulkanTexture& texture)
+    {
+        if (!(texture.usage & kTextureTransient)) return VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        return isDepthFormat(texture.format) ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                                             : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     }
 
     bool takePrepared(const TextureDesc& desc, VulkanTexture& texture)
@@ -5377,6 +5413,11 @@ private:
         }
         vkGetDeviceQueue(device_, queueFamily_, 0, &queue_);
         memory_.init(physicalDevice_, device_, caps_.bufferAddress);
+        VkPhysicalDeviceMemoryProperties memory = {};
+        vkGetPhysicalDeviceMemoryProperties(physicalDevice_, &memory);
+        for (std::uint32_t i = 0; i < memory.memoryTypeCount; ++i)
+            if (memory.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)
+                caps_.memorylessTargets = true;
         VkFormatProperties depthProperties;
         vkGetPhysicalDeviceFormatProperties(physicalDevice_, VK_FORMAT_D24_UNORM_S8_UINT,
                 &depthProperties);

@@ -211,7 +211,8 @@ bool validSamples(const TextureDesc& desc, std::uint32_t maxSamples)
     if (desc.samples == 1) return true;
     return (desc.samples == 2 || desc.samples == 4 || desc.samples == 8) &&
            desc.samples <= maxSamples && desc.type == TextureType::Texture2D &&
-           desc.mipLevels == 1 && desc.usage == kTextureRenderTarget && !desc.data;
+           desc.mipLevels == 1 && (desc.usage & ~kTextureTransient) == kTextureRenderTarget &&
+           !desc.data;
 }
 
 struct GLSampler
@@ -1334,6 +1335,12 @@ public:
                 "mip, no data and a supported sample count");
             return TextureHandle();
         }
+        if (!validTransient(desc))
+        {
+            log("createTexture: a transient texture is a render target only, with one mip and no "
+                "data");
+            return TextureHandle();
+        }
 
         if ((desc.usage & kTextureRenderTarget) && !floatTargetSupported(desc.format, caps_))
         {
@@ -1416,7 +1423,7 @@ public:
         settleWrites(GL_ALL_BARRIER_BITS);
         const GLTexture* texture = textures_.get(handleCast<TextureSlot>(handle));
         if (passActive_ || !texture || !data || isDepthFormat(texture->format) ||
-                texture->samples > 1 || mip >= texture->mipLevels ||
+                texture->samples > 1 || (texture->usage & kTextureTransient) || mip >= texture->mipLevels ||
                 (texture->type != TextureType::Texture3D && layer >= layerCount(*texture, mip)))
         {
             log("updateTexture: invalid handle, mip or layer, or called inside a render pass");
@@ -1431,7 +1438,7 @@ public:
         settleWrites(GL_ALL_BARRIER_BITS);
         const GLTexture* texture = textures_.get(handleCast<TextureSlot>(handle));
         if (passActive_ || !texture || !data || isDepthFormat(texture->format) ||
-                texture->samples > 1 || region.mip >= texture->mipLevels ||
+                texture->samples > 1 || (texture->usage & kTextureTransient) || region.mip >= texture->mipLevels ||
                 static_cast<std::uint64_t>(region.layer) + region.depth >
                         layerCount(*texture, region.mip) ||
                 !validRegion(texture->format, mipSize(texture->width, region.mip),
@@ -1479,7 +1486,7 @@ public:
     {
         settleWrites(GL_ALL_BARRIER_BITS);
         const GLTexture* texture = textures_.get(handleCast<TextureSlot>(handle));
-        if (passActive_ || !texture || texture->samples > 1 ||
+        if (passActive_ || !texture || texture->samples > 1 || (texture->usage & kTextureTransient) || 
                 !canGenerateMipmaps(texture->format, caps_.floatLinearFiltering))
         {
             log("generateMipmaps: invalid handle, a format that cannot be filtered, or called "
@@ -1498,7 +1505,8 @@ public:
         const GLTexture* destination = textures_.get(handleCast<TextureSlot>(copy.destination));
         if (passActive_ || !validCopy(source, destination, copy,
                                    source ? layerCount(*source, copy.sourceMip) : 0,
-                                   destination ? layerCount(*destination, copy.destinationMip) : 0))
+                                   destination ? layerCount(*destination, copy.destinationMip) : 0) ||
+                ((source->usage | destination->usage) & kTextureTransient))
         {
             log("copyTexture: invalid textures, formats or rectangles, or called inside a render "
                 "pass");
@@ -1613,7 +1621,7 @@ public:
         settleWrites(GL_ALL_BARRIER_BITS);
         const GLTexture* texture = textures_.get(handleCast<TextureSlot>(handle));
         if (passActive_ || !texture || !isDepthFormat(texture->format) || texture->samples > 1 ||
-                !(texture->usage & kTextureRenderTarget))
+                !(texture->usage & kTextureRenderTarget) || (texture->usage & kTextureTransient))
         {
             log("clearDepth: not a depth render target, or called inside a render pass");
             return;
@@ -2409,6 +2417,25 @@ public:
 
         if (passOffscreen_)
         {
+            passTransient_ = 0;
+            for (std::uint32_t i = 0;
+                    i <= desc.colorCount && desc.colorCount <= RenderPassDesc::kMaxColorTargets; ++i)
+            {
+                const bool isDepth = i == desc.colorCount;
+                const GLTexture* texture = textures_.get(
+                        handleCast<TextureSlot>(isDepth ? desc.depth.texture : desc.colors[i].texture));
+                const GLTexture* resolve = textures_.get(handleCast<TextureSlot>(
+                        isDepth ? desc.depthResolve.texture : desc.resolves[i].texture));
+                if ((texture && transientLoad(desc, texture->usage, isDepth)) ||
+                        (resolve && (resolve->usage & kTextureTransient)))
+                {
+                    log("beginRenderPass: a transient render target cannot be loaded or resolved "
+                        "into");
+                    return;
+                }
+                if (texture && (texture->usage & kTextureTransient))
+                    passTransient_ |= isDepth ? kTransientDepth : 1u << i;
+            }
             const GLFramebuffer* found = findFramebuffer(desc);
             if (!found) found = createFramebuffer(desc);
             if (!found)
@@ -2438,6 +2465,7 @@ public:
                 return;
             }
             surface->framebufferSize(surface->user, &width, &height);
+            passTransient_ = 0;
             state_.bindFramebuffer(0);
             passFormats_ = TargetFormats();
             passStencil_ = true;
@@ -2616,7 +2644,8 @@ public:
     {
         const GLTexture* texture = textures_.get(handleCast<TextureSlot>(textureHandle));
         const GLSampler* sampler = samplers_.get(handleCast<SamplerSlot>(samplerHandle));
-        if (!texture || !sampler || texture->samples > 1 || slot >= caps_.maxTextureBindings)
+        if (!texture || !sampler || texture->samples > 1 || (texture->usage & kTextureTransient) ||
+                slot >= caps_.maxTextureBindings)
         {
             log("bindTexture: invalid texture handle, sampler handle or slot");
             return;
@@ -2632,7 +2661,7 @@ public:
         GLTexture* texture = textures_.get(handleCast<TextureSlot>(textureHandle));
         const GLSampler* sampler = samplers_.get(handleCast<SamplerSlot>(samplerHandle));
         if (!texture || !sampler || texture->samples > 1 || isDepthFormat(texture->format) ||
-                mip >= texture->mipLevels || mip >= kMaxMipViews ||
+                (texture->usage & kTextureTransient) || mip >= texture->mipLevels || mip >= kMaxMipViews ||
                 slot >= caps_.maxTextureBindings)
         {
             log("bindTextureMip: invalid texture handle, mip, sampler handle or slot");
@@ -2995,13 +3024,12 @@ public:
 
         GLenum attachments[RenderPassDesc::kMaxColorTargets + 1];
         GLsizei count = 0;
-        if (passColorStore_ == StoreOp::Discard)
-        {
-            if (!passOffscreen_) attachments[count++] = GL_COLOR;
-            for (std::uint32_t i = 0; passOffscreen_ && i < passColorCount_; ++i)
+        if (passColorStore_ == StoreOp::Discard && !passOffscreen_) attachments[count++] = GL_COLOR;
+        for (std::uint32_t i = 0; passOffscreen_ && i < passColorCount_; ++i)
+            if (passColorStore_ == StoreOp::Discard || (passTransient_ & (1u << i)))
                 attachments[count++] = GL_COLOR_ATTACHMENT0 + i;
-        }
-        if (passDepthStore_ == StoreOp::Discard && passHasDepth_)
+        if ((passDepthStore_ == StoreOp::Discard || (passTransient_ & kTransientDepth)) &&
+                passHasDepth_)
         {
             if (!passOffscreen_) attachments[count++] = GL_DEPTH;
             else
@@ -3278,7 +3306,7 @@ public:
         else
         {
             const GLTexture* texture = textures_.get(handleCast<TextureSlot>(source.texture));
-            if (!texture || texture->samples > 1 ||
+            if (!texture || texture->samples > 1 || (texture->usage & kTextureTransient) || 
                     (texture->format != TextureFormat::RGBA8 &&
                             texture->format != TextureFormat::RGBA8Srgb) ||
                     source.mip >= texture->mipLevels ||
@@ -4415,6 +4443,8 @@ private:
     bool passHasDepth_ = false;
     bool passStencil_ = false;
     StoreOp passColorStore_ = StoreOp::Store;
+    static const std::uint32_t kTransientDepth = 1u << 31;
+    std::uint32_t passTransient_ = 0;
     StoreOp passDepthStore_ = StoreOp::Store;
 
     PipelineHandle pipeline_;

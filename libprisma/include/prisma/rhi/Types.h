@@ -188,7 +188,12 @@ enum TextureUsage : std::uint32_t
 {
     kTextureSampled = 1u << 0,
     kTextureRenderTarget = 1u << 1,
-    kTextureStorage = 1u << 2
+    kTextureStorage = 1u << 2,
+    // A render target whose contents live only inside a render pass (an MSAA target that is
+    // resolved, a depth buffer used once): usage kTextureRenderTarget | kTextureTransient, one
+    // mip, no data. Its passes never load it, and nothing else may read or write it. On tiled
+    // GPUs it takes no memory (Caps::memorylessTargets).
+    kTextureTransient = 1u << 3
 };
 
 enum class TextureType : std::uint8_t
