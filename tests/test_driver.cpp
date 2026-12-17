@@ -3997,6 +3997,52 @@ int main(int argc, char** argv)
             messages = 0;
             driver->destroy(largeDepth);
             driver->destroy(smallColor);
+
+            {
+                TextureDesc doomedDesc;
+                doomedDesc.width = 320;
+                doomedDesc.height = 240;
+                doomedDesc.usage = kTextureRenderTarget | kTextureSampled;
+                const TextureHandle doomed = driver->createTexture(doomedDesc);
+                PipelineDesc offscreenDesc = flatPipelineDesc;
+                offscreenDesc.blend = false;
+                offscreenDesc.depthTest = false;
+                offscreenDesc.targets = TargetFormats();
+                offscreenDesc.targets.window = false;
+                offscreenDesc.targets.colorCount = 1;
+                offscreenDesc.targets.colors[0] = TextureFormat::RGBA8;
+                const PipelineHandle offscreen = driver->createPipeline(offscreenDesc);
+                CHECK(doomed.valid() && offscreen.valid());
+                RenderPassDesc doomedPass;
+                doomedPass.colors[0].texture = doomed;
+                doomedPass.colorCount = 1;
+                messages = 0;
+                driver->beginFrame();
+                driver->beginRenderPass(black);
+                driver->endRenderPass();
+                driver->beginRenderPass(doomedPass);
+                driver->destroy(doomed);
+                driver->bindUniformBuffer(2, params, kParamRed * stride, sizeof(Params));
+                driver->bindPipeline(offscreen);
+                driver->bindVertexBuffer(0, buffer, 0);
+                driver->draw(3, 0);
+                driver->endRenderPass();
+                CHECK(pixelIs(160, 120, 0, 0, 0));
+                driver->endFrame();
+                driver->present();
+                CHECK(messages == 0);
+                if (messages) printf("unexpected: %s\n", lastMessage);
+                driver->destroy(offscreen);
+            }
+
+            PipelineDesc zeroStride = flatPipelineDesc;
+            zeroStride.vertexBuffers[0].stride = 0;
+            CHECK(!driver->createPipeline(zeroStride).valid());
+            PipelineDesc shortStride = flatPipelineDesc;
+            shortStride.vertexBuffers[0].stride = 4;
+            CHECK(!driver->createPipeline(shortStride).valid());
+            CHECK(messages == 2);
+            messages = 0;
         }
 
         messages = 0;

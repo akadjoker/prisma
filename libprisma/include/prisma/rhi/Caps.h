@@ -20,6 +20,7 @@ struct Caps
     bool storageWritesInGraphics = false;
     bool debugOutput = false;
     bool floatColorTargets = false;
+    bool halfFloatColorTargets = false;
     bool floatLinearFiltering = false;
     bool wireframe = false;
     bool independentBlend = false;
@@ -41,6 +42,7 @@ struct Caps
     std::uint32_t maxUniformBindings = 0;
     std::uint32_t maxStageUniformBlocks = 0;
     std::uint32_t maxUniformBlockSize = 0;
+    std::uint32_t maxVertexStride = 0;
     std::uint32_t maxColorTargets = 0;
     std::uint32_t maxSamples = 1;
     std::uint32_t maxPatchControlPoints = 0;

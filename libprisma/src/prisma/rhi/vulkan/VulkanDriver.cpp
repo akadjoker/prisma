@@ -1063,9 +1063,7 @@ public:
             if (desc.textures[i].slot >= kMaxTextureSlots) valid = false;
         for (std::uint32_t i = 0; valid && i < desc.uniformBlockCount; ++i)
             if (desc.uniformBlocks[i].slot >= kMaxUniformSlots) valid = false;
-        for (std::uint32_t i = 0; valid && i < desc.attributeCount; ++i)
-            if (desc.attributes[i].buffer >= desc.vertexBufferCount) valid = false;
-        valid = valid && bindingsFit(desc, caps_);
+        valid = valid && vertexLayoutFits(desc, caps_) && bindingsFit(desc, caps_);
         if (desc.geometryShader.valid() &&
                 (!geometry || geometry->stage != ShaderStage::Geometry || !caps_.geometryShaders))
             valid = false;
@@ -4494,6 +4492,7 @@ private:
                 if (caps_.maxStageUniformBlocks > PipelineDesc::kMaxUniformBlocks)
                     caps_.maxStageUniformBlocks = PipelineDesc::kMaxUniformBlocks;
                 caps_.maxUniformBlockSize = properties.limits.maxUniformBufferRange;
+                caps_.maxVertexStride = properties.limits.maxVertexInputBindingStride;
                 caps_.maxColorTargets = properties.limits.maxColorAttachments;
                 const VkSampleCountFlags counts = properties.limits.framebufferColorSampleCounts &
                                                   properties.limits.framebufferDepthSampleCounts &
@@ -4557,6 +4556,7 @@ private:
         caps_.storageBuffersInGraphics = true;
         caps_.storageWritesInGraphics = fragmentStores_;
         caps_.floatColorTargets = true;
+        caps_.halfFloatColorTargets = true;
         return true;
     }
 

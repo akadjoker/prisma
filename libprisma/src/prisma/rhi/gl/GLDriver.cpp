@@ -98,6 +98,8 @@ const GLenum kMaxComputeImageUniforms = 0x91BD;
 const GLenum kShaderStorageBarrierBit = 0x2000;
 const GLenum kTextureMaxAnisotropy = 0x84FE;
 const GLenum kMaxTextureMaxAnisotropy = 0x84FF;
+const GLenum kGpuDisjoint = 0x8FBB;
+const GLenum kMaxVertexAttribStride = 0x82E5;
 static_assert(static_cast<int>(GLState::kMaxTextureUnits) >=
                       static_cast<int>(PipelineDesc::kMaxTextures),
         "the GL texture units must cover the texture slots of a pipeline");
@@ -721,6 +723,15 @@ public:
 #endif
         caps_.versionMajor = static_cast<std::uint32_t>(major);
         caps_.versionMinor = static_cast<std::uint32_t>(minor);
+#ifdef __EMSCRIPTEN__
+        caps_.maxVertexStride = 255;
+#else
+        value = 0;
+        if (caps_.versionMajor > 4 || (caps_.versionMajor == 4 && caps_.versionMinor >= 4) ||
+                (caps_.gles && caps_.versionMinor >= 1))
+            glGetIntegerv(kMaxVertexAttribStride, &value);
+        caps_.maxVertexStride = value > 0 ? static_cast<std::uint32_t>(value) : 2048;
+#endif
         caps_.debugOutput = debug_;
         caps_.occlusionQueries = true;
 #ifdef PRISMA_GLES
@@ -799,6 +810,7 @@ public:
             atMost(caps_.maxUniformBlockSize, 16384);
             atMost(caps_.maxColorTargets, 4);
             atMost(caps_.maxSamples, 4);
+            atMost(caps_.maxVertexStride, 255);
         }
 #endif
         if (caps_.compute)
@@ -836,9 +848,11 @@ public:
 #endif
 #ifdef PRISMA_GLES
         caps_.floatColorTargets = glESExt::EXT_color_buffer_float;
+        caps_.halfFloatColorTargets = glESExt::EXT_color_buffer_half_float;
         caps_.floatLinearFiltering = hasExtension("OES_texture_float_linear");
 #else
         caps_.floatColorTargets = true;
+        caps_.halfFloatColorTargets = true;
         caps_.floatLinearFiltering = true;
 #endif
 
@@ -1104,8 +1118,7 @@ public:
             return TextureHandle();
         }
 
-        if ((desc.usage & kTextureRenderTarget) && isFloatFormat(desc.format) &&
-                !caps_.floatColorTargets)
+        if ((desc.usage & kTextureRenderTarget) && !floatTargetSupported(desc.format, caps_))
         {
             log("createTexture: floating point render targets are not supported");
             return TextureHandle();
@@ -1480,7 +1493,7 @@ public:
                 desc.textureCount > PipelineDesc::kMaxTextures ||
                 desc.storageBufferCount > PipelineDesc::kMaxStorageBuffers ||
                 (desc.storageBufferCount > 0 && !caps_.storageBuffersInGraphics) ||
-                desc.targets.colorCount > TargetFormats::kMaxColors || !validVertexInput(desc))
+                desc.targets.colorCount > TargetFormats::kMaxColors || !vertexLayoutFits(desc, caps_))
         {
             log("createPipeline: invalid shader handle or too many attributes or uniform blocks");
             return false;
@@ -1830,6 +1843,11 @@ public:
         const TextureSlot slot = handleCast<TextureSlot>(handle);
         const GLTexture* texture = textures_.get(slot);
         if (!texture) return;
+        if (passActive_)
+        {
+            deferredTextures_.push_back(handle);
+            return;
+        }
         for (std::size_t i = framebuffers_.size(); i > 0; --i)
         {
             if (!framebufferUses(framebuffers_[i - 1], handle.bits())) continue;
@@ -1936,6 +1954,9 @@ public:
         GLQuery* query = queries_.get(handleCast<QuerySlot>(handle));
         if (!query || !result) return false;
 
+#ifdef __EMSCRIPTEN__
+        wait = false;
+#endif
         const int last = query->type == QueryType::Occlusion ? 0 : 1;
         int best = -1;
         for (std::uint32_t slot = 0; slot < kQuerySlots; ++slot)
@@ -1956,7 +1977,20 @@ public:
             *result = passed ? 1 : 0;
         }
         else
-            *result = readTimestamp(query->ids[best][1]) - readTimestamp(query->ids[best][0]);
+        {
+            const std::uint64_t start = readTimestamp(query->ids[best][0]);
+            const std::uint64_t end = readTimestamp(query->ids[best][1]);
+#ifdef PRISMA_GLES
+            GLint disjoint = 0;
+            glGetIntegerv(kGpuDisjoint, &disjoint);
+            if (disjoint)
+            {
+                query->sequence[best] = 0;
+                return false;
+            }
+#endif
+            *result = end - start;
+        }
         query->sequence[best] = 0;
         return true;
     }
@@ -2228,9 +2262,9 @@ public:
         }
 
         const bool wide = indices->indexFormat == IndexFormat::UInt32;
-        const std::size_t indexSize = wide ? 4 : 2;
-        const std::size_t offset = static_cast<std::size_t>(firstIndex) * indexSize;
-        if (offset + static_cast<std::size_t>(indexCount) * indexSize > indices->size)
+        const std::uint64_t indexSize = wide ? 4 : 2;
+        const std::uint64_t offset = static_cast<std::uint64_t>(firstIndex) * indexSize;
+        if (offset + static_cast<std::uint64_t>(indexCount) * indexSize > indices->size)
         {
             log("drawIndexed: index range is outside the index buffer");
             return;
@@ -2238,10 +2272,10 @@ public:
         const GLenum type = wide ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
         if (instanceCount == 1)
             glDrawElements(pipeline->topology, static_cast<GLsizei>(indexCount), type,
-                    reinterpret_cast<const void*>(offset));
+                    reinterpret_cast<const void*>(static_cast<std::uintptr_t>(offset)));
         else
             glDrawElementsInstanced(pipeline->topology, static_cast<GLsizei>(indexCount), type,
-                    reinterpret_cast<const void*>(offset), static_cast<GLsizei>(instanceCount));
+                    reinterpret_cast<const void*>(static_cast<std::uintptr_t>(offset)), static_cast<GLsizei>(instanceCount));
     }
 
     void drawIndirect(BufferHandle handle, std::uint32_t offset, std::uint32_t drawCount,
@@ -2454,7 +2488,10 @@ public:
                         passStencil_ ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT;
         }
         if (count > 0) glInvalidateFramebuffer(GL_FRAMEBUFFER, count, attachments);
+        for (std::size_t i = 0; i < deferredTextures_.size(); ++i) destroy(deferredTextures_[i]);
+        deferredTextures_.clear();
     }
+
     void endFrame() override {}
 
     void present() override
@@ -2546,10 +2583,16 @@ public:
 
     ReadbackHandle requestReadback(const RenderTarget& source, const Rect& rect) override
     {
+        const std::uint64_t bytes = static_cast<std::uint64_t>(rect.width) * rect.height * 4;
+        if (bytes == 0 || bytes > 0xFFFFFFFFull)
+        {
+            log("requestReadback: empty or too large rectangle");
+            return ReadbackHandle();
+        }
         GLReadback readback;
         readback.width = rect.width;
         readback.height = rect.height;
-        readback.bytes = rect.width * rect.height * 4;
+        readback.bytes = static_cast<std::uint32_t>(bytes);
         readback.flip = !source.texture.valid();
         glGenBuffers(1, &readback.buffer);
         glBindBuffer(GL_PIXEL_PACK_BUFFER, readback.buffer);
@@ -3192,14 +3235,6 @@ private:
         return &framebuffers_[framebuffers_.size() - 1];
     }
 
-    static bool validVertexInput(const PipelineDesc& desc)
-    {
-        if (desc.vertexBufferCount > PipelineDesc::kMaxVertexBuffers) return false;
-        for (std::uint32_t i = 0; i < desc.attributeCount && i < PipelineDesc::kMaxAttributes; ++i)
-            if (desc.attributes[i].buffer >= desc.vertexBufferCount) return false;
-        return true;
-    }
-
     void rotateStreamBuffer(GLBuffer* buffer, std::uint32_t offset, std::uint32_t size)
     {
         const std::uint32_t next = (buffer->current + 1) % GLBuffer::kVersions;
@@ -3550,6 +3585,7 @@ private:
     bool surfacesUsed_ = false;
     bool mainDrawn_ = false;
     bool frameOpen_ = false;
+    ct::Vector<TextureHandle> deferredTextures_;
     std::uint32_t editUnit_ = 0;
     bool contextWarned_ = false;
     mutable bool contextLost_ = false;

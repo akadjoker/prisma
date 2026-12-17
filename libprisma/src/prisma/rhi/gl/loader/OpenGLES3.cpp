@@ -24,6 +24,7 @@ namespace glESExt
 	bool EXT_disjoint_timer_query = false;
 	
 	bool  EXT_color_buffer_float = false;
+	bool  EXT_color_buffer_half_float = false;
 
 	bool EXT_geometry_shader = false;
 	bool EXT_tessellation_shader = false;
@@ -966,7 +967,8 @@ bool initOpenGLExtensions()
 		glPatchParameteri = ( PFNGLPATCHPARAMETERIPROC ) platformGetProcAddress( "glPatchParameteri" );
 	}
 
-	glESExt::EXT_color_buffer_float = checkExtensionSupported( "GL_EXT_color_buffer_float" ) || checkExtensionSupported( "GL_EXT_color_buffer_half_float" );
+	glESExt::EXT_color_buffer_float = checkExtensionSupported( "GL_EXT_color_buffer_float" );
+	glESExt::EXT_color_buffer_half_float = glESExt::EXT_color_buffer_float || checkExtensionSupported( "GL_EXT_color_buffer_half_float" );
 	glESExt::OES_compressed_ETC1_RGB8_texture = checkExtensionSupported( "GL_OES_compressed_ETC1_RGB8_texture" );
 	glESExt::EXT_texture_border_clamp = checkExtensionSupported( "GL_EXT_texture_border_clamp" ) ||
 	                                    checkExtensionSupported( "GL_OES_texture_border_clamp" ) ||

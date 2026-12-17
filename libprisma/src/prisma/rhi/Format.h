@@ -184,6 +184,69 @@ bool bindingsFit(const Desc& desc, const Caps& caps)
     return true;
 }
 
+inline std::uint32_t vertexFormatBytes(VertexFormat format)
+{
+    switch (format)
+    {
+        case VertexFormat::Float1:
+        case VertexFormat::Half2:
+        case VertexFormat::UByte4Norm:
+        case VertexFormat::Byte4Norm:
+        case VertexFormat::UShort2Norm:
+        case VertexFormat::Short2Norm:
+        case VertexFormat::Int1010102Norm:
+        case VertexFormat::UByte4:
+        case VertexFormat::UInt1:
+            return 4;
+        case VertexFormat::Float2:
+        case VertexFormat::Half4:
+        case VertexFormat::UShort4Norm:
+        case VertexFormat::Short4Norm:
+        case VertexFormat::UShort4:
+        case VertexFormat::UInt2:
+            return 8;
+        case VertexFormat::Float3:
+        case VertexFormat::UInt3:
+            return 12;
+        case VertexFormat::Float4:
+        case VertexFormat::UInt4:
+            return 16;
+    }
+    return 16;
+}
+
+inline bool vertexLayoutFits(const PipelineDesc& desc, const Caps& caps)
+{
+    if (desc.vertexBufferCount > PipelineDesc::kMaxVertexBuffers ||
+            desc.attributeCount > PipelineDesc::kMaxAttributes)
+        return false;
+    for (std::uint32_t i = 0; i < desc.vertexBufferCount; ++i)
+        if (desc.vertexBuffers[i].stride > caps.maxVertexStride) return false;
+    for (std::uint32_t i = 0; i < desc.attributeCount; ++i)
+    {
+        const VertexAttribute& attribute = desc.attributes[i];
+        if (attribute.buffer >= desc.vertexBufferCount) return false;
+        const std::uint32_t stride = desc.vertexBuffers[attribute.buffer].stride;
+        if (stride == 0 ||
+                static_cast<std::uint64_t>(attribute.offset) + vertexFormatBytes(attribute.format) >
+                        stride)
+            return false;
+    }
+    return true;
+}
+
+inline bool isHalfFloatFormat(TextureFormat format)
+{
+    return format == TextureFormat::RGBA16F || format == TextureFormat::R16F ||
+           format == TextureFormat::RG16F;
+}
+
+inline bool floatTargetSupported(TextureFormat format, const Caps& caps)
+{
+    if (!isFloatFormat(format) || caps.floatColorTargets) return true;
+    return caps.halfFloatColorTargets && isHalfFloatFormat(format);
+}
+
 inline bool isFloat32Format(TextureFormat format)
 {
     return format == TextureFormat::R32F || format == TextureFormat::RG32F ||

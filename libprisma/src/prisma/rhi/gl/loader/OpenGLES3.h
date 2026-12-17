@@ -47,6 +47,7 @@ namespace glESExt
 	extern bool EXT_texture_filter_anisotropic;
 
 	extern bool EXT_color_buffer_float;
+	extern bool EXT_color_buffer_half_float;
 	
 	extern bool IMG_texture_compression_pvrtc;
 	extern bool EXT_texture_compression_s3tc;
