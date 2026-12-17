@@ -1329,6 +1329,16 @@ public:
             log("createTexture: invalid format or size, or cube map arrays are not supported");
             return TextureHandle();
         }
+        // GL cannot share memory: an alias follows the same rules with memory of its own.
+        const GLTexture* alias =
+                desc.alias.valid() ? textures_.get(handleCast<TextureSlot>(desc.alias)) : nullptr;
+        if (desc.alias.valid() && (!alias || !validAlias(desc, alias->usage)))
+        {
+            log("createTexture: alias must be a render target or storage texture without views, "
+                "and the texture a render target or storage texture without data, mipmap "
+                "generation or view formats");
+            return TextureHandle();
+        }
         if (!supportedFormat(desc))
         {
             log("createTexture: compressed format not supported, or used as a render target or "

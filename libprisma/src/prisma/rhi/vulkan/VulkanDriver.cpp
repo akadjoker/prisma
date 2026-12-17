@@ -288,6 +288,16 @@ struct VulkanTexture
     std::uint32_t requestedUsage = 0;
     VkImageUsageFlags imageUsage = 0;
     VkImageCreateFlags imageFlags = 0;
+    std::uint32_t aliasGroup = 0;
+};
+
+// Textures sharing one piece of memory: it is freed with the last of them, and active is the
+// image that last took it over.
+struct AliasGroup
+{
+    VulkanAllocation allocation;
+    std::uint32_t members = 0;
+    VkImage active = VK_NULL_HANDLE;
 };
 
 struct PreparedTexture
@@ -991,7 +1001,7 @@ public:
                 vkDestroyImageView(device_, texture.view, nullptr);
                 if (!lastOwner(texture.image)) continue;
                 vkDestroyImage(device_, texture.image, nullptr);
-                memory_.free(texture.allocation);
+                if (releaseMemory(texture)) memory_.free(texture.allocation);
             }
             for (VulkanSampler& sampler: samplers_)
                 vkDestroySampler(device_, sampler.sampler, nullptr);
@@ -1921,7 +1931,7 @@ public:
 
     void prepareTexture(const TextureDesc& desc) override
     {
-        if (desc.data) return;
+        if (desc.data || desc.alias.valid()) return;
         VulkanTexture texture;
         if (!buildTexture(desc, texture)) return;
         PreparedTexture entry;
@@ -1936,7 +1946,12 @@ public:
     TextureHandle createTexture(const TextureDesc& desc) override
     {
         VulkanTexture texture;
-        if (!takePrepared(desc, texture) && !buildTexture(desc, texture)) return TextureHandle();
+        if (desc.alias.valid())
+        {
+            if (!buildAlias(desc, texture)) return TextureHandle();
+        }
+        else if (!takePrepared(desc, texture) && !buildTexture(desc, texture))
+            return TextureHandle();
         const bool depth = isDepthFormat(desc.format);
         const bool volume = desc.type == TextureType::Texture3D;
         const std::uint32_t layers = imageLayers(texture);
@@ -1955,6 +1970,66 @@ public:
         }
         if (!(texture.usage & kTextureTransient)) texture.bindlessIndex = addBindless(texture.view);
         return handleCast<TextureHandle>(textures_.insert(texture));
+    }
+
+    // A texture over the memory of desc.alias; both join the alias's group, and the new one
+    // holds the memory, as its first barrier from UNDEFINED discards what was there.
+    bool buildAlias(const TextureDesc& desc, VulkanTexture& texture)
+    {
+        VulkanTexture* source = textures_.get(handleCast<TextureSlotHandle>(desc.alias));
+        if (!source || !validAlias(desc, source->usage) ||
+                imageOwners_.find((std::uint64_t) source->image))
+        {
+            log("createTexture: alias must be a render target or storage texture without views, "
+                "and the texture a render target or storage texture without data, mipmap "
+                "generation or view formats");
+            return false;
+        }
+        std::uint32_t group = source->aliasGroup;
+        if (!group)
+        {
+            group = nextAliasGroup_++;
+            AliasGroup created;
+            created.allocation = source->allocation;
+            created.members = 1;
+            created.active = source->image;
+            aliasGroups_.put(group, created);
+            source->aliasGroup = group;
+        }
+        AliasGroup* shared = aliasGroups_.find(group);
+        if (!buildTexture(desc, texture, &shared->allocation)) return false;
+        texture.aliasGroup = group;
+        ++shared->members;
+        shared->active = texture.image;
+        return true;
+    }
+
+    // Whether the memory of a destroyed texture is freed: shared memory goes with the last.
+    bool releaseMemory(const VulkanTexture& texture)
+    {
+        if (!texture.aliasGroup) return true;
+        AliasGroup* group = aliasGroups_.find(texture.aliasGroup);
+        if (!group || --group->members > 0) return false;
+        aliasGroups_.erase(texture.aliasGroup);
+        return true;
+    }
+
+    // Before a texture is written: if another texture of its memory wrote last, everything
+    // before is made visible and the image starts from UNDEFINED, as Wicked's aliasing barrier.
+    void takeMemory(const VulkanTexture& texture, VkCommandBuffer commands)
+    {
+        if (!texture.aliasGroup) return;
+        AliasGroup* group = aliasGroups_.find(texture.aliasGroup);
+        if (!group || group->active == texture.image) return;
+        if (!r().implicit)
+        {
+            log("a texture sharing memory takes it over on the frame's own list only");
+            return;
+        }
+        group->active = texture.image;
+        fullBarrier(commands);
+        imageBarrier(commands, texture.image, aspectOf(texture.format), 0, texture.mipLevels, 0,
+                imageLayers(texture), VK_IMAGE_LAYOUT_UNDEFINED, restLayout(texture));
     }
 
     void copyTexture(const TextureCopy& copy) override
@@ -1999,6 +2074,7 @@ public:
         region.extent.depth = 1;
 
         VkCommandBuffer commands = transferCommands();
+        takeMemory(*destination, commands);
         imageBarrier(commands, source->image, aspect, copy.sourceMip, 1, sourceLayer, 1,
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         imageBarrier(commands, destination->image, aspect, copy.destinationMip, 1, destinationLayer,
@@ -2230,7 +2306,7 @@ public:
         if (lastOwner(texture->image))
         {
             item.image = texture->image;
-            item.allocation = texture->allocation;
+            if (releaseMemory(*texture)) item.allocation = texture->allocation;
         }
         item.view = texture->view;
         item.bindlessTexture = texture->bindlessIndex;
@@ -2597,6 +2673,7 @@ public:
                     return;
                 }
                 formats.samples = texture->samples;
+                takeMemory(*texture, commands);
                 views[i] = attachmentView(*texture, target.mip, target.layer);
                 if (!views[i])
                 {
@@ -2654,6 +2731,7 @@ public:
                     rec.passTargetCount_ = 0;
                     return;
                 }
+                takeMemory(*texture, commands);
                 resolveViews[i] = attachmentView(*texture, target.mip, target.layer);
                 if (!resolveViews[i])
                 {
@@ -3853,7 +3931,8 @@ private:
         if (log_) log_(message);
     }
 
-    bool buildTexture(const TextureDesc& desc, VulkanTexture& texture)
+    bool buildTexture(const TextureDesc& desc, VulkanTexture& texture,
+            const VulkanAllocation* borrowed = nullptr)
     {
         const std::uint32_t largest = desc.width > desc.height ? desc.width : desc.height;
         if (desc.format == TextureFormat::None || desc.width == 0 || desc.height == 0 ||
@@ -3993,6 +4072,24 @@ private:
         VkMemoryRequirements requirements;
         vkGetImageMemoryRequirements(device_, texture.image, &requirements);
 
+        if (borrowed)
+        {
+            const bool fits = requirements.size <= borrowed->size &&
+                              borrowed->offset % requirements.alignment == 0 &&
+                              (requirements.memoryTypeBits & (1u << borrowed->type));
+            if (!fits || vkBindImageMemory(device_, texture.image, borrowed->memory,
+                                 borrowed->offset) != VK_SUCCESS)
+            {
+                log("createTexture: the texture does not fit in the memory of its alias");
+                vkDestroyImage(device_, texture.image, nullptr);
+                return false;
+            }
+            texture.allocation = *borrowed;
+            if (createFullView(texture)) return true;
+            log("createTexture: could not create the view");
+            vkDestroyImage(device_, texture.image, nullptr);
+            return false;
+        }
         const bool lazy = transient &&
                           memory_.allocate(requirements,
                                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
@@ -4087,9 +4184,10 @@ private:
             const char* debugName) override
     {
         const VulkanTexture* source = textures_.get(handleCast<TextureSlotHandle>(handle));
-        if (!source || !(source->viewFormats & formatBit(format)))
+        if (!source || !(source->viewFormats & formatBit(format)) || source->aliasGroup)
         {
-            log("createTextureView: invalid texture, or a format not in its viewFormats");
+            log("createTextureView: invalid texture, a format not in its viewFormats, or a "
+                "texture sharing memory");
             return TextureHandle();
         }
         VulkanTexture view;
@@ -5122,6 +5220,7 @@ private:
         const std::uint32_t firstLayer = volume ? 0 : region.layer;
         const std::uint32_t layers = volume ? 1 : region.depth;
         VkCommandBuffer commands = transferCommands();
+        takeMemory(texture, commands);
         imageBarrier(commands, texture.image, VK_IMAGE_ASPECT_COLOR_BIT, region.mip, 1, firstLayer,
                 layers, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -5866,6 +5965,7 @@ private:
                 general = rec.generalImages_[j].texture == binding.texture &&
                           rec.generalImages_[j].mip == binding.mip;
             if (general) continue;
+            takeMemory(*texture, commands);
             imageBarrier(commands, texture->image, VK_IMAGE_ASPECT_COLOR_BIT, binding.mip, 1, 0,
                     imageLayers(*texture), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                     VK_IMAGE_LAYOUT_GENERAL);
@@ -6384,6 +6484,7 @@ private:
                 return false;
         }
         caps_.commandLists = true;
+        caps_.memoryAliasing = true;
         main_.owner = this;
         main_.implicit = true;
         main_.pools = &descriptorPools_[0];
@@ -7040,6 +7141,8 @@ private:
     ct::Vector<std::uint32_t> freeBindlessTextures_;
     ct::Vector<std::uint32_t> freeBindlessSamplers_;
     ct::HashMap<std::uint64_t, std::uint32_t> imageOwners_;
+    ct::HashMap<std::uint32_t, AliasGroup> aliasGroups_;
+    std::uint32_t nextAliasGroup_ = 1;
     std::uint64_t frameNumber_ = 0;
     std::uint64_t stagingBytes_ = 0;
 

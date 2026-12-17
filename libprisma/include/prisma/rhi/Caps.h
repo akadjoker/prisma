@@ -56,6 +56,8 @@ struct Caps
     // Driver::memoryUsage gives the budget the system grants the application; without it the
     // budget is an estimate from the size of the memory, or 0 when unknown.
     bool memoryBudget = false;
+    // TextureDesc::alias shares memory; without it the texture gets its own.
+    bool memoryAliasing = false;
     bool asyncCompute = false;
     bool asyncTransfer = false;
     std::uint32_t maxTextureSize = 0;

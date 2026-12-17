@@ -87,6 +87,7 @@ void VulkanMemory::fill(const Block& block, std::uint64_t offset, VkDeviceSize s
     allocation->size = size;
     allocation->mapped = block.mapped ? static_cast<char*>(block.mapped) + offset : nullptr;
     allocation->block = block.id;
+    allocation->type = block.type;
 }
 
 bool VulkanMemory::takeFromBlocks(std::uint32_t type, VulkanMemoryKind kind,

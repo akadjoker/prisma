@@ -261,6 +261,14 @@ struct TextureDesc
     // plain colour formats with as many bytes per texel, or the sRGB twin of a compressed one.
     const TextureFormat* viewFormats = nullptr;
     std::uint32_t viewFormatCount = 0;
+    // Shares the memory of alias, a texture the GPU writes (render target or storage), as
+    // textures used in different parts of a frame can. Writing either one makes the other's
+    // contents undefined: a pass, dispatch, clear, copy or upload into one takes the memory over
+    // (on the frame's own list), and the other must be written again before it is read. Both
+    // stay valid handles; the memory lives until the last of them is destroyed. Must fit in the
+    // alias's memory; no data, mips generated, views or transient textures (Caps::memoryAliasing:
+    // without it each texture has memory of its own, with the same rules).
+    TextureHandle alias;
 };
 
 const std::uint32_t kMaxViewFormats = 8;

@@ -758,6 +758,81 @@ void checkMemoryUsage(Driver* driver)
     CHECK(messages == 0);
 }
 
+bool clearAndRead(Driver* driver, PlatformWindow* window, TextureHandle texture, float red,
+        float green, float blue)
+{
+    pump(window);
+    driver->beginFrame();
+    RenderPassDesc pass;
+    pass.colors[0].texture = texture;
+    pass.colorCount = 1;
+    pass.clearColor[0] = red;
+    pass.clearColor[1] = green;
+    pass.clearColor[2] = blue;
+    driver->beginRenderPass(pass);
+    driver->endRenderPass();
+    driver->endFrame();
+    driver->present();
+    RenderTarget target;
+    target.texture = texture;
+    Rect rect;
+    rect.x = 7;
+    rect.y = 9;
+    rect.width = 1;
+    rect.height = 1;
+    unsigned char texel[4] = {};
+    return driver->readPixels(target, rect, texel) && texel[0] == red * 255 &&
+           texel[1] == green * 255 && texel[2] == blue * 255;
+}
+
+void checkAliasing(Driver* driver, PlatformWindow* window)
+{
+    messages = 0;
+    TextureDesc desc;
+    desc.width = 512;
+    desc.height = 512;
+    desc.format = TextureFormat::RGBA8;
+    desc.usage = kTextureSampled | kTextureRenderTarget;
+    const TextureHandle first = driver->createTexture(desc);
+    const MemoryUsage before = driver->memoryUsage();
+    desc.alias = first;
+    const TextureHandle second = driver->createTexture(desc);
+    const MemoryUsage after = driver->memoryUsage();
+    CHECK(first.valid() && second.valid());
+    if (driver->caps().memoryAliasing) CHECK(after.usage < before.usage + 512 * 512 * 4);
+    printf("memory aliasing %d\n", driver->caps().memoryAliasing);
+
+    CHECK(clearAndRead(driver, window, first, 1.0f, 0.0f, 0.0f));
+    CHECK(clearAndRead(driver, window, second, 0.0f, 1.0f, 0.0f));
+    CHECK(clearAndRead(driver, window, first, 0.0f, 0.0f, 1.0f));
+    driver->destroy(first);
+    for (int frame = 0; frame < 3; ++frame)
+        CHECK(clearAndRead(driver, window, second, 1.0f, 1.0f, 0.0f));
+    CHECK(messages == 0);
+    if (messages) printf("unexpected: %s\n", lastMessage);
+    messages = 0;
+
+    TextureDesc sampled;
+    sampled.width = 16;
+    sampled.height = 16;
+    const TextureHandle plain = driver->createTexture(sampled);
+    desc.alias = plain;
+    CHECK(!driver->createTexture(desc).valid());
+    desc.alias = second;
+    const unsigned char texels[4] = {};
+    desc.data = texels;
+    CHECK(!driver->createTexture(desc).valid());
+    desc.data = nullptr;
+    desc.width = 1024;
+    const TextureHandle larger = driver->createTexture(desc);
+    CHECK(larger.valid() != driver->caps().memoryAliasing);
+    CHECK(messages == (driver->caps().memoryAliasing ? 3 : 2));
+    messages = 0;
+    driver->destroy(larger);
+    driver->destroy(plain);
+    driver->destroy(second);
+}
+
 struct CellPush
 {
     float red;
@@ -1363,6 +1438,7 @@ int main(int argc, char** argv)
         if (driver->caps().compute) checkBufferAddresses(driver, window);
         checkCommandLists(driver, window, quad, quadIndices);
         checkMemoryUsage(driver);
+        checkAliasing(driver, window);
 
         if (driver->caps().compute)
         {

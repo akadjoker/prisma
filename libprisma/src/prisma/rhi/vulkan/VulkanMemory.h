@@ -18,6 +18,7 @@ struct VulkanAllocation
     VkDeviceSize size = 0;
     void* mapped = nullptr;
     std::uint32_t block = 0;
+    std::uint32_t type = 0;
 
     bool valid() const { return memory != VK_NULL_HANDLE; }
 };

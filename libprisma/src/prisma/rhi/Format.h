@@ -383,6 +383,15 @@ inline bool validBufferCopy(bool valid, bool sameBuffer, bool sourceIndex, bool 
            static_cast<std::uint64_t>(destinationOffset) + size <= destinationSize;
 }
 
+// The rules of TextureDesc::alias that do not depend on the backend.
+inline bool validAlias(const TextureDesc& desc, std::uint32_t aliasUsage)
+{
+    const std::uint32_t written = kTextureRenderTarget | kTextureStorage;
+    return !desc.data && !desc.generateMipmaps && desc.viewFormatCount == 0 &&
+           (desc.usage & written) && !(desc.usage & kTextureTransient) && (aliasUsage & written) &&
+           !(aliasUsage & kTextureTransient);
+}
+
 inline bool validTransient(const TextureDesc& desc)
 {
     if (!(desc.usage & kTextureTransient)) return true;
