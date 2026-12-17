@@ -786,6 +786,19 @@ public:
             caps_.cubeArrays = false;
             caps_.independentBlend = false;
             caps_.wireframe = false;
+            const auto atMost = [](std::uint32_t& value, std::uint32_t limit) {
+                if (value > limit) value = limit;
+            };
+            atMost(caps_.maxTextureSize, 2048);
+            atMost(caps_.maxCubeTextureSize, 2048);
+            atMost(caps_.max3DTextureSize, 256);
+            atMost(caps_.maxArrayLayers, 256);
+            atMost(caps_.maxStageTextures, 16);
+            atMost(caps_.maxUniformBindings, 24);
+            atMost(caps_.maxStageUniformBlocks, 12);
+            atMost(caps_.maxUniformBlockSize, 16384);
+            atMost(caps_.maxColorTargets, 4);
+            atMost(caps_.maxSamples, 4);
         }
 #endif
         if (caps_.compute)

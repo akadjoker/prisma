@@ -350,6 +350,7 @@ int main(int argc, char** argv)
     desc.vulkan = &vulkan;
     desc.log = captureLog;
     desc.debug = true;
+    desc.webProfile = hasArgument(argc, argv, "web");
 
     DriverError error = DriverError::None;
     Driver* driver = createDriver(desc, &error);
@@ -3277,8 +3278,9 @@ int main(int argc, char** argv)
             }
         }
 
+        CHECK(driver->caps().geometryShaders || desc.webProfile);
+        if (driver->caps().geometryShaders)
         {
-            CHECK(driver->caps().geometryShaders);
             const ShaderHandle pointsGeometry = makeShader(driver, points_geom);
             const ShaderHandle adjacencyGeometry = makeShader(driver, adjacency_geom);
             CHECK(pointsGeometry.valid());
@@ -3373,8 +3375,9 @@ int main(int argc, char** argv)
             driver->destroy(pointsGeometry);
         }
 
+        CHECK(driver->caps().tessellation || desc.webProfile);
+        if (driver->caps().tessellation)
         {
-            CHECK(driver->caps().tessellation);
             CHECK(driver->caps().maxPatchControlPoints >= 3);
             const ShaderHandle notchControl = makeShader(driver, notch_tesc);
             const ShaderHandle notchEvaluation = makeShader(driver, notch_tese);
@@ -3656,8 +3659,9 @@ int main(int argc, char** argv)
             driver->destroy(coverageMsaa);
         }
 
+        CHECK(driver->caps().independentBlend || desc.webProfile);
+        if (driver->caps().independentBlend)
         {
-            CHECK(driver->caps().independentBlend);
             TextureDesc blendTargetDesc;
             blendTargetDesc.width = 4;
             blendTargetDesc.height = 4;
