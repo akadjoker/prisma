@@ -1967,22 +1967,24 @@ public:
     {
         if (frameReady_ || framePending_) present();
         if (deviceLost_) return;
-        if (!offscreen_ && !mainWindow_.surface && !createMainSurface()) return;
         trimPrepared(false);
         frameSubmitted_ = false;
+        mainWindow_.acquired = false;
         for (VulkanWindow* extra: swapchains_) extra->acquired = false;
 
+        bool windowReady = offscreen_ || mainWindow_.surface || createMainSurface();
         std::uint32_t width = 0;
         std::uint32_t height = 0;
-        window_->platform.framebufferSize(window_->platform.user, &width, &height);
-        if (width == 0 || height == 0) return;
-        if (window_->images.empty() || width != window_->requestedWidth ||
-                height != window_->requestedHeight || presentModeDirty_)
+        if (windowReady)
+            window_->platform.framebufferSize(window_->platform.user, &width, &height);
+        windowReady = windowReady && width > 0 && height > 0;
+        if (windowReady && (window_->images.empty() || width != window_->requestedWidth ||
+                                   height != window_->requestedHeight || presentModeDirty_))
         {
             presentModeDirty_ = false;
             window_->requestedWidth = width;
             window_->requestedHeight = height;
-            if (!rebuildSwapchain()) return;
+            windowReady = rebuildSwapchain();
         }
 
         Frame& frame = frames_[frameIndex_];
@@ -1997,29 +1999,25 @@ public:
         lastSet_ = VK_NULL_HANDLE;
         lastTextureSet_ = VK_NULL_HANDLE;
 
-        if (offscreen_)
+        if (windowReady && offscreen_)
+        {
             window_->imageIndex =
                     (window_->imageIndex + 1) % static_cast<std::uint32_t>(window_->images.size());
-        else
+            mainWindow_.acquired = true;
+        }
+        else if (windowReady)
         {
             const VkResult acquired = vkAcquireNextImageKHR(device_, window_->swapchain, UINT64_MAX,
                     frame.imageAvailable, VK_NULL_HANDLE, &window_->imageIndex);
-            if (acquired == VK_ERROR_OUT_OF_DATE_KHR)
-            {
-                rebuildSwapchain();
-                return;
-            }
-            if (acquired == VK_ERROR_SURFACE_LOST_KHR)
-            {
-                releaseSurface();
-                return;
-            }
             if (!checkDevice(acquired)) return;
-            if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR)
-            {
+            if (acquired == VK_SUCCESS || acquired == VK_SUBOPTIMAL_KHR)
+                mainWindow_.acquired = true;
+            else if (acquired == VK_ERROR_OUT_OF_DATE_KHR)
+                rebuildSwapchain();
+            else if (acquired == VK_ERROR_SURFACE_LOST_KHR)
+                releaseSurface();
+            else
                 log("Vulkan: could not acquire a swapchain image");
-                return;
-            }
         }
 
         vkResetFences(device_, 1, &frame.inFlight);
@@ -2042,6 +2040,7 @@ public:
             log("beginRenderPass: a compute pass is still open");
             return;
         }
+        passSkipped_ = false;
         if (!frameReady_ && !passOffscreen_) return;
         if (!frameReady_)
         {
@@ -2209,7 +2208,11 @@ public:
         }
         else
         {
-            if (desc.swapchain.valid() && !useSwapchain(desc.swapchain)) return;
+            if (desc.swapchain.valid() ? !useSwapchain(desc.swapchain) : !mainWindow_.acquired)
+            {
+                passSkipped_ = true;
+                return;
+            }
             SwapchainImage& target = window_->images[window_->imageIndex];
             transition(commands, target,
                     desc.colorLoad == LoadOp::Load ? target.layout : VK_IMAGE_LAYOUT_UNDEFINED,
@@ -2633,11 +2636,14 @@ public:
         VkSemaphore signals[kMaxWindows];
         std::uint32_t signalCount = 0;
         std::uint32_t waitCount = pendingWaits(waits, stages, true);
-        SwapchainImage& target = mainWindow_.images[mainWindow_.imageIndex];
-        transition(frame.commands, target, target.layout,
-                offscreen_ ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
-                           : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-        if (!offscreen_) signals[signalCount++] = target.renderFinished;
+        if (mainWindow_.acquired)
+        {
+            SwapchainImage& target = mainWindow_.images[mainWindow_.imageIndex];
+            transition(frame.commands, target, target.layout,
+                    offscreen_ ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+                               : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+            if (!offscreen_) signals[signalCount++] = target.renderFinished;
+        }
         for (VulkanWindow* extra: swapchains_)
         {
             if (!extra->acquired) continue;
@@ -2692,7 +2698,8 @@ public:
         VkSemaphore finished[kMaxWindows];
         VkResult results[kMaxWindows];
         std::uint32_t count = 0;
-        if (!offscreen_) windows[count++] = &mainWindow_;
+        if (!offscreen_ && mainWindow_.acquired) windows[count++] = &mainWindow_;
+        mainWindow_.acquired = false;
         for (VulkanWindow* extra: swapchains_)
             if (extra->acquired && count < kMaxWindows) windows[count++] = extra;
         for (std::uint32_t i = 0; i < count; ++i)
@@ -2838,8 +2845,10 @@ public:
     std::uint32_t pendingWaits(VkSemaphore* waits, VkPipelineStageFlags* stages, bool final)
     {
         std::uint32_t count = 0;
-        const bool mainUsed = final || mainWindow_.images[mainWindow_.imageIndex].layout ==
-                                               VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        const bool mainUsed =
+                mainWindow_.acquired &&
+                (final || mainWindow_.images[mainWindow_.imageIndex].layout ==
+                                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         if (!frameSubmitted_ && !offscreen_ && mainUsed)
         {
             frameSubmitted_ = true;
@@ -2891,7 +2900,7 @@ public:
             ready = acquired == VK_ERROR_OUT_OF_DATE_KHR && rebuildSwapchain();
         }
         window_ = &mainWindow_;
-        log("beginRenderPass: the swapchain is not ready");
+        if (width > 0 && height > 0) log("beginRenderPass: the swapchain is not ready");
         return false;
     }
 
@@ -3060,7 +3069,7 @@ public:
                 VulkanWindow** slot = swapchains_.get(handleCast<SwapchainSlot>(source.swapchain));
                 window = slot && (*slot)->acquired ? *slot : nullptr;
             }
-            if (!frameReady_ || !window || !window->canRead ||
+            if (!frameReady_ || !window || !window->acquired || !window->canRead ||
                     window->images[window->imageIndex].layout == VK_IMAGE_LAYOUT_UNDEFINED)
             {
                 log("readPixels: the window can only be read during a frame, after drawing to it");
@@ -3961,6 +3970,7 @@ private:
     const VulkanPipeline* prepareDraw(std::uint64_t vertexEnd, std::uint32_t instanceCount)
     {
         const VulkanPipeline* pipeline = pipelines_.get(handleCast<PipelineSlot>(pipeline_));
+        if (passSkipped_) return nullptr;
         if (!passActive_ || !pipeline || pipeline->compute || instanceCount == 0)
         {
             log("draw: no active render pass, no pipeline bound in this pass or no instances");
@@ -5119,6 +5129,7 @@ private:
     bool mailbox_ = false;
     bool presentModeDirty_ = false;
     bool passActive_ = false;
+    bool passSkipped_ = false;
     bool computeActive_ = false;
     bool storageUsedInPass_ = false;
     bool fragmentStores_ = false;

@@ -1729,6 +1729,56 @@ int main(int argc, char** argv)
         }
         CHECK(!driver->deviceLost());
 
+        if (headlessMode)
+        {
+            TextureDesc hiddenDesc;
+            hiddenDesc.width = 4;
+            hiddenDesc.height = 4;
+            hiddenDesc.usage = kTextureRenderTarget | kTextureSampled;
+            const TextureHandle hidden = driver->createTexture(hiddenDesc);
+            CHECK(hidden.valid());
+            RenderPassDesc hiddenPass;
+            hiddenPass.colors[0].texture = hidden;
+            hiddenPass.colorCount = 1;
+            hiddenPass.clearColor[0] = 1.0f;
+            hiddenPass.clearColor[1] = 0.0f;
+            hiddenPass.clearColor[2] = 0.0f;
+            RenderTarget hiddenTarget;
+            hiddenTarget.texture = hidden;
+            Rect corner;
+            corner.width = 1;
+            corner.height = 1;
+            unsigned char texel[4] = {};
+
+            messages = 0;
+            headlessMain.width = 0;
+            headlessMain.height = 0;
+            driver->beginFrame();
+            driver->beginRenderPass(hiddenPass);
+            driver->endRenderPass();
+            if (driver->caps().compute)
+            {
+                driver->beginComputePass();
+                driver->endComputePass();
+            }
+            driver->beginRenderPass(black);
+            driver->bindUniformBuffer(2, params, kParamGreen * stride, sizeof(Params));
+            driver->bindPipeline(flat);
+            driver->bindVertexBuffer(0, quad, 0);
+            driver->bindIndexBuffer(quadIndices);
+            driver->drawIndexed(6, 0);
+            driver->endRenderPass();
+            CHECK(driver->readPixels(hiddenTarget, corner, texel));
+            CHECK(texel[0] == 255 && texel[1] == 0 && texel[2] == 0);
+            driver->endFrame();
+            driver->present();
+            headlessMain.width = 320;
+            headlessMain.height = 240;
+            CHECK(messages == 0);
+            if (messages) printf("unexpected: %s\n", lastMessage);
+            driver->destroy(hidden);
+        }
+
         {
             char blockName[16] = "Params";
             PipelineDesc deferredDesc = flatPipelineDesc;
