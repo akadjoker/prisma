@@ -57,6 +57,8 @@ private:
     };
 
     std::uint32_t findType(std::uint32_t typeBits, VkMemoryPropertyFlags wanted) const;
+    bool allocateOfType(std::uint32_t type, const VkMemoryRequirements& requirements,
+            VulkanMemoryKind kind, VulkanAllocation* allocation);
     bool createBlock(VkDeviceSize size, std::uint32_t type, VulkanMemoryKind kind, bool dedicated,
             Block* block) const;
     void releaseBlock(const Block& block) const;

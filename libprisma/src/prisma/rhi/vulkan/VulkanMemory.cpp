@@ -99,9 +99,26 @@ bool VulkanMemory::takeFromBlocks(std::uint32_t type, VulkanMemoryKind kind,
 bool VulkanMemory::allocate(const VkMemoryRequirements& requirements, VkMemoryPropertyFlags wanted,
         VulkanMemoryKind kind, VulkanAllocation* allocation)
 {
-    const std::uint32_t type = findType(requirements.memoryTypeBits, wanted);
-    if (type == UINT32_MAX) return false;
+    std::uint32_t typeBits = requirements.memoryTypeBits;
+    VkMemoryPropertyFlags flags = wanted;
+    for (;;)
+    {
+        const std::uint32_t type = findType(typeBits, flags);
+        if (type != UINT32_MAX)
+        {
+            if (allocateOfType(type, requirements, kind, allocation)) return true;
+            typeBits &= ~(1u << type);
+            continue;
+        }
+        if (!(flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) return false;
+        flags &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        typeBits = requirements.memoryTypeBits;
+    }
+}
 
+bool VulkanMemory::allocateOfType(std::uint32_t type, const VkMemoryRequirements& requirements,
+        VulkanMemoryKind kind, VulkanAllocation* allocation)
+{
     const bool dedicated = requirements.size > kBlockSize / 2;
     if (!dedicated)
     {
