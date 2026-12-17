@@ -657,6 +657,8 @@ struct AccelerationStructureDesc
     const RayGeometry* geometries = nullptr;
     std::uint32_t geometryCount = 0;
     std::uint32_t maxInstances = 0;
+    // A bottom level that Driver::refitBottomLevel may update after its vertices move.
+    bool allowUpdate = false;
     const char* debugName = nullptr;
 };
 

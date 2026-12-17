@@ -99,6 +99,7 @@ public:
     }
     void destroy(AccelerationStructureHandle) override {}
     void buildTopLevel(AccelerationStructureHandle, const RayInstance*, std::uint32_t) override {}
+    void refitBottomLevel(AccelerationStructureHandle) override {}
     void bindAccelerationStructure(std::uint32_t, AccelerationStructureHandle) override {}
     SwapchainHandle createSwapchain(const SwapchainDesc&) override
     {

@@ -105,6 +105,9 @@ public:
     // Rebuilds a top level from count instances; commands recorded after it see the new one.
     virtual void buildTopLevel(AccelerationStructureHandle top, const RayInstance* instances,
             std::uint32_t count) = 0;
+    // Updates a bottom level made with allowUpdate from the current contents of its buffers:
+    // same triangles, moved vertices. Top levels holding it need buildTopLevel again.
+    virtual void refitBottomLevel(AccelerationStructureHandle bottom) = 0;
     // `layout(set = 5, binding = slot) uniform accelerationStructureEXT`, for draws and
     // dispatches; slot below kMaxAccelerationStructures.
     virtual void bindAccelerationStructure(std::uint32_t slot, AccelerationStructureHandle top) = 0;

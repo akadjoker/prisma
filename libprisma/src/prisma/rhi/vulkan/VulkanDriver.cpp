@@ -360,6 +360,9 @@ struct VulkanAccel
     bool built = false;
     std::uint32_t maxInstances = 0;
     VkDeviceSize scratchSize = 0;
+    VkDeviceSize updateScratchSize = 0;
+    VkBuildAccelerationStructureFlagsKHR flags = 0;
+    ct::Vector<RayGeometry> geometries;
 };
 
 struct Garbage
@@ -3401,6 +3404,8 @@ public:
         build.type = desc.top ? VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR
                               : VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
         build.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+        if (desc.allowUpdate && !desc.top)
+            build.flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
         build.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
         build.geometryCount = static_cast<std::uint32_t>(geometries.size());
         build.pGeometries = geometries.data();
@@ -3413,6 +3418,11 @@ public:
         accel.top = desc.top;
         accel.maxInstances = desc.maxInstances;
         accel.scratchSize = sizes.buildScratchSize;
+        accel.updateScratchSize = sizes.updateScratchSize;
+        accel.flags = build.flags;
+        if (build.flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR)
+            for (std::uint32_t i = 0; i < desc.geometryCount; ++i)
+                accel.geometries.push_back(desc.geometries[i]);
         if (!rawBuffer(sizes.accelerationStructureSize,
                     VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, false, desc.debugName,
                     accel.storage))
@@ -3513,6 +3523,38 @@ public:
         build.pGeometries = &geometry;
         build.dstAccelerationStructure = top->handle;
         top->built = recordBuild(build, &range, top->scratchSize);
+    }
+
+    void refitBottomLevel(AccelerationStructureHandle handle) override
+    {
+        if (onList("refitBottomLevel: not on a command list")) return;
+        VulkanAccel* bottom = accels_.get(handleCast<AccelSlot>(handle));
+        ct::Vector<VkAccelerationStructureGeometryKHR> geometries;
+        ct::Vector<VkAccelerationStructureBuildRangeInfoKHR> ranges;
+        AccelerationStructureDesc desc;
+        if (bottom)
+        {
+            desc.geometries = bottom->geometries.data();
+            desc.geometryCount = static_cast<std::uint32_t>(bottom->geometries.size());
+        }
+        if (!bottom || bottom->top || !bottom->built ||
+                !(bottom->flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) ||
+                r().passActive_ || !bottomGeometry(desc, geometries, ranges))
+        {
+            log("refitBottomLevel: not a built bottom level made with allowUpdate, its buffers "
+                "are gone, or inside a render pass");
+            return;
+        }
+        VkAccelerationStructureBuildGeometryInfoKHR build = {};
+        build.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
+        build.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+        build.flags = bottom->flags;
+        build.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+        build.geometryCount = static_cast<std::uint32_t>(geometries.size());
+        build.pGeometries = geometries.data();
+        build.srcAccelerationStructure = bottom->handle;
+        build.dstAccelerationStructure = bottom->handle;
+        recordBuild(build, ranges.data(), bottom->updateScratchSize);
     }
 
     void bindAccelerationStructure(std::uint32_t slot, AccelerationStructureHandle handle) override

@@ -1152,6 +1152,106 @@ void checkRayCompute(Driver* driver, PlatformWindow* window, AccelerationStructu
     driver->destroy(vertices);
 }
 
+// A refittable quad over x < 0 at z = 0 moves to x > 0, z = 0.25; the same rays must follow it.
+void checkRayRefit(Driver* driver, PlatformWindow* window, AccelerationStructureHandle fixed,
+        AccelerationStructureHandle top)
+{
+    messages = 0;
+    float corners[] = { -1.0f, -1.0f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f, 1.0f, 0.0f, -1.0f, -1.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, -1.0f, 1.0f, 0.0f };
+    BufferDesc vertexDesc;
+    vertexDesc.update = BufferUpdate::Dynamic;
+    vertexDesc.size = sizeof(corners);
+    vertexDesc.data = corners;
+    const BufferHandle vertices = driver->createBuffer(vertexDesc);
+    RayGeometry geometry;
+    geometry.vertexBuffer = vertices;
+    geometry.vertexCount = 6;
+    AccelerationStructureDesc bottomDesc;
+    bottomDesc.geometries = &geometry;
+    bottomDesc.geometryCount = 1;
+    bottomDesc.allowUpdate = true;
+    const AccelerationStructureHandle moving = driver->createAccelerationStructure(bottomDesc);
+
+    const ShaderHandle shader = makeShader(driver, ray_comp);
+    ComputePipelineDesc desc;
+    desc.shader = shader;
+    desc.storageBufferCount = 1;
+    desc.storageBuffers[0].name = "Results";
+    desc.storageBuffers[0].slot = 0;
+    const PipelineHandle pipeline = driver->createComputePipeline(desc);
+    BufferHandle results[2];
+    BufferDesc resultsDesc;
+    resultsDesc.usage = BufferUsage::Storage;
+    resultsDesc.size = sizeof(std::uint32_t) * 16;
+    for (BufferHandle& each: results) each = driver->createBuffer(resultsDesc);
+    CHECK(moving.valid() && pipeline.valid() && results[1].valid());
+
+    RayInstance instance;
+    instance.bottom = moving;
+    instance.id = 9;
+    const std::uint32_t mask = 0xFF;
+    pump(window);
+    driver->beginFrame();
+    for (int run = 0; run < 2; ++run)
+    {
+        if (run == 1)
+        {
+            for (int v = 0; v < 6; ++v)
+            {
+                corners[v * 3] += 1.0f;
+                corners[v * 3 + 2] = 0.25f;
+            }
+            driver->updateBuffer(vertices, 0, corners, sizeof(corners));
+            driver->refitBottomLevel(moving);
+        }
+        driver->buildTopLevel(top, &instance, 1);
+        driver->setPushConstants(0, &mask, sizeof(mask));
+        driver->beginComputePass();
+        driver->bindPipeline(pipeline);
+        driver->bindAccelerationStructure(0, top);
+        driver->bindStorageBuffer(0, results[run], 0, sizeof(std::uint32_t) * 16);
+        driver->dispatch(1, 1, 1);
+        driver->endComputePass();
+    }
+    driver->endFrame();
+    driver->present();
+    CHECK(messages == 0);
+    if (messages) printf("unexpected: %s\n", lastMessage);
+    messages = 0;
+
+    bool expected = true;
+    for (int run = 0; run < 2; ++run)
+    {
+        std::uint32_t values[16] = {};
+        CHECK(driver->readBuffer(results[run], 0, sizeof(values), values));
+        for (int i = 0; i < 8; ++i)
+        {
+            const bool hit = run == 0 ? i < 4 : i >= 4;
+            const std::uint32_t id = hit ? 9 : 0xFFFFFFFFu;
+            const std::uint32_t distance = hit ? (run == 0 ? 1000 : 1250) : 0;
+            if (values[i] != id || values[8 + i] != distance)
+            {
+                printf("ray refit: run %d ray %d gave id %u t %u, wanted %u t %u\n", run, i,
+                        values[i], values[8 + i], id, distance);
+                expected = false;
+            }
+        }
+    }
+    CHECK(expected);
+
+    driver->refitBottomLevel(fixed);
+    driver->refitBottomLevel(top);
+    CHECK(messages == 2);
+    messages = 0;
+
+    for (BufferHandle each: results) driver->destroy(each);
+    driver->destroy(pipeline);
+    driver->destroy(shader);
+    driver->destroy(moving);
+    driver->destroy(vertices);
+}
+
 void checkRayQueries(Driver* driver, PlatformWindow* window)
 {
     messages = 0;
@@ -1248,6 +1348,7 @@ void checkRayQueries(Driver* driver, PlatformWindow* window)
     messages = 0;
 
     checkRayCompute(driver, window, bottom, top);
+    checkRayRefit(driver, window, bottom, top);
 
     driver->destroy(pipeline);
     driver->destroy(quad);

@@ -2427,6 +2427,11 @@ public:
         log("buildTopLevel: ray queries need Caps::rayQuery");
     }
 
+    void refitBottomLevel(AccelerationStructureHandle) override
+    {
+        log("refitBottomLevel: ray queries need Caps::rayQuery");
+    }
+
     void bindAccelerationStructure(std::uint32_t, AccelerationStructureHandle) override
     {
         log("bindAccelerationStructure: ray queries need Caps::rayQuery");
