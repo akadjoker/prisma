@@ -675,6 +675,37 @@ public:
         caps_.maxSamples = value >= 8 ? 8 : value >= 4 ? 4 : value >= 2 ? 2 : 1;
         glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &value);
         caps_.uniformBufferOffsetAlignment = static_cast<std::uint32_t>(value);
+        glGetIntegerv(GL_MAX_CUBE_MAP_TEXTURE_SIZE, &value);
+        caps_.maxCubeTextureSize = static_cast<std::uint32_t>(value);
+        glGetIntegerv(GL_MAX_3D_TEXTURE_SIZE, &value);
+        caps_.max3DTextureSize = static_cast<std::uint32_t>(value);
+        glGetIntegerv(GL_MAX_ARRAY_TEXTURE_LAYERS, &value);
+        caps_.maxArrayLayers = static_cast<std::uint32_t>(value);
+        glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &value);
+        editUnit_ = static_cast<std::uint32_t>(value) - 1 < GLState::kMaxTextureUnits - 1
+                            ? static_cast<std::uint32_t>(value) - 1
+                            : GLState::kMaxTextureUnits - 1;
+        caps_.maxTextureBindings = editUnit_;
+        glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &value);
+        caps_.maxStageTextures = static_cast<std::uint32_t>(value) < caps_.maxTextureBindings
+                                         ? static_cast<std::uint32_t>(value)
+                                         : caps_.maxTextureBindings;
+        glGetIntegerv(GL_MAX_UNIFORM_BUFFER_BINDINGS, &value);
+        caps_.maxUniformBindings = static_cast<std::uint32_t>(value) < GLState::kMaxUniformSlots
+                                           ? static_cast<std::uint32_t>(value)
+                                           : GLState::kMaxUniformSlots;
+        GLint vertexUniformBlocks = 0;
+        GLint fragmentUniformBlocks = 0;
+        glGetIntegerv(GL_MAX_VERTEX_UNIFORM_BLOCKS, &vertexUniformBlocks);
+        glGetIntegerv(GL_MAX_FRAGMENT_UNIFORM_BLOCKS, &fragmentUniformBlocks);
+        value = vertexUniformBlocks < fragmentUniformBlocks ? vertexUniformBlocks
+                                                            : fragmentUniformBlocks;
+        caps_.maxStageUniformBlocks =
+                static_cast<std::uint32_t>(value) < PipelineDesc::kMaxUniformBlocks
+                        ? static_cast<std::uint32_t>(value)
+                        : PipelineDesc::kMaxUniformBlocks;
+        glGetIntegerv(GL_MAX_UNIFORM_BLOCK_SIZE, &value);
+        caps_.maxUniformBlockSize = static_cast<std::uint32_t>(value);
 #ifdef PRISMA_GLES
         const bool anisotropy = glESExt::EXT_texture_filter_anisotropic;
 #else
@@ -890,7 +921,8 @@ public:
                 !allNamed(desc.uniformBlocks, desc.uniformBlockCount) ||
                 !allNamed(desc.textures, desc.textureCount) ||
                 !allNamed(desc.storageBuffers, desc.storageBufferCount) ||
-                !allNamed(desc.storageTextures, desc.storageTextureCount))
+                !allNamed(desc.storageTextures, desc.storageTextureCount) ||
+                !bindingsFit(desc, caps_))
         {
             log("createComputePipeline: compute not supported, invalid shader, too many bindings "
                 "or a binding without a name");
@@ -1039,7 +1071,7 @@ public:
     {
         const std::uint32_t largest = desc.width > desc.height ? desc.width : desc.height;
         if (desc.format == TextureFormat::None || desc.width == 0 || desc.height == 0 ||
-                desc.depth == 0 || largest > caps_.maxTextureSize ||
+                desc.depth == 0 || !textureFits(desc, caps_) ||
                 (isCube(desc.type) && desc.width != desc.height) ||
                 (desc.type == TextureType::TextureCubeArray && !caps_.cubeArrays))
         {
@@ -1421,6 +1453,12 @@ public:
         {
             log("createPipeline: a uniform block, texture, storage buffer or feedback output has "
                 "no name");
+            return false;
+        }
+        if (!bindingsFit(desc, caps_))
+        {
+            log("createPipeline: more textures or uniform blocks, or higher slots, than the "
+                "device allows");
             return false;
         }
         if (!vertex || (!fragment && desc.feedbackVaryingCount == 0) || badGeometry ||
@@ -2074,9 +2112,11 @@ public:
         const GLBuffer* buffer = buffers_.get(handleCast<BufferSlot>(handle));
         if (!buffer || buffer->usage != BufferUsage::Uniform || size == 0 ||
                 static_cast<std::uint64_t>(offset) + size > buffer->size ||
-                slot >= GLState::kMaxUniformSlots)
+                slot >= caps_.maxUniformBindings ||
+                offset % caps_.uniformBufferOffsetAlignment != 0 ||
+                size > caps_.maxUniformBlockSize)
         {
-            log("bindUniformBuffer: invalid buffer handle, range or slot");
+            log("bindUniformBuffer: invalid buffer handle, range, alignment or slot");
             return;
         }
         state_.bindUniformBufferRange(slot, buffer->id, offset, size);
@@ -2088,7 +2128,7 @@ public:
     {
         const GLTexture* texture = textures_.get(handleCast<TextureSlot>(textureHandle));
         const GLSampler* sampler = samplers_.get(handleCast<SamplerSlot>(samplerHandle));
-        if (!texture || !sampler || texture->samples > 1 || slot >= GLState::kMaxTextureUnits)
+        if (!texture || !sampler || texture->samples > 1 || slot >= caps_.maxTextureBindings)
         {
             log("bindTexture: invalid texture handle, sampler handle or slot");
             return;
@@ -2105,7 +2145,7 @@ public:
         const GLSampler* sampler = samplers_.get(handleCast<SamplerSlot>(samplerHandle));
         if (!texture || !sampler || texture->samples > 1 || isDepthFormat(texture->format) ||
                 mip >= texture->mipLevels || mip >= kMaxMipViews ||
-                slot >= GLState::kMaxTextureUnits)
+                slot >= caps_.maxTextureBindings)
         {
             log("bindTextureMip: invalid texture handle, mip, sampler handle or slot");
             return;
@@ -3195,8 +3235,8 @@ private:
     {
         if (!texture.mipRestricted) return;
         texture.mipRestricted = false;
-        state_.bindTexture(0, texture.target, texture.id);
-        state_.activeTexture(0);
+        state_.bindTexture(editUnit_, texture.target, texture.id);
+        state_.activeTexture(editUnit_);
         glTexParameteri(texture.target, GL_TEXTURE_BASE_LEVEL, 0);
         glTexParameteri(texture.target, GL_TEXTURE_MAX_LEVEL,
                 static_cast<GLint>(texture.mipLevels - 1));
@@ -3216,8 +3256,8 @@ private:
     void bindForEdit(const GLTexture& texture)
     {
         restoreMipRange(texture);
-        state_.bindTexture(0, texture.target, texture.id);
-        state_.activeTexture(0);
+        state_.bindTexture(editUnit_, texture.target, texture.id);
+        state_.activeTexture(editUnit_);
     }
 
     GLenum bindForEdit(const GLBuffer& buffer)
@@ -3473,6 +3513,7 @@ private:
     bool surfacesUsed_ = false;
     bool mainDrawn_ = false;
     bool frameOpen_ = false;
+    std::uint32_t editUnit_ = 0;
     bool contextWarned_ = false;
     mutable bool contextLost_ = false;
     static constexpr std::uint64_t kLinkWaitMs = 10000;

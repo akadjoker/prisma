@@ -1,5 +1,6 @@
 #pragma once
 
+#include "prisma/rhi/Caps.h"
 #include "prisma/rhi/Types.h"
 
 #include <cstddef>
@@ -149,6 +150,38 @@ inline bool isFloatFormat(TextureFormat format)
            format == TextureFormat::R16F || format == TextureFormat::RG16F ||
            format == TextureFormat::R32F || format == TextureFormat::RG32F ||
            format == TextureFormat::RGBA32F;
+}
+
+inline bool textureFits(const TextureDesc& desc, const Caps& caps)
+{
+    const std::uint32_t largest = desc.width > desc.height ? desc.width : desc.height;
+    switch (desc.type)
+    {
+        case TextureType::Texture3D:
+            return largest <= caps.max3DTextureSize && desc.depth <= caps.max3DTextureSize;
+        case TextureType::TextureCube:
+            return largest <= caps.maxCubeTextureSize;
+        case TextureType::TextureCubeArray:
+            return largest <= caps.maxCubeTextureSize &&
+                   static_cast<std::uint64_t>(desc.depth) * 6 <= caps.maxArrayLayers;
+        case TextureType::Texture2DArray:
+            return largest <= caps.maxTextureSize && desc.depth <= caps.maxArrayLayers;
+        default:
+            return largest <= caps.maxTextureSize;
+    }
+}
+
+template <typename Desc>
+bool bindingsFit(const Desc& desc, const Caps& caps)
+{
+    if (desc.textureCount > caps.maxStageTextures ||
+            desc.uniformBlockCount > caps.maxStageUniformBlocks)
+        return false;
+    for (std::uint32_t i = 0; i < desc.textureCount; ++i)
+        if (desc.textures[i].slot >= caps.maxTextureBindings) return false;
+    for (std::uint32_t i = 0; i < desc.uniformBlockCount; ++i)
+        if (desc.uniformBlocks[i].slot >= caps.maxUniformBindings) return false;
+    return true;
 }
 
 inline bool isFloat32Format(TextureFormat format)

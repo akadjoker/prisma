@@ -31,6 +31,16 @@ struct Caps
     bool occlusionQueries = false;
     bool timerQueries = false;
     std::uint32_t maxTextureSize = 0;
+    std::uint32_t maxCubeTextureSize = 0;
+    std::uint32_t max3DTextureSize = 0;
+    std::uint32_t maxArrayLayers = 0;
+    // Texture slots run from 0 to maxTextureBindings - 1; a pipeline samples at most
+    // maxStageTextures of them in one shader stage.
+    std::uint32_t maxTextureBindings = 0;
+    std::uint32_t maxStageTextures = 0;
+    std::uint32_t maxUniformBindings = 0;
+    std::uint32_t maxStageUniformBlocks = 0;
+    std::uint32_t maxUniformBlockSize = 0;
     std::uint32_t maxColorTargets = 0;
     std::uint32_t maxSamples = 1;
     std::uint32_t maxPatchControlPoints = 0;

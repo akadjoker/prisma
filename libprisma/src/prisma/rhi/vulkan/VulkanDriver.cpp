@@ -850,6 +850,7 @@ public:
         for (std::uint32_t i = 0; valid && i < desc.storageBufferCount; ++i)
             if (desc.storageBuffers[i].slot >= ComputePipelineDesc::kMaxStorageBuffers)
                 valid = false;
+        valid = valid && bindingsFit(desc, caps_);
         for (std::uint32_t i = 0; valid && i < desc.storageTextureCount; ++i)
             if (desc.storageTextures[i].slot >= ComputePipelineDesc::kMaxStorageTextures)
                 valid = false;
@@ -1064,6 +1065,7 @@ public:
             if (desc.uniformBlocks[i].slot >= kMaxUniformSlots) valid = false;
         for (std::uint32_t i = 0; valid && i < desc.attributeCount; ++i)
             if (desc.attributes[i].buffer >= desc.vertexBufferCount) valid = false;
+        valid = valid && bindingsFit(desc, caps_);
         if (desc.geometryShader.valid() &&
                 (!geometry || geometry->stage != ShaderStage::Geometry || !caps_.geometryShaders))
             valid = false;
@@ -2343,7 +2345,8 @@ public:
         const VulkanBuffer* buffer = buffers_.get(handleCast<BufferSlot>(handle));
         if (!buffer || buffer->usage != BufferUsage::Uniform || size == 0 ||
                 static_cast<std::uint64_t>(offset) + size > buffer->size ||
-                slot >= kMaxUniformSlots || offset % caps_.uniformBufferOffsetAlignment != 0)
+                slot >= kMaxUniformSlots || offset % caps_.uniformBufferOffsetAlignment != 0 ||
+                size > caps_.maxUniformBlockSize)
         {
             log("bindUniformBuffer: invalid buffer handle, range, alignment or slot");
             return;
@@ -3147,7 +3150,7 @@ private:
     {
         const std::uint32_t largest = desc.width > desc.height ? desc.width : desc.height;
         if (desc.format == TextureFormat::None || desc.width == 0 || desc.height == 0 ||
-                desc.depth == 0 || largest > caps_.maxTextureSize ||
+                desc.depth == 0 || !textureFits(desc, caps_) ||
                 (isCube(desc.type) && desc.width != desc.height) ||
                 (desc.type == TextureType::TextureCubeArray && !caps_.cubeArrays))
         {
@@ -4459,6 +4462,24 @@ private:
                 caps_.versionMajor = VK_API_VERSION_MAJOR(properties.apiVersion);
                 caps_.versionMinor = VK_API_VERSION_MINOR(properties.apiVersion);
                 caps_.maxTextureSize = properties.limits.maxImageDimension2D;
+                caps_.maxCubeTextureSize = properties.limits.maxImageDimensionCube;
+                caps_.max3DTextureSize = properties.limits.maxImageDimension3D;
+                caps_.maxArrayLayers = properties.limits.maxImageArrayLayers;
+                caps_.maxTextureBindings = kMaxTextureSlots;
+                caps_.maxStageTextures = properties.limits.maxPerStageDescriptorSamplers;
+                if (properties.limits.maxPerStageDescriptorSampledImages < caps_.maxStageTextures)
+                    caps_.maxStageTextures = properties.limits.maxPerStageDescriptorSampledImages;
+                if (caps_.maxStageTextures > kMaxTextureSlots)
+                    caps_.maxStageTextures = kMaxTextureSlots;
+                caps_.maxUniformBindings = kMaxUniformSlots;
+                caps_.maxStageUniformBlocks = properties.limits.maxPerStageDescriptorUniformBuffers;
+                if (properties.limits.maxDescriptorSetUniformBuffersDynamic <
+                        caps_.maxStageUniformBlocks)
+                    caps_.maxStageUniformBlocks =
+                            properties.limits.maxDescriptorSetUniformBuffersDynamic;
+                if (caps_.maxStageUniformBlocks > PipelineDesc::kMaxUniformBlocks)
+                    caps_.maxStageUniformBlocks = PipelineDesc::kMaxUniformBlocks;
+                caps_.maxUniformBlockSize = properties.limits.maxUniformBufferRange;
                 caps_.maxColorTargets = properties.limits.maxColorAttachments;
                 const VkSampleCountFlags counts = properties.limits.framebufferColorSampleCounts &
                                                   properties.limits.framebufferDepthSampleCounts &

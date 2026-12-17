@@ -11,7 +11,7 @@ public:
     enum : std::uint32_t
     {
         kMaxUniformSlots = 16,
-        kMaxTextureUnits = 32
+        kMaxTextureUnits = 33
     };
 
     struct Stencil
@@ -140,8 +140,8 @@ private:
     std::uint32_t uniformBuffer_ = 0;
     UniformRange uniformSlots_[kMaxUniformSlots];
 
-    std::uint32_t knownTextureUnits_ = 0;
-    std::uint32_t knownSamplerUnits_ = 0;
+    std::uint64_t knownTextureUnits_ = 0;
+    std::uint64_t knownSamplerUnits_ = 0;
     std::uint32_t activeUnit_ = 0;
     std::uint32_t textures_[kMaxTextureUnits] = {};
     std::uint32_t samplers_[kMaxTextureUnits] = {};

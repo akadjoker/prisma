@@ -153,7 +153,7 @@ void GLState::bindUniformBufferRange(std::uint32_t slot, std::uint32_t buffer, s
 void GLState::bindTexture(std::uint32_t unit, std::uint32_t target, std::uint32_t texture)
 {
     if (unit >= kMaxTextureUnits) return;
-    const std::uint32_t bit = 1u << unit;
+    const std::uint64_t bit = 1ull << unit;
     if ((knownTextureUnits_ & bit) && textures_[unit] == texture) return;
     activeTexture(unit);
     glBindTexture(target, texture);
@@ -170,7 +170,7 @@ void GLState::activeTexture(std::uint32_t unit)
 void GLState::bindSampler(std::uint32_t unit, std::uint32_t sampler)
 {
     if (unit >= kMaxTextureUnits) return;
-    const std::uint32_t bit = 1u << unit;
+    const std::uint64_t bit = 1ull << unit;
     if ((knownSamplerUnits_ & bit) && samplers_[unit] == sampler) return;
     glBindSampler(unit, sampler);
     samplers_[unit] = sampler;
@@ -364,13 +364,13 @@ void GLState::framebufferDeleted(std::uint32_t framebuffer)
 void GLState::textureDeleted(std::uint32_t texture)
 {
     for (std::uint32_t unit = 0; unit < kMaxTextureUnits; ++unit)
-        if (textures_[unit] == texture) knownTextureUnits_ &= ~(1u << unit);
+        if (textures_[unit] == texture) knownTextureUnits_ &= ~(1ull << unit);
 }
 
 void GLState::samplerDeleted(std::uint32_t sampler)
 {
     for (std::uint32_t unit = 0; unit < kMaxTextureUnits; ++unit)
-        if (samplers_[unit] == sampler) knownSamplerUnits_ &= ~(1u << unit);
+        if (samplers_[unit] == sampler) knownSamplerUnits_ &= ~(1ull << unit);
 }
 
 } // namespace prisma

@@ -35,6 +35,7 @@
 #include "textured.frag.h"
 #include "textured.vert.h"
 #include "two_targets.frag.h"
+#include "unit_zero.frag.h"
 #include "vertices.comp.h"
 #include "volume.frag.h"
 
@@ -823,6 +824,37 @@ int main(int argc, char** argv)
         driver->present();
         CHECK(messages == 0);
         if (messages) printf("unexpected: %s\n", lastMessage);
+
+        {
+            const ShaderHandle unitZeroFragment = makeShader(driver, unit_zero_frag);
+            PipelineDesc unitZeroDesc = texturedPipelineDesc;
+            unitZeroDesc.fragmentShader = unitZeroFragment;
+            unitZeroDesc.textures[0].slot = 0;
+            const PipelineHandle unitZero = driver->createPipeline(unitZeroDesc);
+            const std::uint8_t blackTexel[4] = { 0, 0, 0, 255 };
+            TextureDesc blackDesc;
+            blackDesc.width = 1;
+            blackDesc.height = 1;
+            blackDesc.data = blackTexel;
+            messages = 0;
+            driver->beginFrame();
+            driver->beginRenderPass(black);
+            driver->bindPipeline(unitZero);
+            driver->bindVertexBuffer(0, buffer, 0);
+            driver->bindTexture(0, texture, nearest);
+            const TextureHandle created = driver->createTexture(blackDesc);
+            driver->draw(3, 0);
+            driver->endRenderPass();
+            CHECK(pixelIs(80, 60, 255, 0, 0));
+            driver->endFrame();
+            driver->present();
+            CHECK(created.valid());
+            CHECK(messages == 0);
+            if (messages) printf("unexpected: %s\n", lastMessage);
+            driver->destroy(created);
+            driver->destroy(unitZero);
+            driver->destroy(unitZeroFragment);
+        }
 
         {
             const TextureHandle edited = driver->createTexture(textureDesc);
