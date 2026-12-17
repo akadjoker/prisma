@@ -6,3 +6,7 @@ if(PRISMA_VULKAN)
   target_compile_definitions(example_triangle PRIVATE PRISMA_TEST_VULKAN)
   target_link_libraries(example_triangle PRIVATE Vulkan::Vulkan)
 endif()
+
+add_executable(example_window triangle_window.cpp)
+target_link_libraries(example_window PRIVATE prisma platform)
+prisma_shaders(example_window shaders/spin.vert shaders/triangle.frag)
