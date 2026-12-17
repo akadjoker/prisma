@@ -9,7 +9,10 @@
 #include <vulkan/vulkan.h>
 #endif
 
+#include <ct/thread.hpp>
+
 #include <stdint.h>
+#include <string.h>
 
 namespace headless
 {
@@ -19,6 +22,9 @@ struct Context
     EGLDisplay display = EGL_NO_DISPLAY;
     EGLContext context = EGL_NO_CONTEXT;
     EGLConfig config = nullptr;
+    EGLint attributes[16] = {};
+    EGLContext shared = EGL_NO_CONTEXT;
+    EGLenum api = EGL_OPENGL_API;
 };
 
 struct Surface
@@ -41,7 +47,8 @@ inline bool openContext(Context* out, bool es, bool debug)
     EGLint minor = 0;
     if (out->display == EGL_NO_DISPLAY || !eglInitialize(out->display, &major, &minor))
         return false;
-    if (!eglBindAPI(es ? EGL_OPENGL_ES_API : EGL_OPENGL_API)) return false;
+    out->api = es ? EGL_OPENGL_ES_API : EGL_OPENGL_API;
+    if (!eglBindAPI(out->api)) return false;
 
     const EGLint configAttributes[] = { EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
         es ? EGL_OPENGL_ES3_BIT : EGL_OPENGL_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE,
@@ -61,6 +68,9 @@ inline bool openContext(Context* out, bool es, bool debug)
             minorVersion, EGL_CONTEXT_OPENGL_DEBUG, debugValue, EGL_NONE };
         out->context = eglCreateContext(out->display, out->config, EGL_NO_CONTEXT,
                 es ? esAttributes : attributes);
+        if (out->context != EGL_NO_CONTEXT)
+            memcpy(out->attributes, es ? esAttributes : attributes,
+                    es ? sizeof(esAttributes) : sizeof(attributes));
         if (!es) break;
     }
     return out->context != EGL_NO_CONTEXT;
@@ -93,6 +103,8 @@ inline void closeContext(Context* context)
 {
     if (context->display == EGL_NO_DISPLAY) return;
     eglMakeCurrent(context->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    if (context->shared != EGL_NO_CONTEXT) eglDestroyContext(context->display, context->shared);
+    context->shared = EGL_NO_CONTEXT;
     if (context->context != EGL_NO_CONTEXT) eglDestroyContext(context->display, context->context);
     eglTerminate(context->display);
     context->display = EGL_NO_DISPLAY;
@@ -110,6 +122,23 @@ inline void swapBuffers(void* user)
 {
     Surface* surface = static_cast<Surface*>(user);
     eglSwapBuffers(surface->context->display, surface->surface);
+}
+
+inline bool runShared(void* user, void (*job)(void* arg), void* arg)
+{
+    Context* context = static_cast<Surface*>(user)->context;
+    if (context->shared == EGL_NO_CONTEXT)
+        context->shared = eglCreateContext(context->display, context->config, context->context,
+                context->attributes);
+    if (context->shared == EGL_NO_CONTEXT) return false;
+    ct::Thread worker([context, job, arg]() {
+        eglBindAPI(context->api);
+        eglMakeCurrent(context->display, EGL_NO_SURFACE, EGL_NO_SURFACE, context->shared);
+        job(arg);
+        eglMakeCurrent(context->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    });
+    worker.join();
+    return true;
 }
 
 inline void* getProcAddress(const char* name)
@@ -157,6 +186,7 @@ inline prisma::GLPlatform glPlatform(Surface* surface)
     platform.swapBuffers = swapBuffers;
     platform.framebufferSize = framebufferSize;
     platform.getProcAddress = getProcAddress;
+    platform.runShared = runShared;
     return platform;
 }
 

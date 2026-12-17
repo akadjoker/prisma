@@ -6,6 +6,12 @@
 
 #include <ct/vector.hpp>
 
+#include <ct/thread.hpp>
+
+#ifdef __EMSCRIPTEN__
+#include <emscripten/html5.h>
+#endif
+
 #include <atomic>
 #include <stdio.h>
 #include <string.h>
@@ -348,11 +354,57 @@ struct GLBlendTarget
 
 // A program being linked on the shared context thread; the main thread finishes the pipeline
 // once done is set.
+template <typename Binding>
+static bool allNamed(const Binding* bindings, std::uint32_t count)
+{
+    for (std::uint32_t i = 0; i < count; ++i)
+        if (!bindings[i].name) return false;
+    return true;
+}
+
 struct GLPendingLink
 {
+    enum : std::uint32_t
+    {
+        kRunning,
+        kDone,
+        kAbandoned
+    };
+
     PipelineDesc desc;
     GLuint program = 0;
-    std::atomic<bool> done{ false };
+    std::atomic<std::uint32_t> state{ kRunning };
+    ct::Vector<char> names;
+
+    void keepNames(const PipelineDesc& source)
+    {
+        desc = source;
+        desc.feedbackVaryings = nullptr;
+        desc.feedbackVaryingCount = 0;
+        std::size_t total = desc.debugName ? strlen(desc.debugName) + 1 : 0;
+        for (std::uint32_t i = 0; i < desc.uniformBlockCount; ++i)
+            total += strlen(desc.uniformBlocks[i].name) + 1;
+        for (std::uint32_t i = 0; i < desc.textureCount; ++i)
+            total += strlen(desc.textures[i].name) + 1;
+        for (std::uint32_t i = 0; i < desc.storageBufferCount; ++i)
+            total += strlen(desc.storageBuffers[i].name) + 1;
+        names.resize(total);
+        std::size_t used = 0;
+        const auto keep = [&](const char*& name) {
+            if (!name) return;
+            const std::size_t length = strlen(name) + 1;
+            memcpy(names.data() + used, name, length);
+            name = names.data() + used;
+            used += length;
+        };
+        keep(desc.debugName);
+        for (std::uint32_t i = 0; i < desc.uniformBlockCount; ++i) keep(desc.uniformBlocks[i].name);
+        for (std::uint32_t i = 0; i < desc.textureCount; ++i) keep(desc.textures[i].name);
+        for (std::uint32_t i = 0; i < desc.storageBufferCount; ++i)
+            keep(desc.storageBuffers[i].name);
+    }
+
+    bool done() const { return state.load(std::memory_order_acquire) == kDone; }
 
     static void run(void* arg)
     {
@@ -361,7 +413,7 @@ struct GLPendingLink
         GLint linked = GL_FALSE;
         glGetProgramiv(link->program, GL_LINK_STATUS, &linked);
         glFinish();
-        link->done.store(true, std::memory_order_release);
+        if (link->state.exchange(kDone, std::memory_order_acq_rel) == kAbandoned) delete link;
     }
 };
 
@@ -834,10 +886,14 @@ public:
                 desc.uniformBlockCount > ComputePipelineDesc::kMaxUniformBlocks ||
                 desc.textureCount > ComputePipelineDesc::kMaxTextures ||
                 desc.storageBufferCount > caps_.maxComputeStorageBuffers ||
-                desc.storageTextureCount > caps_.maxComputeStorageTextures)
+                desc.storageTextureCount > caps_.maxComputeStorageTextures ||
+                !allNamed(desc.uniformBlocks, desc.uniformBlockCount) ||
+                !allNamed(desc.textures, desc.textureCount) ||
+                !allNamed(desc.storageBuffers, desc.storageBufferCount) ||
+                !allNamed(desc.storageTextures, desc.storageTextureCount))
         {
-            log("createComputePipeline: compute not supported, invalid shader or too many "
-                "bindings");
+            log("createComputePipeline: compute not supported, invalid shader, too many bindings "
+                "or a binding without a name");
             return PipelineHandle();
         }
 
@@ -1350,6 +1406,21 @@ public:
                 (control != nullptr) != (evaluation != nullptr) ||
                 (patches && (desc.patchControlPoints == 0 ||
                                     desc.patchControlPoints > caps_.maxPatchControlPoints));
+        if (!allNamed(desc.uniformBlocks, desc.uniformBlockCount <= PipelineDesc::kMaxUniformBlocks
+                                                  ? desc.uniformBlockCount
+                                                  : 0) ||
+                !allNamed(desc.textures,
+                        desc.textureCount <= PipelineDesc::kMaxTextures ? desc.textureCount : 0) ||
+                !allNamed(desc.storageBuffers, desc.storageBufferCount <=
+                                                               PipelineDesc::kMaxStorageBuffers
+                                                       ? desc.storageBufferCount
+                                                       : 0) ||
+                (desc.feedbackVaryingCount > 0 && !desc.feedbackVaryings))
+        {
+            log("createPipeline: a uniform block, texture, storage buffer or feedback output has "
+                "no name");
+            return false;
+        }
         if (!vertex || (!fragment && desc.feedbackVaryingCount == 0) || badGeometry ||
                 desc.attributeCount > PipelineDesc::kMaxAttributes ||
                 desc.uniformBlockCount > PipelineDesc::kMaxUniformBlocks ||
@@ -1601,7 +1672,7 @@ public:
         GLPipeline pipeline;
         if (!beginPipeline(desc, pipeline)) return PipelineHandle();
         GLPendingLink* link = new GLPendingLink();
-        link->desc = desc;
+        link->keepNames(desc);
         link->program = pipeline.program;
         // The other context only sees the program and its shaders once they are flushed.
         glFlush();
@@ -1622,7 +1693,7 @@ public:
         if (!pipeline || !pipeline->program) return PipelineStatus::Failed;
         GLPendingLink* link = pipeline->pending;
         if (!link) return PipelineStatus::Ready;
-        if (!link->done.load(std::memory_order_acquire)) return PipelineStatus::Pending;
+        if (!link->done()) return PipelineStatus::Pending;
         pipeline->pending = nullptr;
         const bool finished = finishPipeline(link->desc, *pipeline);
         delete link;
@@ -1631,14 +1702,37 @@ public:
         return PipelineStatus::Failed;
     }
 
-    static void waitForLink(GLPipeline& pipeline)
+    void makeCurrent(const GLPlatform& platform)
     {
-        if (!pipeline.pending) return;
-        while (!pipeline.pending->done.load(std::memory_order_acquire))
-        {
-        }
-        delete pipeline.pending;
+        if (platform.makeCurrent(platform.user) || contextWarned_) return;
+        contextWarned_ = true;
+        log("OpenGL: the context could not be made current");
+    }
+
+    bool deviceLost() const override
+    {
+        if (contextLost_) return true;
+#ifdef __EMSCRIPTEN__
+        contextLost_ = emscripten_is_webgl_context_lost(emscripten_webgl_get_current_context());
+#else
+        contextLost_ = glGetGraphicsResetStatus && glGetGraphicsResetStatus() != GL_NO_ERROR;
+#endif
+        return contextLost_;
+    }
+
+    void waitForLink(GLPipeline& pipeline)
+    {
+        GLPendingLink* link = pipeline.pending;
+        if (!link) return;
         pipeline.pending = nullptr;
+        const std::uint64_t start = ct::Thread::monotonic_ms();
+        while (!link->done() && ct::Thread::monotonic_ms() - start < kLinkWaitMs)
+            ct::Thread::yield();
+        if (link->state.exchange(GLPendingLink::kAbandoned, std::memory_order_acq_rel) ==
+                GLPendingLink::kDone)
+            delete link;
+        else
+            log("a deferred pipeline link did not finish; its job will free it");
     }
 
     void destroy(BufferHandle handle) override
@@ -1819,7 +1913,7 @@ public:
         if (frameOpen_) present();
         frameOpen_ = true;
         if (!surfacesUsed_) return;
-        platform_.makeCurrent(platform_.user);
+        makeCurrent(platform_);
         currentSurface_ = SwapchainHandle();
     }
 
@@ -2297,7 +2391,7 @@ public:
         leaveSurface();
         if (currentSurface_.valid() || surfacesUsed_)
         {
-            platform_.makeCurrent(platform_.user);
+            makeCurrent(platform_);
             currentSurface_ = SwapchainHandle();
         }
         if (!mainSwapped_) platform_.swapBuffers(platform_.user);
@@ -2320,7 +2414,7 @@ public:
         GLSwapchain swapchain;
         swapchain.platform = desc.gl;
         surfacesUsed_ = true;
-        platform_.makeCurrent(platform_.user);
+        makeCurrent(platform_);
         currentSurface_ = SwapchainHandle();
         return handleCast<SwapchainHandle>(swapchains_.insert(swapchain));
     }
@@ -2330,7 +2424,7 @@ public:
         const SwapchainSlot slot = handleCast<SwapchainSlot>(handle);
         if (!swapchains_.contains(slot)) return;
         swapchains_.erase(slot);
-        platform_.makeCurrent(platform_.user);
+        makeCurrent(platform_);
         currentSurface_ = SwapchainHandle();
     }
 
@@ -2363,7 +2457,7 @@ public:
         if (!(currentSurface_ == handle))
         {
             leaveSurface();
-            surface->makeCurrent(surface->user);
+            makeCurrent(*surface);
             currentSurface_ = handle;
         }
         if (draw && swapchain) swapchain->drawn = true;
@@ -3377,6 +3471,9 @@ private:
     bool surfacesUsed_ = false;
     bool mainDrawn_ = false;
     bool frameOpen_ = false;
+    bool contextWarned_ = false;
+    mutable bool contextLost_ = false;
+    static constexpr std::uint64_t kLinkWaitMs = 10000;
     std::uint64_t frameNumber_ = 0;
     bool mainSwapped_ = false;
     std::uint64_t querySequence_ = 0;

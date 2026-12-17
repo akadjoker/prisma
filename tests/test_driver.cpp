@@ -1590,6 +1590,48 @@ int main(int argc, char** argv)
         CHECK(!driver->deviceLost());
 
         {
+            char blockName[16] = "Params";
+            PipelineDesc deferredDesc = flatPipelineDesc;
+            deferredDesc.blend = false;
+            deferredDesc.depthTest = false;
+            deferredDesc.targets = TargetFormats();
+            deferredDesc.uniformBlocks[0].name = blockName;
+            messages = 0;
+            const PipelineHandle deferred = driver->createPipelineDeferred(deferredDesc);
+            memset(blockName, 'x', sizeof(blockName) - 1);
+            PipelineStatus status = PipelineStatus::Pending;
+            for (int poll = 0; poll < 100000 && status == PipelineStatus::Pending; ++poll)
+                status = driver->pipelineStatus(deferred);
+            CHECK(status == PipelineStatus::Ready);
+            driver->beginFrame();
+            driver->beginRenderPass(black);
+            driver->bindUniformBuffer(2, params, kParamGreen * stride, sizeof(Params));
+            driver->bindPipeline(deferred);
+            driver->bindVertexBuffer(0, quad, 0);
+            driver->bindIndexBuffer(quadIndices);
+            driver->drawIndexed(6, 0);
+            driver->endRenderPass();
+            CHECK(pixelIs(80, 120, 0, 255, 0));
+            driver->endFrame();
+            driver->present();
+            CHECK(messages == 0);
+            if (messages) printf("unexpected: %s\n", lastMessage);
+            driver->destroy(deferred);
+
+            const PipelineHandle unfinished = driver->createPipelineDeferred(flatPipelineDesc);
+            driver->destroy(unfinished);
+            CHECK(messages == 0);
+
+            if (driver->type() == DriverType::OpenGL)
+            {
+                deferredDesc.uniformBlocks[0].name = nullptr;
+                CHECK(!driver->createPipeline(deferredDesc).valid());
+                CHECK(messages == 1);
+                messages = 0;
+            }
+        }
+
+        {
             unsigned char initial[64];
             for (int i = 0; i < 64; ++i) initial[i] = static_cast<unsigned char>(i);
             BufferDesc streamDesc;
