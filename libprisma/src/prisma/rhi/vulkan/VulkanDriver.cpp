@@ -915,6 +915,26 @@ struct Segment
 
 thread_local Recording* tlsRecording = nullptr;
 
+// Locks only while other threads may record: the frame has command lists.
+class SharedLock
+{
+public:
+    SharedLock(ct::Mutex& mutex, bool shared)
+            : mutex_(shared ? &mutex : nullptr)
+    {
+        if (mutex_) mutex_->lock();
+    }
+    ~SharedLock()
+    {
+        if (mutex_) mutex_->unlock();
+    }
+    SharedLock(const SharedLock&) = delete;
+    SharedLock& operator=(const SharedLock&) = delete;
+
+private:
+    ct::Mutex* mutex_;
+};
+
 class VulkanDriver final : public Driver
 {
 public:
@@ -1371,6 +1391,7 @@ public:
     // reading, or a fresh one with the whole shadow.
     void commitShadow(VulkanBuffer& buffer, std::uint32_t offset, std::uint32_t size)
     {
+        Recording& rec = r();
         if (offset + size > buffer.written) buffer.written = offset + size;
         const std::uint32_t previous = buffer.current;
         if (buffer.versions[previous].lastUsedFrame != kNeverUsed)
@@ -1400,10 +1421,10 @@ public:
                 memcpy(buffer.versions[next].mapped, buffer.shadow.data(), buffer.written);
                 buffer.versions[next].lastUsedFrame = kNeverUsed;
                 buffer.current = next;
-                r().vertexDirty_ = true;
-                r().indexDirty_ = true;
-                r().uniformDirty_ = true;
-                r().storageDirty_ = true;
+                rec.vertexDirty_ = true;
+                rec.indexDirty_ = true;
+                rec.uniformDirty_ = true;
+                rec.storageDirty_ = true;
                 return;
             }
         }
@@ -2026,8 +2047,9 @@ public:
 
     void clearDepth(TextureHandle handle, float depth) override
     {
+        Recording& rec = r();
         const VulkanTexture* texture = textures_.get(handleCast<TextureSlotHandle>(handle));
-        if (r().passActive_ || !texture || (texture->usage & kTextureTransient) ||
+        if (rec.passActive_ || !texture || (texture->usage & kTextureTransient) ||
                 !isDepthFormat(texture->format) || !(texture->usage & kTextureRenderTarget))
         {
             log("clearDepth: not a depth render target, or called inside a render pass");
@@ -2041,7 +2063,7 @@ public:
             pass.depth.layer = layer;
             pass.clearDepth = depth;
             beginRenderPass(pass);
-            if (!r().passActive_) return;
+            if (!rec.passActive_) return;
             endRenderPass();
         }
     }
@@ -2264,10 +2286,11 @@ public:
 
     void beginQuery(QueryHandle handle) override
     {
+        Recording& rec = r();
         if (onList("beginQuery: not on a command list, only on the frame list")) return;
         VulkanQuery* query = queries_.get(handleCast<QuerySlotHandle>(handle));
         if (!query || !frameReady_ || query->active >= 0 ||
-                (query->type == QueryType::Occlusion && (!r().passActive_ || r().occlusionActive_)))
+                (query->type == QueryType::Occlusion && (!rec.passActive_ || rec.occlusionActive_)))
         {
             log("beginQuery: invalid or already open query, or an occlusion query outside a "
                 "render pass");
@@ -2298,8 +2321,8 @@ public:
         {
             vkResetQueryPool(device_, occlusionPool_, index, 1);
             vkCmdBeginQuery(commands, occlusionPool_, index, 0);
-            r().occlusionActive_ = true;
-            r().openOcclusion_ = handle;
+            rec.occlusionActive_ = true;
+            rec.openOcclusion_ = handle;
         }
         else
         {
@@ -2310,6 +2333,7 @@ public:
 
     void endQuery(QueryHandle handle) override
     {
+        Recording& rec = r();
         if (onList("endQuery: not on a command list, only on the frame list")) return;
         VulkanQuery* query = queries_.get(handleCast<QuerySlotHandle>(handle));
         if (!query || query->active < 0 || !frameReady_)
@@ -2326,8 +2350,8 @@ public:
         if (query->type == QueryType::Occlusion)
         {
             vkCmdEndQuery(commands, occlusionPool_, index);
-            r().occlusionActive_ = false;
-            r().openOcclusion_ = QueryHandle();
+            rec.occlusionActive_ = false;
+            rec.openOcclusion_ = QueryHandle();
         }
         else
             vkCmdWriteTimestamp(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timePool_,
@@ -2336,6 +2360,7 @@ public:
 
     bool queryResult(QueryHandle handle, std::uint64_t* result, bool wait) override
     {
+        Recording& rec = r();
         VulkanQuery* query = queries_.get(handleCast<QuerySlotHandle>(handle));
         if (!query || !result) return false;
 
@@ -2353,7 +2378,7 @@ public:
         if (wait && newest != kQuerySlots && frameReady_ &&
                 query->usedFrame[newest] == frameNumber_)
         {
-            if (r().passActive_ || r().computeActive_)
+            if (rec.passActive_ || rec.computeActive_)
             {
                 log("queryResult: waiting for a query of this frame needs its pass to be ended");
                 return false;
@@ -2488,23 +2513,24 @@ public:
 
     void beginRenderPass(const RenderPassDesc& desc) override
     {
-        r().passActive_ = false;
-        r().passOffscreen_ = desc.colorCount > 0 || desc.depth.texture.valid();
-        r().passTargetCount_ = 0;
-        if (r().computeActive_)
+        Recording& rec = r();
+        rec.passActive_ = false;
+        rec.passOffscreen_ = desc.colorCount > 0 || desc.depth.texture.valid();
+        rec.passTargetCount_ = 0;
+        if (rec.computeActive_)
         {
             log("beginRenderPass: a compute pass is still open");
             return;
         }
-        r().passSkipped_ = false;
-        if (!r().implicit && (r().queue != Queue::Graphics || !r().passOffscreen_))
+        rec.passSkipped_ = false;
+        if (!rec.implicit && (rec.queue != Queue::Graphics || !rec.passOffscreen_))
         {
             log("beginRenderPass: a command list draws only on the graphics queue, and only to "
                 "textures");
-            r().passSkipped_ = true;
+            rec.passSkipped_ = true;
             return;
         }
-        if (!frameReady_ && !r().passOffscreen_) return;
+        if (!frameReady_ && !rec.passOffscreen_) return;
         if (!frameReady_)
         {
             log("beginRenderPass: no frame in progress");
@@ -2518,9 +2544,9 @@ public:
         rendering.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
         rendering.layerCount = 1;
         TargetFormats formats;
-        bool hasStencil = !r().passOffscreen_;
+        bool hasStencil = !rec.passOffscreen_;
 
-        if (r().passOffscreen_)
+        if (rec.passOffscreen_)
         {
             if (desc.colorCount > RenderPassDesc::kMaxColorTargets)
             {
@@ -2545,10 +2571,10 @@ public:
                         isDepthFormat(texture->format) != isDepth ||
                         target.mip >= texture->mipLevels ||
                         target.layer >= layerCount(*texture, target.mip) ||
-                        (r().passTargetCount_ > 0 && texture->samples != formats.samples))
+                        (rec.passTargetCount_ > 0 && texture->samples != formats.samples))
                 {
                     log("beginRenderPass: invalid or unsupported render targets");
-                    r().passTargetCount_ = 0;
+                    rec.passTargetCount_ = 0;
                     return;
                 }
                 formats.samples = texture->samples;
@@ -2556,15 +2582,15 @@ public:
                 if (!views[i])
                 {
                     log("beginRenderPass: could not create a view of the render target");
-                    r().passTargetCount_ = 0;
+                    rec.passTargetCount_ = 0;
                     return;
                 }
                 const std::uint32_t targetWidth = mipSize(texture->width, target.mip);
                 const std::uint32_t targetHeight = mipSize(texture->height, target.mip);
-                if (r().passTargetCount_ > 0 && (targetWidth != width || targetHeight != height))
+                if (rec.passTargetCount_ > 0 && (targetWidth != width || targetHeight != height))
                 {
                     log("beginRenderPass: the render targets have different sizes");
-                    r().passTargetCount_ = 0;
+                    rec.passTargetCount_ = 0;
                     return;
                 }
                 width = targetWidth;
@@ -2576,10 +2602,10 @@ public:
                 if (transientLoad(desc, texture->usage, isDepth))
                 {
                     log("beginRenderPass: a transient render target cannot be loaded");
-                    r().passTargetCount_ = 0;
+                    rec.passTargetCount_ = 0;
                     return;
                 }
-                PassTarget& pass = r().passTargets_[r().passTargetCount_++];
+                PassTarget& pass = rec.passTargets_[rec.passTargetCount_++];
                 pass.image = texture->image;
                 pass.aspect = aspectOf(texture->format);
                 pass.mip = target.mip;
@@ -2606,17 +2632,17 @@ public:
                         mipSize(texture->height, target.mip) != height)
                 {
                     log("beginRenderPass: invalid resolve targets");
-                    r().passTargetCount_ = 0;
+                    rec.passTargetCount_ = 0;
                     return;
                 }
                 resolveViews[i] = attachmentView(*texture, target.mip, target.layer);
                 if (!resolveViews[i])
                 {
                     log("beginRenderPass: could not create a view of the render target");
-                    r().passTargetCount_ = 0;
+                    rec.passTargetCount_ = 0;
                     return;
                 }
-                PassTarget& pass = r().passTargets_[r().passTargetCount_++];
+                PassTarget& pass = rec.passTargets_[rec.passTargetCount_++];
                 pass.image = texture->image;
                 pass.aspect = aspectOf(texture->format);
                 pass.mip = target.mip;
@@ -2624,12 +2650,12 @@ public:
                 pass.layout = isDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
                                       : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
             }
-            for (std::uint32_t i = 0; i < r().passTargetCount_; ++i)
-                imageBarrier(commands, r().passTargets_[i].image, r().passTargets_[i].aspect,
-                        r().passTargets_[i].mip, 1, r().passTargets_[i].layer, 1,
-                        r().passTargets_[i].transient ? r().passTargets_[i].layout
+            for (std::uint32_t i = 0; i < rec.passTargetCount_; ++i)
+                imageBarrier(commands, rec.passTargets_[i].image, rec.passTargets_[i].aspect,
+                        rec.passTargets_[i].mip, 1, rec.passTargets_[i].layer, 1,
+                        rec.passTargets_[i].transient ? rec.passTargets_[i].layout
                                                       : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                        r().passTargets_[i].layout);
+                        rec.passTargets_[i].layout);
 
             for (std::uint32_t i = 0; i < desc.colorCount; ++i)
             {
@@ -2676,14 +2702,14 @@ public:
                 rendering.pDepthAttachment = &depth;
                 hasStencil = formats.depth == TextureFormat::Depth24Stencil8;
             }
-            r().passWidth_ = width;
-            r().passHeight_ = height;
+            rec.passWidth_ = width;
+            rec.passHeight_ = height;
         }
         else
         {
             if (desc.swapchain.valid() ? !useSwapchain(desc.swapchain) : !mainWindow_.acquired)
             {
-                r().passSkipped_ = true;
+                rec.passSkipped_ = true;
                 return;
             }
             SwapchainImage& target = window_->images[window_->imageIndex];
@@ -2713,8 +2739,8 @@ public:
             rendering.colorAttachmentCount = 1;
             rendering.pColorAttachments = colors;
             rendering.pDepthAttachment = &depth;
-            r().passWidth_ = window_->extent.width;
-            r().passHeight_ = window_->extent.height;
+            rec.passWidth_ = window_->extent.width;
+            rec.passHeight_ = window_->extent.height;
             window_ = &mainWindow_;
         }
 
@@ -2723,51 +2749,52 @@ public:
         stencil.clearValue.depthStencil.stencil = desc.clearStencil;
         if (hasStencil) rendering.pStencilAttachment = &stencil;
 
-        rendering.renderArea.extent.width = r().passWidth_;
-        rendering.renderArea.extent.height = r().passHeight_;
+        rendering.renderArea.extent.width = rec.passWidth_;
+        rendering.renderArea.extent.height = rec.passHeight_;
         vkCmdBeginRendering(commands, &rendering);
 
         vkCmdSetStencilReference(commands, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
 
-        r().passActive_ = true;
-        r().passFormats_ = formats;
-        r().pipeline_ = PipelineHandle();
-        r().boundPipeline_ = VK_NULL_HANDLE;
-        r().boundLayout_ = VK_NULL_HANDLE;
-        r().pushLayout_ = VK_NULL_HANDLE;
-        r().indexBuffer_ = BufferHandle();
+        rec.passActive_ = true;
+        rec.passFormats_ = formats;
+        rec.pipeline_ = PipelineHandle();
+        rec.boundPipeline_ = VK_NULL_HANDLE;
+        rec.boundLayout_ = VK_NULL_HANDLE;
+        rec.pushLayout_ = VK_NULL_HANDLE;
+        rec.indexBuffer_ = BufferHandle();
         for (std::uint32_t i = 0; i < PipelineDesc::kMaxVertexBuffers; ++i)
         {
-            r().vertexBuffers_[i] = BufferHandle();
-            r().vertexOffsets_[i] = 0;
+            rec.vertexBuffers_[i] = BufferHandle();
+            rec.vertexOffsets_[i] = 0;
         }
-        r().storageDirty_ = true;
-        r().vertexDirty_ = true;
-        r().indexDirty_ = true;
-        r().uniformDirty_ = true;
-        r().textureDirty_ = true;
+        rec.storageDirty_ = true;
+        rec.vertexDirty_ = true;
+        rec.indexDirty_ = true;
+        rec.uniformDirty_ = true;
+        rec.textureDirty_ = true;
 
         Viewport viewport;
-        viewport.width = static_cast<float>(r().passWidth_);
-        viewport.height = static_cast<float>(r().passHeight_);
+        viewport.width = static_cast<float>(rec.passWidth_);
+        viewport.height = static_cast<float>(rec.passHeight_);
         setViewport(viewport);
         Rect scissor;
-        scissor.width = r().passWidth_;
-        scissor.height = r().passHeight_;
+        scissor.width = rec.passWidth_;
+        scissor.height = rec.passHeight_;
         setScissor(scissor);
     }
 
     void setViewport(const Viewport& viewport) override
     {
-        if (!r().passActive_) return;
+        Recording& rec = r();
+        if (!rec.passActive_) return;
         VkViewport converted;
         converted.x = viewport.x;
         converted.width = viewport.width;
         converted.minDepth = viewport.minDepth;
         converted.maxDepth = viewport.maxDepth;
-        if (r().passOffscreen_)
+        if (rec.passOffscreen_)
         {
-            converted.y = static_cast<float>(r().passHeight_) - (viewport.y + viewport.height);
+            converted.y = static_cast<float>(rec.passHeight_) - (viewport.y + viewport.height);
             converted.height = viewport.height;
         }
         else
@@ -2780,20 +2807,21 @@ public:
 
     void setScissor(const Rect& rect) override
     {
-        if (!r().passActive_) return;
+        Recording& rec = r();
+        if (!rec.passActive_) return;
         std::int64_t left = rect.x < 0 ? 0 : rect.x;
         std::int64_t top = rect.y < 0 ? 0 : rect.y;
         std::int64_t right = static_cast<std::int64_t>(rect.x) + rect.width;
         std::int64_t bottom = static_cast<std::int64_t>(rect.y) + rect.height;
-        if (right > r().passWidth_) right = r().passWidth_;
-        if (bottom > r().passHeight_) bottom = r().passHeight_;
+        if (right > rec.passWidth_) right = rec.passWidth_;
+        if (bottom > rec.passHeight_) bottom = rec.passHeight_;
         if (right < left) right = left;
         if (bottom < top) bottom = top;
 
         VkRect2D scissor;
         scissor.offset.x = static_cast<std::int32_t>(left);
         scissor.offset.y =
-                static_cast<std::int32_t>(r().passOffscreen_ ? r().passHeight_ - bottom : top);
+                static_cast<std::int32_t>(rec.passOffscreen_ ? rec.passHeight_ - bottom : top);
         scissor.extent.width = static_cast<std::uint32_t>(right - left);
         scissor.extent.height = static_cast<std::uint32_t>(bottom - top);
         vkCmdSetScissor(cmd(), 0, 1, &scissor);
@@ -2807,31 +2835,35 @@ public:
 
     void bindPipeline(PipelineHandle handle) override
     {
-        r().pipeline_ = handle;
-        r().vertexDirty_ = true;
+        Recording& rec = r();
+        rec.pipeline_ = handle;
+        rec.vertexDirty_ = true;
     }
 
     void bindVertexBuffer(std::uint32_t slot, BufferHandle handle, std::uint32_t offset) override
     {
+        Recording& rec = r();
         if (slot >= PipelineDesc::kMaxVertexBuffers)
         {
             log("bindVertexBuffer: slot out of range");
             return;
         }
-        r().vertexBuffers_[slot] = handle;
-        r().vertexOffsets_[slot] = offset;
-        r().vertexDirty_ = true;
+        rec.vertexBuffers_[slot] = handle;
+        rec.vertexOffsets_[slot] = offset;
+        rec.vertexDirty_ = true;
     }
 
     void bindIndexBuffer(BufferHandle handle) override
     {
-        r().indexBuffer_ = handle;
-        r().indexDirty_ = true;
+        Recording& rec = r();
+        rec.indexBuffer_ = handle;
+        rec.indexDirty_ = true;
     }
 
     void bindUniformBuffer(std::uint32_t slot, BufferHandle handle, std::uint32_t offset,
             std::uint32_t size) override
     {
+        Recording& rec = r();
         const VulkanBuffer* buffer = buffers_.get(handleCast<BufferSlot>(handle));
         if (!buffer || buffer->usage != BufferUsage::Uniform || size == 0 ||
                 static_cast<std::uint64_t>(offset) + size > buffer->size ||
@@ -2841,14 +2873,15 @@ public:
             log("bindUniformBuffer: invalid buffer handle, range, alignment or slot");
             return;
         }
-        r().uniformBindings_[slot].handle = handle;
-        r().uniformBindings_[slot].offset = offset;
-        r().uniformBindings_[slot].size = size;
-        r().uniformDirty_ = true;
+        rec.uniformBindings_[slot].handle = handle;
+        rec.uniformBindings_[slot].offset = offset;
+        rec.uniformBindings_[slot].size = size;
+        rec.uniformDirty_ = true;
     }
 
     void bindTexture(std::uint32_t slot, TextureHandle texture, SamplerHandle sampler) override
     {
+        Recording& rec = r();
         const VulkanTexture* bound = textures_.get(handleCast<TextureSlotHandle>(texture));
         if (slot >= kMaxTextureSlots || !bound || (bound->usage & kTextureTransient) || bound->samples > 1 ||
                 !samplers_.contains(handleCast<SamplerSlotHandle>(sampler)))
@@ -2856,14 +2889,15 @@ public:
             log("bindTexture: invalid texture handle, sampler handle or slot");
             return;
         }
-        r().textureBindings_[slot].texture = texture;
-        r().textureBindings_[slot].sampler = sampler;
-        r().textureBindings_[slot].mip = kAllMips;
-        r().textureDirty_ = true;
+        rec.textureBindings_[slot].texture = texture;
+        rec.textureBindings_[slot].sampler = sampler;
+        rec.textureBindings_[slot].mip = kAllMips;
+        rec.textureDirty_ = true;
     }
 
     void setPushConstants(std::uint32_t offset, const void* data, std::uint32_t size) override
     {
+        Recording& rec = r();
         if (!data || offset % 4 != 0 || size % 4 != 0 || size == 0 ||
                 static_cast<std::uint64_t>(offset) + size > kMaxPushConstantSize)
         {
@@ -2871,21 +2905,23 @@ public:
                 "kMaxPushConstantSize");
             return;
         }
-        memcpy(reinterpret_cast<std::uint8_t*>(r().pushData_) + offset, data, size);
-        r().pushLayout_ = VK_NULL_HANDLE;
+        memcpy(reinterpret_cast<std::uint8_t*>(rec.pushData_) + offset, data, size);
+        rec.pushLayout_ = VK_NULL_HANDLE;
     }
 
     void pushConstants(const VulkanPipeline& pipeline, VkCommandBuffer commands)
     {
-        if (pipeline.pushSize == 0 || r().pushLayout_ == pipeline.layout) return;
+        Recording& rec = r();
+        if (pipeline.pushSize == 0 || rec.pushLayout_ == pipeline.layout) return;
         vkCmdPushConstants(commands, pipeline.layout, pipeline.pushStages, 0, pipeline.pushSize,
-                r().pushData_);
-        r().pushLayout_ = pipeline.layout;
+                rec.pushData_);
+        rec.pushLayout_ = pipeline.layout;
     }
 
     void bindTextureMip(std::uint32_t slot, TextureHandle texture, std::uint32_t mip,
             SamplerHandle sampler) override
     {
+        Recording& rec = r();
         const VulkanTexture* bound = textures_.get(handleCast<TextureSlotHandle>(texture));
         if (slot >= kMaxTextureSlots || !bound || (bound->usage & kTextureTransient) || bound->samples > 1 ||
                 isDepthFormat(bound->format) || mip >= bound->mipLevels ||
@@ -2895,10 +2931,10 @@ public:
             log("bindTextureMip: invalid texture handle, mip, sampler handle or slot");
             return;
         }
-        r().textureBindings_[slot].texture = texture;
-        r().textureBindings_[slot].sampler = sampler;
-        r().textureBindings_[slot].mip = mip;
-        r().textureDirty_ = true;
+        rec.textureBindings_[slot].texture = texture;
+        rec.textureBindings_[slot].sampler = sampler;
+        rec.textureBindings_[slot].mip = mip;
+        rec.textureDirty_ = true;
     }
 
     void draw(std::uint32_t vertexCount, std::uint32_t firstVertex, std::uint32_t instanceCount,
@@ -2914,7 +2950,8 @@ public:
             std::uint32_t instanceCount, std::int32_t baseVertex,
             std::uint32_t firstInstance) override
     {
-        VulkanBuffer* indices = buffers_.get(handleCast<BufferSlot>(r().indexBuffer_));
+        Recording& rec = r();
+        VulkanBuffer* indices = buffers_.get(handleCast<BufferSlot>(rec.indexBuffer_));
         if (!indices || indices->usage != BufferUsage::Index)
         {
             log("drawIndexed: no valid index buffer bound");
@@ -2932,11 +2969,11 @@ public:
         VkCommandBuffer commands = cmd();
         BufferVersion& version = indices->versions[indices->current];
         version.lastUsedFrame = frameNumber_;
-        if (r().indexDirty_)
+        if (rec.indexDirty_)
         {
             vkCmdBindIndexBuffer(commands, version.buffer, 0,
                     wide ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
-            r().indexDirty_ = false;
+            rec.indexDirty_ = false;
         }
         vkCmdDrawIndexed(commands, indexCount, instanceCount, firstIndex, baseVertex,
                 firstInstance);
@@ -2963,10 +3000,11 @@ public:
     void drawIndexedIndirect(BufferHandle handle, std::uint32_t offset, std::uint32_t drawCount,
             std::uint32_t stride) override
     {
+        Recording& rec = r();
         VulkanBuffer* arguments = indirectBuffer(handle, offset, drawCount, stride,
                 sizeof(DrawIndexedIndirectCommand));
         if (!arguments) return;
-        VulkanBuffer* indices = buffers_.get(handleCast<BufferSlot>(r().indexBuffer_));
+        VulkanBuffer* indices = buffers_.get(handleCast<BufferSlot>(rec.indexBuffer_));
         if (!indices || indices->usage != BufferUsage::Index)
         {
             log("drawIndexedIndirect: no valid index buffer bound");
@@ -2977,12 +3015,12 @@ public:
         VkCommandBuffer commands = cmd();
         BufferVersion& indexVersion = indices->versions[indices->current];
         indexVersion.lastUsedFrame = frameNumber_;
-        if (r().indexDirty_)
+        if (rec.indexDirty_)
         {
             vkCmdBindIndexBuffer(commands, indexVersion.buffer, 0,
                     indices->indexFormat == IndexFormat::UInt32 ? VK_INDEX_TYPE_UINT32
                                                                 : VK_INDEX_TYPE_UINT16);
-            r().indexDirty_ = false;
+            rec.indexDirty_ = false;
         }
         const std::uint32_t step = stride ? stride : sizeof(DrawIndexedIndirectCommand);
         BufferVersion& version = arguments->versions[arguments->current];
@@ -3028,7 +3066,8 @@ public:
 
     bool bindIndices()
     {
-        VulkanBuffer* indices = buffers_.get(handleCast<BufferSlot>(r().indexBuffer_));
+        Recording& rec = r();
+        VulkanBuffer* indices = buffers_.get(handleCast<BufferSlot>(rec.indexBuffer_));
         if (!indices || indices->usage != BufferUsage::Index)
         {
             log("drawIndexedIndirectCount: no valid index buffer bound");
@@ -3036,12 +3075,12 @@ public:
         }
         BufferVersion& indexVersion = indices->versions[indices->current];
         indexVersion.lastUsedFrame = frameNumber_;
-        if (r().indexDirty_)
+        if (rec.indexDirty_)
         {
             vkCmdBindIndexBuffer(cmd(), indexVersion.buffer, 0,
                     indices->indexFormat == IndexFormat::UInt32 ? VK_INDEX_TYPE_UINT32
                                                                 : VK_INDEX_TYPE_UINT16);
-            r().indexDirty_ = false;
+            rec.indexDirty_ = false;
         }
         return true;
     }
@@ -3066,31 +3105,33 @@ public:
 
     void beginComputePass() override
     {
-        if (r().passActive_ || r().computeActive_ || !frameReady_)
+        Recording& rec = r();
+        if (rec.passActive_ || rec.computeActive_ || !frameReady_)
         {
             log("beginComputePass: needs a frame in progress and no other pass open");
             return;
         }
-        if (r().queue == Queue::Transfer)
+        if (rec.queue == Queue::Transfer)
         {
             log("beginComputePass: a transfer list records copies only");
             return;
         }
-        r().computeActive_ = true;
+        rec.computeActive_ = true;
         writeBarrier(cmd(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
-        r().pipeline_ = PipelineHandle();
-        r().boundPipeline_ = VK_NULL_HANDLE;
-        r().boundLayout_ = VK_NULL_HANDLE;
-        r().pushLayout_ = VK_NULL_HANDLE;
-        r().uniformDirty_ = true;
-        r().textureDirty_ = true;
-        r().storageDirty_ = true;
-        r().imageDirty_ = true;
+        rec.pipeline_ = PipelineHandle();
+        rec.boundPipeline_ = VK_NULL_HANDLE;
+        rec.boundLayout_ = VK_NULL_HANDLE;
+        rec.pushLayout_ = VK_NULL_HANDLE;
+        rec.uniformDirty_ = true;
+        rec.textureDirty_ = true;
+        rec.storageDirty_ = true;
+        rec.imageDirty_ = true;
     }
 
     void bindStorageBuffer(std::uint32_t slot, BufferHandle handle, std::uint32_t offset,
             std::uint32_t size) override
     {
+        Recording& rec = r();
         const VulkanBuffer* buffer = buffers_.get(handleCast<BufferSlot>(handle));
         if (!buffer || buffer->usage != BufferUsage::Storage || size == 0 ||
                 static_cast<std::uint64_t>(offset) + size > buffer->size ||
@@ -3100,15 +3141,16 @@ public:
             log("bindStorageBuffer: invalid buffer handle, range, alignment or slot");
             return;
         }
-        r().storageBindings_[slot].handle = handle;
-        r().storageBindings_[slot].offset = offset;
-        r().storageBindings_[slot].size = size;
-        r().storageDirty_ = true;
+        rec.storageBindings_[slot].handle = handle;
+        rec.storageBindings_[slot].offset = offset;
+        rec.storageBindings_[slot].size = size;
+        rec.storageDirty_ = true;
     }
 
     void bindStorageTexture(std::uint32_t slot, TextureHandle handle, std::uint32_t mip,
             StorageAccess access) override
     {
+        Recording& rec = r();
         const VulkanTexture* texture = textures_.get(handleCast<TextureSlotHandle>(handle));
         if (!texture || !(texture->usage & kTextureStorage) || mip >= texture->mipLevels ||
                 slot >= ComputePipelineDesc::kMaxStorageTextures)
@@ -3117,10 +3159,10 @@ public:
                 "kTextureStorage");
             return;
         }
-        r().imageBindings_[slot].texture = handle;
-        r().imageBindings_[slot].mip = mip;
-        r().imageBindings_[slot].access = access;
-        r().imageDirty_ = true;
+        rec.imageBindings_[slot].texture = handle;
+        rec.imageBindings_[slot].mip = mip;
+        rec.imageBindings_[slot].access = access;
+        rec.imageDirty_ = true;
     }
 
     void dispatch(std::uint32_t x, std::uint32_t y, std::uint32_t z) override
@@ -3161,23 +3203,25 @@ public:
 
     void endComputePass() override
     {
-        if (!r().computeActive_) return;
+        Recording& rec = r();
+        if (!rec.computeActive_) return;
         settleImages(cmd());
-        r().computeActive_ = false;
+        rec.computeActive_ = false;
     }
 
     void endRenderPass() override
     {
-        if (!r().passActive_) return;
-        if (r().occlusionActive_)
+        Recording& rec = r();
+        if (!rec.passActive_) return;
+        if (rec.occlusionActive_)
         {
             log("endRenderPass: an occlusion query is still open");
-            endQuery(r().openOcclusion_);
+            endQuery(rec.openOcclusion_);
         }
-        r().passActive_ = false;
+        rec.passActive_ = false;
         VkCommandBuffer commands = cmd();
         vkCmdEndRendering(commands);
-        if (r().storageUsedInPass_)
+        if (rec.storageUsedInPass_)
         {
             VkMemoryBarrier2 barrier = {};
             barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
@@ -3191,14 +3235,14 @@ public:
             dependency.memoryBarrierCount = 1;
             dependency.pMemoryBarriers = &barrier;
             cmdBarrier(commands, &dependency);
-            r().storageUsedInPass_ = false;
+            rec.storageUsedInPass_ = false;
         }
-        for (std::uint32_t i = 0; i < r().passTargetCount_; ++i)
-            if (!r().passTargets_[i].transient)
-                imageBarrier(commands, r().passTargets_[i].image, r().passTargets_[i].aspect,
-                        r().passTargets_[i].mip, 1, r().passTargets_[i].layer, 1,
-                        r().passTargets_[i].layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        r().passTargetCount_ = 0;
+        for (std::uint32_t i = 0; i < rec.passTargetCount_; ++i)
+            if (!rec.passTargets_[i].transient)
+                imageBarrier(commands, rec.passTargets_[i].image, rec.passTargets_[i].aspect,
+                        rec.passTargets_[i].mip, 1, rec.passTargets_[i].layer, 1,
+                        rec.passTargets_[i].layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        rec.passTargetCount_ = 0;
     }
 
     void pushDebugGroup(const char* name) override
@@ -3213,9 +3257,10 @@ public:
 
     void popDebugGroup() override
     {
-        if (!r().openLabels_ || !frameReady_) return;
+        Recording& rec = r();
+        if (!rec.openLabels_ || !frameReady_) return;
         endLabel_(cmd());
-        --r().openLabels_;
+        --rec.openLabels_;
     }
 
     void endFrame() override
@@ -4209,6 +4254,7 @@ private:
 
     void forgetTextureSets()
     {
+        Recording& rec = r();
         if (deadViews_.empty() && deadSamplers_.empty()) return;
         ct::Vector<TextureSetKey> dead;
         ct::Vector<VkDescriptorSet> sets;
@@ -4226,7 +4272,7 @@ private:
             if (!uses) continue;
             dead.push_back(key);
             sets.push_back(entry->value);
-            if (entry->value == r().lastTextureSet_) r().lastTextureSet_ = VK_NULL_HANDLE;
+            if (entry->value == rec.lastTextureSet_) rec.lastTextureSet_ = VK_NULL_HANDLE;
         }
         for (std::size_t i = 0; i < dead.size(); ++i) textureSets_.erase(dead[i]);
         if (!sets.empty() && textureSetPool_)
@@ -4365,7 +4411,7 @@ private:
 
     void retire(const Garbage& item)
     {
-        ct::LockGuard guard(garbageMutex_);
+        SharedLock guard(garbageMutex_, listsOpen_);
         garbage_.push_back(item);
     }
 
@@ -4566,6 +4612,7 @@ private:
         }
         Recording* list = takeList(queue);
         if (!list) return CommandListHandle();
+        listsOpen_ = true;
         closeMainSegment();
         Segment* segment = pushSegment();
         segment->list = list;
@@ -4828,6 +4875,7 @@ private:
         }
         segmentCount_ = 0;
         transferValue_ = 0;
+        listsOpen_ = false;
         ++listEpoch_;
         return fine;
     }
@@ -4914,7 +4962,7 @@ private:
 
     VkImageView attachmentView(VulkanTexture& texture, std::uint32_t mip, std::uint32_t layer)
     {
-        ct::LockGuard guard(viewMutex_);
+        SharedLock guard(viewMutex_, listsOpen_);
         for (size_t i = 0; i < texture.attachmentViews.size(); ++i)
             if (texture.attachmentViews[i].mip == mip && texture.attachmentViews[i].layer == layer)
                 return texture.attachmentViews[i].view;
@@ -5063,11 +5111,12 @@ private:
 
     bool bindTextures(const VulkanPipeline& pipeline, VkCommandBuffer commands)
     {
+        Recording& rec = r();
         VkImageView views[PipelineDesc::kMaxTextures] = {};
         VkSampler samplers[PipelineDesc::kMaxTextures] = {};
         for (std::uint32_t i = 0; i < pipeline.textureCount; ++i)
         {
-            const TextureSlot& binding = r().textureBindings_[pipeline.textureSlots[i]];
+            const TextureSlot& binding = rec.textureBindings_[pipeline.textureSlots[i]];
             VulkanTexture* texture = textures_.get(handleCast<TextureSlotHandle>(binding.texture));
             const VulkanSampler* sampler =
                     samplers_.get(handleCast<SamplerSlotHandle>(binding.sampler));
@@ -5085,10 +5134,10 @@ private:
             samplers[i] = sampler->sampler;
         }
 
-        bool sameSet = r().lastTextureSet_ != VK_NULL_HANDLE &&
-                       r().lastTextureSetLayout_ == pipeline.textureSetLayout;
+        bool sameSet = rec.lastTextureSet_ != VK_NULL_HANDLE &&
+                       rec.lastTextureSetLayout_ == pipeline.textureSetLayout;
         for (std::uint32_t i = 0; sameSet && i < pipeline.textureCount; ++i)
-            if (r().lastViews_[i] != views[i] || r().lastSamplers_[i] != samplers[i])
+            if (rec.lastViews_[i] != views[i] || rec.lastSamplers_[i] != samplers[i])
                 sameSet = false;
 
         if (!sameSet)
@@ -5101,17 +5150,17 @@ private:
                 key.slots[i] = pipeline.textureSlots[i];
                 key.views[i] = views[i];
                 key.samplers[i] = samplers[i];
-                r().lastViews_[i] = views[i];
-                r().lastSamplers_[i] = samplers[i];
+                rec.lastViews_[i] = views[i];
+                rec.lastSamplers_[i] = samplers[i];
             }
-            r().lastTextureSetLayout_ = pipeline.textureSetLayout;
-            ct::LockGuard guard(textureSetMutex_);
+            rec.lastTextureSetLayout_ = pipeline.textureSetLayout;
+            SharedLock guard(textureSetMutex_, listsOpen_);
             const VkDescriptorSet* cached = textureSets_.find(key);
-            if (cached) r().lastTextureSet_ = *cached;
+            if (cached) rec.lastTextureSet_ = *cached;
             else
             {
-                r().lastTextureSet_ = allocateTextureSet(pipeline.textureSetLayout);
-                if (r().lastTextureSet_ == VK_NULL_HANDLE)
+                rec.lastTextureSet_ = allocateTextureSet(pipeline.textureSetLayout);
+                if (rec.lastTextureSet_ == VK_NULL_HANDLE)
                 {
                     log("draw: out of descriptor sets for the textures");
                     return false;
@@ -5124,18 +5173,18 @@ private:
                     infos[i].imageView = views[i];
                     infos[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                     writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                    writes[i].dstSet = r().lastTextureSet_;
+                    writes[i].dstSet = rec.lastTextureSet_;
                     writes[i].dstBinding = pipeline.textureSlots[i];
                     writes[i].descriptorCount = 1;
                     writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                     writes[i].pImageInfo = &infos[i];
                 }
                 vkUpdateDescriptorSets(device_, pipeline.textureCount, writes, 0, nullptr);
-                textureSets_.put(key, r().lastTextureSet_);
+                textureSets_.put(key, rec.lastTextureSet_);
             }
         }
         vkCmdBindDescriptorSets(commands, bindPoint(pipeline), pipeline.layout, 1, 1,
-                &r().lastTextureSet_, 0, nullptr);
+                &rec.lastTextureSet_, 0, nullptr);
         return true;
     }
 
@@ -5189,12 +5238,13 @@ private:
 
     bool bindUniforms(const VulkanPipeline& pipeline, VkCommandBuffer commands)
     {
+        Recording& rec = r();
         VkBuffer buffers[PipelineDesc::kMaxUniformBlocks] = {};
         std::uint32_t ranges[PipelineDesc::kMaxUniformBlocks] = {};
         std::uint32_t offsets[PipelineDesc::kMaxUniformBlocks] = {};
         for (std::uint32_t i = 0; i < pipeline.uniformCount; ++i)
         {
-            const UniformBinding& binding = r().uniformBindings_[pipeline.uniformSlots[i]];
+            const UniformBinding& binding = rec.uniformBindings_[pipeline.uniformSlots[i]];
             VulkanBuffer* buffer = buffers_.get(handleCast<BufferSlot>(binding.handle));
             if (!buffer)
             {
@@ -5208,15 +5258,15 @@ private:
             offsets[i] = binding.offset;
         }
 
-        bool sameSet = r().lastSet_ != VK_NULL_HANDLE && r().lastSetLayout_ == pipeline.setLayout;
+        bool sameSet = rec.lastSet_ != VK_NULL_HANDLE && rec.lastSetLayout_ == pipeline.setLayout;
         for (std::uint32_t i = 0; sameSet && i < pipeline.uniformCount; ++i)
-            if (r().lastSetBuffers_[i] != buffers[i] || r().lastSetRanges_[i] != ranges[i])
+            if (rec.lastSetBuffers_[i] != buffers[i] || rec.lastSetRanges_[i] != ranges[i])
                 sameSet = false;
 
         if (!sameSet)
         {
-            r().lastSet_ = allocateSet(pipeline.setLayout);
-            if (!r().lastSet_) return false;
+            rec.lastSet_ = allocateSet(pipeline.setLayout);
+            if (!rec.lastSet_) return false;
 
             VkDescriptorBufferInfo infos[PipelineDesc::kMaxUniformBlocks] = {};
             VkWriteDescriptorSet writes[PipelineDesc::kMaxUniformBlocks] = {};
@@ -5225,18 +5275,18 @@ private:
                 infos[i].buffer = buffers[i];
                 infos[i].range = ranges[i];
                 writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                writes[i].dstSet = r().lastSet_;
+                writes[i].dstSet = rec.lastSet_;
                 writes[i].dstBinding = pipeline.uniformSlots[i];
                 writes[i].descriptorCount = 1;
                 writes[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
                 writes[i].pBufferInfo = &infos[i];
-                r().lastSetBuffers_[i] = buffers[i];
-                r().lastSetRanges_[i] = ranges[i];
+                rec.lastSetBuffers_[i] = buffers[i];
+                rec.lastSetRanges_[i] = ranges[i];
             }
             vkUpdateDescriptorSets(device_, pipeline.uniformCount, writes, 0, nullptr);
-            r().lastSetLayout_ = pipeline.setLayout;
+            rec.lastSetLayout_ = pipeline.setLayout;
         }
-        vkCmdBindDescriptorSets(commands, bindPoint(pipeline), pipeline.layout, 0, 1, &r().lastSet_,
+        vkCmdBindDescriptorSets(commands, bindPoint(pipeline), pipeline.layout, 0, 1, &rec.lastSet_,
                 pipeline.uniformCount, offsets);
         return true;
     }
@@ -5244,14 +5294,15 @@ private:
     const VulkanPipeline* prepareDraw(std::uint64_t vertexEnd, std::uint32_t instanceCount,
             std::uint32_t firstInstance = 0)
     {
-        const VulkanPipeline* pipeline = pipelines_.get(handleCast<PipelineSlot>(r().pipeline_));
-        if (r().passSkipped_) return nullptr;
-        if (!r().passActive_ || !pipeline || pipeline->compute || instanceCount == 0)
+        Recording& rec = r();
+        const VulkanPipeline* pipeline = pipelines_.get(handleCast<PipelineSlot>(rec.pipeline_));
+        if (rec.passSkipped_) return nullptr;
+        if (!rec.passActive_ || !pipeline || pipeline->compute || instanceCount == 0)
         {
             log("draw: no active render pass, no pipeline bound in this pass or no instances");
             return nullptr;
         }
-        if (!sameTargets(pipeline->targets, r().passFormats_))
+        if (!sameTargets(pipeline->targets, rec.passFormats_))
         {
             log("draw: the pipeline was created for different render targets than this pass");
             return nullptr;
@@ -5261,7 +5312,7 @@ private:
         VkDeviceSize offsets[PipelineDesc::kMaxVertexBuffers] = {};
         for (std::uint32_t i = 0; i < pipeline->vertexBufferCount; ++i)
         {
-            VulkanBuffer* buffer = buffers_.get(handleCast<BufferSlot>(r().vertexBuffers_[i]));
+            VulkanBuffer* buffer = buffers_.get(handleCast<BufferSlot>(rec.vertexBuffers_[i]));
             if (!buffer ||
                     (buffer->usage != BufferUsage::Vertex && buffer->usage != BufferUsage::Storage))
             {
@@ -5273,7 +5324,7 @@ private:
                                                 ? static_cast<std::uint64_t>(firstInstance) +
                                                           instanceCount
                                                 : vertexEnd;
-            if (r().vertexOffsets_[i] + count * layout.stride > buffer->size)
+            if (rec.vertexOffsets_[i] + count * layout.stride > buffer->size)
             {
                 log("draw: vertex or instance range is outside the vertex buffer");
                 return nullptr;
@@ -5281,58 +5332,58 @@ private:
             BufferVersion& version = buffer->versions[buffer->current];
             version.lastUsedFrame = frameNumber_;
             buffers[i] = version.buffer;
-            offsets[i] = r().vertexOffsets_[i];
+            offsets[i] = rec.vertexOffsets_[i];
         }
 
         VkCommandBuffer commands = cmd();
-        if (r().boundPipeline_ != pipeline->pipeline)
+        if (rec.boundPipeline_ != pipeline->pipeline)
         {
             vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->pipeline);
-            r().boundPipeline_ = pipeline->pipeline;
-            if (r().boundLayout_ != pipeline->layout)
+            rec.boundPipeline_ = pipeline->pipeline;
+            if (rec.boundLayout_ != pipeline->layout)
             {
-                r().boundLayout_ = pipeline->layout;
-                r().uniformDirty_ = true;
-                r().textureDirty_ = true;
-                r().storageDirty_ = true;
-                r().bindlessDirty_ = true;
+                rec.boundLayout_ = pipeline->layout;
+                rec.uniformDirty_ = true;
+                rec.textureDirty_ = true;
+                rec.storageDirty_ = true;
+                rec.bindlessDirty_ = true;
             }
 
             VkFrontFace frontFace = pipeline->frontFace;
-            if (r().passOffscreen_)
+            if (rec.passOffscreen_)
                 frontFace = frontFace == VK_FRONT_FACE_CLOCKWISE ? VK_FRONT_FACE_COUNTER_CLOCKWISE
                                                                  : VK_FRONT_FACE_CLOCKWISE;
             vkCmdSetFrontFace(commands, frontFace);
         }
-        if (r().vertexDirty_ && pipeline->vertexBufferCount > 0)
+        if (rec.vertexDirty_ && pipeline->vertexBufferCount > 0)
         {
             vkCmdBindVertexBuffers(commands, 0, pipeline->vertexBufferCount, buffers, offsets);
-            r().vertexDirty_ = false;
+            rec.vertexDirty_ = false;
         }
-        if (r().uniformDirty_ && pipeline->uniformCount > 0)
+        if (rec.uniformDirty_ && pipeline->uniformCount > 0)
         {
             if (!bindUniforms(*pipeline, commands)) return nullptr;
-            r().uniformDirty_ = false;
+            rec.uniformDirty_ = false;
         }
-        if (r().textureDirty_ && pipeline->textureCount > 0)
+        if (rec.textureDirty_ && pipeline->textureCount > 0)
         {
             if (!bindTextures(*pipeline, commands)) return nullptr;
-            r().textureDirty_ = false;
+            rec.textureDirty_ = false;
         }
-        if (r().bindlessDirty_ && pipeline->bindless)
+        if (rec.bindlessDirty_ && pipeline->bindless)
         {
             vkCmdBindDescriptorSets(commands, bindPoint(*pipeline), pipeline->layout, kBindlessSet,
                     1, &bindlessSet_, 0, nullptr);
-            r().bindlessDirty_ = false;
+            rec.bindlessDirty_ = false;
         }
         for (std::uint32_t i = 0; i < pipeline->storageCount; ++i)
             if (!(pipeline->storageReadOnly & (1u << pipeline->storageSlots[i])))
-                r().storageUsedInPass_ = true;
-        if (pipeline->addresses) r().storageUsedInPass_ = true;
-        if (r().storageDirty_ && pipeline->storageCount > 0)
+                rec.storageUsedInPass_ = true;
+        if (pipeline->addresses) rec.storageUsedInPass_ = true;
+        if (rec.storageDirty_ && pipeline->storageCount > 0)
         {
             if (!bindStorageBuffers(*pipeline, commands)) return nullptr;
-            r().storageDirty_ = false;
+            rec.storageDirty_ = false;
         }
         pushConstants(*pipeline, commands);
         return pipeline;
@@ -5533,7 +5584,7 @@ private:
     VkImageView mipView(VulkanTexture& texture, std::uint32_t mip)
     {
         if (mip >= VulkanTexture::kMaxMipViews) return VK_NULL_HANDLE;
-        ct::LockGuard guard(viewMutex_);
+        SharedLock guard(viewMutex_, listsOpen_);
         if (texture.mipViews[mip]) return texture.mipViews[mip];
 
         VkImageViewCreateInfo info = {};
@@ -5602,6 +5653,7 @@ private:
     // wrote, or writes what one read, since the last barrier.
     void trackDispatch(const VulkanPipeline& pipeline, VkCommandBuffer commands, VkBuffer arguments)
     {
+        Recording& rec = r();
         const std::uint32_t kMaxAccesses =
                 PipelineDesc::kMaxStorageBuffers + ComputePipelineDesc::kMaxStorageTextures + 2;
         ComputeAccess accesses[kMaxAccesses];
@@ -5611,7 +5663,7 @@ private:
         {
             const std::uint32_t slot = pipeline.storageSlots[i];
             const VulkanBuffer* buffer =
-                    buffers_.get(handleCast<BufferSlot>(r().storageBindings_[slot].handle));
+                    buffers_.get(handleCast<BufferSlot>(rec.storageBindings_[slot].handle));
             if (!buffer) continue;
             accesses[count].object = (std::uint64_t) buffer->versions[buffer->current].buffer;
             accesses[count].mip = ~0u;
@@ -5619,7 +5671,7 @@ private:
         }
         for (std::uint32_t i = 0; i < pipeline.imageCount; ++i)
         {
-            const ImageSlot& binding = r().imageBindings_[pipeline.imageSlots[i]];
+            const ImageSlot& binding = rec.imageBindings_[pipeline.imageSlots[i]];
             const VulkanTexture* texture =
                     textures_.get(handleCast<TextureSlotHandle>(binding.texture));
             if (!texture) continue;
@@ -5640,11 +5692,11 @@ private:
             writes[count++] = true;
         }
         bool hazard =
-                listed(r().computeWrites_, kAnyAccess) ||
-                (pipeline.addresses && (!r().computeWrites_.empty() || !r().computeReads_.empty()));
+                listed(rec.computeWrites_, kAnyAccess) ||
+                (pipeline.addresses && (!rec.computeWrites_.empty() || !rec.computeReads_.empty()));
         for (std::uint32_t i = 0; i < count && !hazard; ++i)
-            hazard = listed(r().computeWrites_, accesses[i]) ||
-                     (writes[i] && listed(r().computeReads_, accesses[i]));
+            hazard = listed(rec.computeWrites_, accesses[i]) ||
+                     (writes[i] && listed(rec.computeReads_, accesses[i]));
         if (hazard)
         {
             VkMemoryBarrier2 barrier = {};
@@ -5660,12 +5712,12 @@ private:
             info.memoryBarrierCount = 1;
             info.pMemoryBarriers = &barrier;
             cmdBarrier(commands, &info);
-            r().computeWrites_.clear();
-            r().computeReads_.clear();
+            rec.computeWrites_.clear();
+            rec.computeReads_.clear();
         }
         for (std::uint32_t i = 0; i < count; ++i)
         {
-            ct::Vector<ComputeAccess>& list = writes[i] ? r().computeWrites_ : r().computeReads_;
+            ct::Vector<ComputeAccess>& list = writes[i] ? rec.computeWrites_ : rec.computeReads_;
             if (!listed(list, accesses[i])) list.push_back(accesses[i]);
         }
     }
@@ -5673,12 +5725,13 @@ private:
     // What the compute pass wrote becomes visible to every later command.
     void settleImages(VkCommandBuffer commands)
     {
-        if (!r().computeWrites_.empty()) finishDispatch(commands);
-        r().computeWrites_.clear();
-        r().computeReads_.clear();
-        for (size_t i = 0; i < r().generalImages_.size(); ++i)
-            restoreImage(commands, r().generalImages_[i]);
-        r().generalImages_.clear();
+        Recording& rec = r();
+        if (!rec.computeWrites_.empty()) finishDispatch(commands);
+        rec.computeWrites_.clear();
+        rec.computeReads_.clear();
+        for (size_t i = 0; i < rec.generalImages_.size(); ++i)
+            restoreImage(commands, rec.generalImages_[i]);
+        rec.generalImages_.clear();
     }
 
     void restoreImage(VkCommandBuffer commands, const ImageSlot& entry)
@@ -5692,82 +5745,84 @@ private:
 
     void prepareStorageImages(const VulkanPipeline& pipeline, VkCommandBuffer commands)
     {
-        for (std::uint32_t i = 0; i < pipeline.textureCount && !r().generalImages_.empty(); ++i)
+        Recording& rec = r();
+        for (std::uint32_t i = 0; i < pipeline.textureCount && !rec.generalImages_.empty(); ++i)
         {
-            const TextureHandle sampled = r().textureBindings_[pipeline.textureSlots[i]].texture;
-            for (size_t j = r().generalImages_.size(); j-- > 0;)
+            const TextureHandle sampled = rec.textureBindings_[pipeline.textureSlots[i]].texture;
+            for (size_t j = rec.generalImages_.size(); j-- > 0;)
             {
-                if (r().generalImages_[j].texture != sampled) continue;
-                restoreImage(commands, r().generalImages_[j]);
-                r().generalImages_[j] = r().generalImages_.back();
-                r().generalImages_.pop_back();
+                if (rec.generalImages_[j].texture != sampled) continue;
+                restoreImage(commands, rec.generalImages_[j]);
+                rec.generalImages_[j] = rec.generalImages_.back();
+                rec.generalImages_.pop_back();
             }
         }
         for (std::uint32_t i = 0; i < pipeline.imageCount; ++i)
         {
-            const ImageSlot& binding = r().imageBindings_[pipeline.imageSlots[i]];
+            const ImageSlot& binding = rec.imageBindings_[pipeline.imageSlots[i]];
             const VulkanTexture* texture =
                     textures_.get(handleCast<TextureSlotHandle>(binding.texture));
             if (!texture) continue;
             bool general = false;
-            for (size_t j = 0; j < r().generalImages_.size() && !general; ++j)
-                general = r().generalImages_[j].texture == binding.texture &&
-                          r().generalImages_[j].mip == binding.mip;
+            for (size_t j = 0; j < rec.generalImages_.size() && !general; ++j)
+                general = rec.generalImages_[j].texture == binding.texture &&
+                          rec.generalImages_[j].mip == binding.mip;
             if (general) continue;
             imageBarrier(commands, texture->image, VK_IMAGE_ASPECT_COLOR_BIT, binding.mip, 1, 0,
                     imageLayers(*texture), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                     VK_IMAGE_LAYOUT_GENERAL);
-            r().generalImages_.push_back(binding);
+            rec.generalImages_.push_back(binding);
         }
     }
 
     const VulkanPipeline* prepareDispatch(VkCommandBuffer commands)
     {
-        const VulkanPipeline* pipeline = pipelines_.get(handleCast<PipelineSlot>(r().pipeline_));
-        if (!r().computeActive_ || !pipeline || !pipeline->compute)
+        Recording& rec = r();
+        const VulkanPipeline* pipeline = pipelines_.get(handleCast<PipelineSlot>(rec.pipeline_));
+        if (!rec.computeActive_ || !pipeline || !pipeline->compute)
         {
             log("dispatch: no active compute pass or no compute pipeline bound in this pass");
             return nullptr;
         }
-        if (r().boundPipeline_ != pipeline->pipeline)
+        if (rec.boundPipeline_ != pipeline->pipeline)
         {
             vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->pipeline);
-            r().boundPipeline_ = pipeline->pipeline;
-            if (r().boundLayout_ != pipeline->layout)
+            rec.boundPipeline_ = pipeline->pipeline;
+            if (rec.boundLayout_ != pipeline->layout)
             {
-                r().boundLayout_ = pipeline->layout;
-                r().uniformDirty_ = true;
-                r().textureDirty_ = true;
-                r().storageDirty_ = true;
-                r().imageDirty_ = true;
-                r().bindlessDirty_ = true;
+                rec.boundLayout_ = pipeline->layout;
+                rec.uniformDirty_ = true;
+                rec.textureDirty_ = true;
+                rec.storageDirty_ = true;
+                rec.imageDirty_ = true;
+                rec.bindlessDirty_ = true;
             }
         }
-        if (r().uniformDirty_ && pipeline->uniformCount > 0)
+        if (rec.uniformDirty_ && pipeline->uniformCount > 0)
         {
             if (!bindUniforms(*pipeline, commands)) return nullptr;
-            r().uniformDirty_ = false;
+            rec.uniformDirty_ = false;
         }
-        if (r().textureDirty_ && pipeline->textureCount > 0)
+        if (rec.textureDirty_ && pipeline->textureCount > 0)
         {
             if (!bindTextures(*pipeline, commands)) return nullptr;
-            r().textureDirty_ = false;
+            rec.textureDirty_ = false;
         }
-        if (r().bindlessDirty_ && pipeline->bindless)
+        if (rec.bindlessDirty_ && pipeline->bindless)
         {
             vkCmdBindDescriptorSets(commands, bindPoint(*pipeline), pipeline->layout, kBindlessSet,
                     1, &bindlessSet_, 0, nullptr);
-            r().bindlessDirty_ = false;
+            rec.bindlessDirty_ = false;
         }
-        if (r().storageDirty_ && pipeline->storageCount > 0)
+        if (rec.storageDirty_ && pipeline->storageCount > 0)
         {
             if (!bindStorageBuffers(*pipeline, commands)) return nullptr;
-            r().storageDirty_ = false;
+            rec.storageDirty_ = false;
         }
-        if (r().imageDirty_ && pipeline->imageCount > 0)
+        if (rec.imageDirty_ && pipeline->imageCount > 0)
         {
             if (!bindStorageImages(*pipeline, commands)) return nullptr;
-            r().imageDirty_ = false;
+            rec.imageDirty_ = false;
         }
         prepareStorageImages(*pipeline, commands);
         pushConstants(*pipeline, commands);
@@ -6904,6 +6959,7 @@ private:
     std::uint64_t transferValue_ = 0;
     std::uint32_t sharedFamilies_[3] = {};
     std::uint32_t sharedCount_ = 0;
+    bool listsOpen_ = false;
     Recording main_;
     Segment segments_[kMaxSegments];
     std::uint32_t segmentCount_ = 0;
