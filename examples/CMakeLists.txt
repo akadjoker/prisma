@@ -1,0 +1,8 @@
+add_executable(example_triangle triangle.cpp)
+target_include_directories(example_triangle PRIVATE ${PROJECT_SOURCE_DIR}/tests)
+target_link_libraries(example_triangle PRIVATE prisma ${PRISMA_EGL})
+prisma_shaders(example_triangle shaders/triangle.vert shaders/triangle.frag)
+if(PRISMA_VULKAN)
+  target_compile_definitions(example_triangle PRIVATE PRISMA_TEST_VULKAN)
+  target_link_libraries(example_triangle PRIVATE Vulkan::Vulkan)
+endif()

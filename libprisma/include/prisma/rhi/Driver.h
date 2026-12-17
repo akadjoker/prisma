@@ -248,6 +248,8 @@ public:
     virtual void endFrame() = 0;
     virtual void present() = 0;
 
+    // RGBA8 rows of rect; for the window rect counts from the top-left and the first row is the
+    // top one, on every backend.
     virtual bool readPixels(const RenderTarget& source, const Rect& rect, void* rgba) = 0;
 };
 
