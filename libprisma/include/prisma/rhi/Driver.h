@@ -85,6 +85,14 @@ public:
         (void) mailbox;
     }
 
+    // The GPU was reset or removed: nothing draws any more and every resource must be created
+    // again on a new driver.
+    virtual bool deviceLost() const { return false; }
+
+    // The window is going away (Android pause): its surface is released now and created again
+    // by the first beginFrame that finds the window back.
+    virtual void releaseSurface() {}
+
     virtual void beginFrame() = 0;
     virtual void beginRenderPass(const RenderPassDesc& desc) = 0;
     virtual void setViewport(const Viewport& viewport) = 0;

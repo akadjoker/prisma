@@ -1931,6 +1931,8 @@ public:
     void beginFrame() override
     {
         if (frameReady_ || framePending_) present();
+        if (deviceLost_) return;
+        if (!offscreen_ && !mainWindow_.surface && !createMainSurface()) return;
         trimPrepared(false);
         frameSubmitted_ = false;
         for (VulkanWindow* extra: swapchains_) extra->acquired = false;
@@ -1949,7 +1951,8 @@ public:
         }
 
         Frame& frame = frames_[frameIndex_];
-        vkWaitForFences(device_, 1, &frame.inFlight, VK_TRUE, UINT64_MAX);
+        if (!checkDevice(vkWaitForFences(device_, 1, &frame.inFlight, VK_TRUE, UINT64_MAX)))
+            return;
         waitedFrame_ = frameNumber_;
         collectGarbage(false);
         vkResetDescriptorPool(device_, descriptorPools_[frameIndex_], 0);
@@ -1968,6 +1971,12 @@ public:
                 rebuildSwapchain();
                 return;
             }
+            if (acquired == VK_ERROR_SURFACE_LOST_KHR)
+            {
+                releaseSurface();
+                return;
+            }
+            if (!checkDevice(acquired)) return;
             if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR)
             {
                 log("Vulkan: could not acquire a swapchain image");
@@ -2612,7 +2621,8 @@ public:
         submit.pCommandBuffers = buffers;
         submit.signalSemaphoreCount = signalCount;
         submit.pSignalSemaphores = signals;
-        if (vkQueueSubmit(queue_, 1, &submit, frame.inFlight) != VK_SUCCESS)
+        const VkResult submitted = vkQueueSubmit(queue_, 1, &submit, frame.inFlight);
+        if (checkDevice(submitted) && submitted != VK_SUCCESS)
             log("Vulkan: could not submit the frame");
         stagingBytes_ = 0;
 
@@ -2658,16 +2668,64 @@ public:
         info.pSwapchains = chains;
         info.pImageIndices = indices;
         info.pResults = results;
-        if (count > 0) vkQueuePresentKHR(queue_, &info);
+        if (count > 0) checkDevice(vkQueuePresentKHR(queue_, &info));
         frameIndex_ = (frameIndex_ + 1) % kFramesInFlight;
         ++frameNumber_;
-        for (std::uint32_t i = 0; i < count; ++i)
+        for (std::uint32_t i = 0; i < count && !deviceLost_; ++i)
         {
-            if (results[i] != VK_ERROR_OUT_OF_DATE_KHR) continue;
+            checkDevice(results[i]);
+            if (results[i] == VK_ERROR_SURFACE_LOST_KHR && windows[i] == &mainWindow_)
+            {
+                releaseSurface();
+                continue;
+            }
+            if (results[i] != VK_ERROR_OUT_OF_DATE_KHR && results[i] != VK_ERROR_SURFACE_LOST_KHR)
+                continue;
             window_ = windows[i];
             rebuildSwapchain();
         }
         window_ = &mainWindow_;
+    }
+
+    bool deviceLost() const override { return deviceLost_; }
+
+    void releaseSurface() override
+    {
+        if (offscreen_ || deviceLost_) return;
+        if (frameReady_ || framePending_) present();
+        VulkanWindow* previous = window_;
+        window_ = &mainWindow_;
+        vkDeviceWaitIdle(device_);
+        destroySwapchain();
+        if (mainWindow_.surface) vkDestroySurfaceKHR(instance_, mainWindow_.surface, nullptr);
+        mainWindow_.surface = VK_NULL_HANDLE;
+        window_ = previous;
+    }
+
+    bool createMainSurface()
+    {
+        std::uint64_t surface = 0;
+        if (!platform_.createSurface(platform_.user, instance_, &surface)) return false;
+        VkBool32 supported = VK_FALSE;
+        vkGetPhysicalDeviceSurfaceSupportKHR(physicalDevice_, queueFamily_,
+                (VkSurfaceKHR) surface, &supported);
+        if (!supported)
+        {
+            vkDestroySurfaceKHR(instance_, (VkSurfaceKHR) surface, nullptr);
+            log("Vulkan: the new surface cannot present from this queue");
+            return false;
+        }
+        mainWindow_.surface = (VkSurfaceKHR) surface;
+        mainWindow_.images.clear();
+        return true;
+    }
+
+    bool checkDevice(VkResult result)
+    {
+        if (result != VK_ERROR_DEVICE_LOST) return true;
+        if (!deviceLost_) log("Vulkan: the device was lost");
+        deviceLost_ = true;
+        return false;
     }
 
     SwapchainHandle createSwapchain(const SwapchainDesc& desc) override
@@ -3462,7 +3520,8 @@ private:
         submit.pWaitDstStageMask = stages;
         submit.commandBufferCount = count;
         submit.pCommandBuffers = buffers;
-        if (vkQueueSubmit(queue_, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS)
+        const VkResult submitted = vkQueueSubmit(queue_, 1, &submit, VK_NULL_HANDLE);
+        if (checkDevice(submitted) && submitted != VK_SUCCESS)
             log("Vulkan: could not submit the pending commands");
         vkQueueWaitIdle(queue_);
 
@@ -4695,8 +4754,16 @@ private:
         vkDeviceWaitIdle(device_);
         if (offscreen_ && window_ == &mainWindow_) return rebuildOffscreen();
 
-        VkSurfaceCapabilitiesKHR capabilities;
-        vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice_, window_->surface, &capabilities);
+        if (!window_->surface) return false;
+        VkSurfaceCapabilitiesKHR capabilities = {};
+        const VkResult queried = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice_,
+                window_->surface, &capabilities);
+        if (queried != VK_SUCCESS)
+        {
+            checkDevice(queried);
+            log("Vulkan: could not read the surface capabilities");
+            return false;
+        }
 
         VkExtent2D extent = capabilities.currentExtent;
         if (extent.width == UINT32_MAX)
@@ -4739,9 +4806,18 @@ private:
         if (capabilities.maxImageCount > 0 && imageCount > capabilities.maxImageCount)
             imageCount = capabilities.maxImageCount;
 
+        const VkCompositeAlphaFlagBitsKHR alphas[4] = { VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+            VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR, VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+            VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR };
         VkCompositeAlphaFlagBitsKHR alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-        if (!(capabilities.supportedCompositeAlpha & alpha))
-            alpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+        for (VkCompositeAlphaFlagBitsKHR candidate: alphas)
+        {
+            if (capabilities.supportedCompositeAlpha & candidate)
+            {
+                alpha = candidate;
+                break;
+            }
+        }
 
         const VkSwapchainKHR old = window_->swapchain;
         VkSwapchainCreateInfoKHR info = {};
@@ -4798,13 +4874,23 @@ private:
             view.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
             view.subresourceRange.levelCount = 1;
             view.subresourceRange.layerCount = 1;
-            vkCreateImageView(device_, &view, nullptr, &image.view);
-            vkCreateSemaphore(device_, &semaphore, nullptr, &image.renderFinished);
+            const bool viewMade = vkCreateImageView(device_, &view, nullptr, &image.view) ==
+                                  VK_SUCCESS;
+            const bool semaphoreMade =
+                    vkCreateSemaphore(device_, &semaphore, nullptr, &image.renderFinished) ==
+                    VK_SUCCESS;
             window_->images.push_back(image);
+            if (!viewMade || !semaphoreMade)
+            {
+                log("Vulkan: could not create the views of the swapchain images");
+                destroySwapchain();
+                return false;
+            }
         }
         if (!createDepth())
         {
             log("Vulkan: could not create the depth buffer of the window");
+            destroySwapchain();
             return false;
         }
         return true;
@@ -4861,6 +4947,7 @@ private:
     bool slotOverflow_ = false;
     bool frameReady_ = false;
     bool framePending_ = false;
+    bool deviceLost_ = false;
     bool vsync_ = true;
     bool mailbox_ = false;
     bool presentModeDirty_ = false;

@@ -1568,6 +1568,27 @@ int main(int argc, char** argv)
         driver->endFrame();
         driver->present();
 
+        for (int round = 0; round < 2; ++round)
+        {
+            messages = 0;
+            if (round == 1) driver->beginFrame();
+            driver->releaseSurface();
+            driver->beginFrame();
+            driver->beginRenderPass(black);
+            driver->bindUniformBuffer(2, params, kParamGreen * stride, sizeof(Params));
+            driver->bindPipeline(flat);
+            driver->bindVertexBuffer(0, quad, 0);
+            driver->bindIndexBuffer(quadIndices);
+            driver->drawIndexed(6, 0);
+            driver->endRenderPass();
+            CHECK(pixelIs(80, 120, 0, 255, 0));
+            driver->endFrame();
+            driver->present();
+            CHECK(messages == 0);
+            if (messages) printf("unexpected: %s\n", lastMessage);
+        }
+        CHECK(!driver->deviceLost());
+
         {
             unsigned char initial[64];
             for (int i = 0; i < 64; ++i) initial[i] = static_cast<unsigned char>(i);
