@@ -71,6 +71,10 @@ struct VulkanBuffer
     ct::Vector<unsigned char> shadow;
     // End of what was ever written: the bytes past it are still the zeros of creation.
     std::uint32_t written = 0;
+    bool mapped = false;
+    std::uint32_t mapOffset = 0;
+    std::uint32_t mapSize = 0;
+    BufferVersion mapStaging;
 };
 
 struct VulkanShader
@@ -1124,59 +1128,135 @@ public:
             return;
         }
         VulkanBuffer* buffer = buffers_.get(handleCast<BufferSlot>(handle));
-        if (!buffer || !data || static_cast<std::uint64_t>(offset) + size > buffer->size)
+        if (!buffer || buffer->mapped || !data ||
+                static_cast<std::uint64_t>(offset) + size > buffer->size)
         {
-            log("updateBuffer: invalid buffer handle or range");
+            log("updateBuffer: invalid buffer handle or range, or the buffer is mapped");
             return;
         }
-
         if (buffer->gpuWritten)
         {
-            VkBuffer staging = stagingBuffer(data, size);
-            if (!staging) return;
-            BufferVersion& version = buffer->versions[buffer->current];
-            version.lastUsedFrame = frameNumber_;
-            VkCommandBuffer commands = transferCommands();
-            VkBufferCopy region = {};
-            region.dstOffset = offset;
-            region.size = size;
-            writeBarrier(commands, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT);
-            vkCmdCopyBuffer(commands, staging, version.buffer, 1, &region);
-            transferBarrier(commands);
-            stagingUsed(size);
+            const VkBuffer staging = stagingBuffer(data, size);
+            if (staging) recordBufferWrite(*buffer, offset, size, staging);
             return;
         }
-
         memcpy(buffer->shadow.data() + offset, data, size);
-        if (offset + size > buffer->written) buffer->written = offset + size;
-        const std::uint32_t previous = buffer->current;
-        if (buffer->versions[previous].lastUsedFrame != kNeverUsed)
+        commitShadow(*buffer, offset, size);
+    }
+
+    void* mapBuffer(BufferHandle handle, std::uint32_t offset, std::uint32_t size) override
+    {
+        VulkanBuffer* buffer = buffers_.get(handleCast<BufferSlot>(handle));
+        if (passActive_ || !buffer || buffer->mapped || size == 0 ||
+                static_cast<std::uint64_t>(offset) + size > buffer->size)
         {
-            std::uint32_t next = buffer->versionCount;
-            for (std::uint32_t i = 0; i < buffer->versionCount && next == buffer->versionCount; ++i)
+            log("mapBuffer: invalid handle or range, buffer already mapped, or called inside a "
+                "render pass");
+            return nullptr;
+        }
+        void* pointer = buffer->shadow.data() + offset;
+        if (buffer->gpuWritten)
+        {
+            VulkanBuffer staging;
+            staging.size = size;
+            staging.vkUsage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+            if (!createVersion(staging, nullptr))
             {
-                const std::uint64_t used = buffer->versions[i].lastUsedFrame;
+                log("Vulkan: could not create a temporary upload buffer");
+                return nullptr;
+            }
+            buffer->mapStaging = staging.versions[0];
+            pointer = buffer->mapStaging.mapped;
+        }
+        buffer->mapped = true;
+        buffer->mapOffset = offset;
+        buffer->mapSize = size;
+        return pointer;
+    }
+
+    void unmapBuffer(BufferHandle handle) override
+    {
+        VulkanBuffer* buffer = buffers_.get(handleCast<BufferSlot>(handle));
+        if (!buffer || !buffer->mapped)
+        {
+            log("unmapBuffer: the buffer is not mapped");
+            return;
+        }
+        buffer->mapped = false;
+        if (buffer->mapStaging.buffer)
+        {
+            const VkBuffer staging = buffer->mapStaging.buffer;
+            releaseMapStaging(*buffer);
+            recordBufferWrite(*buffer, buffer->mapOffset, buffer->mapSize, staging);
+        }
+        else if (buffer->gpuWritten)
+        {
+            const VkBuffer staging = stagingBuffer(buffer->shadow.data() + buffer->mapOffset,
+                    buffer->mapSize);
+            if (staging) recordBufferWrite(*buffer, buffer->mapOffset, buffer->mapSize, staging);
+        }
+        else
+            commitShadow(*buffer, buffer->mapOffset, buffer->mapSize);
+    }
+
+    void releaseMapStaging(VulkanBuffer& buffer)
+    {
+        Garbage item;
+        item.frame = frameNumber_;
+        item.buffer = buffer.mapStaging.buffer;
+        item.allocation = buffer.mapStaging.allocation;
+        garbage_.push_back(item);
+        buffer.mapStaging = BufferVersion();
+    }
+
+    void recordBufferWrite(VulkanBuffer& buffer, std::uint32_t offset, std::uint32_t size,
+            VkBuffer staging)
+    {
+        BufferVersion& version = buffer.versions[buffer.current];
+        version.lastUsedFrame = frameNumber_;
+        VkCommandBuffer commands = transferCommands();
+        VkBufferCopy region = {};
+        region.dstOffset = offset;
+        region.size = size;
+        writeBarrier(commands, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT);
+        vkCmdCopyBuffer(commands, staging, version.buffer, 1, &region);
+        transferBarrier(commands);
+        stagingUsed(size);
+    }
+
+    // The shadow already holds the new bytes of the range: they reach a version the GPU is not
+    // reading, or a fresh one with the whole shadow.
+    void commitShadow(VulkanBuffer& buffer, std::uint32_t offset, std::uint32_t size)
+    {
+        if (offset + size > buffer.written) buffer.written = offset + size;
+        const std::uint32_t previous = buffer.current;
+        if (buffer.versions[previous].lastUsedFrame != kNeverUsed)
+        {
+            std::uint32_t next = buffer.versionCount;
+            for (std::uint32_t i = 0; i < buffer.versionCount && next == buffer.versionCount; ++i)
+            {
+                const std::uint64_t used = buffer.versions[i].lastUsedFrame;
                 if (i != previous && (used == kNeverUsed || used + kFramesInFlight < frameNumber_))
                     next = i;
             }
-            if (next == buffer->versionCount)
+            if (next == buffer.versionCount)
             {
-                if (createVersion(*buffer, nullptr))
-                    memset(buffer->versions[next].mapped, 0, buffer->size);
+                if (createVersion(buffer, nullptr))
+                    memset(buffer.versions[next].mapped, 0, buffer.size);
                 else
                 {
                     flush();
                     vkQueueWaitIdle(queue_);
-                    next = previous == 0 ? 1 % buffer->versionCount : 0;
-                    for (std::uint32_t i = 0; i < buffer->versionCount; ++i)
-                        if (i != previous) buffer->versions[i].lastUsedFrame = kNeverUsed;
+                    next = previous == 0 ? 1 % buffer.versionCount : 0;
+                    for (std::uint32_t i = 0; i < buffer.versionCount; ++i)
+                        if (i != previous) buffer.versions[i].lastUsedFrame = kNeverUsed;
                 }
             }
             if (next != previous)
             {
-                memcpy(buffer->versions[next].mapped, buffer->shadow.data(), buffer->written);
-                buffer->versions[next].lastUsedFrame = kNeverUsed;
-                buffer->current = next;
+                memcpy(buffer.versions[next].mapped, buffer.shadow.data(), buffer.written);
+                buffer.versions[next].lastUsedFrame = kNeverUsed;
+                buffer.current = next;
                 vertexDirty_ = true;
                 indexDirty_ = true;
                 uniformDirty_ = true;
@@ -1184,7 +1264,8 @@ public:
                 return;
             }
         }
-        memcpy(static_cast<char*>(buffer->versions[buffer->current].mapped) + offset, data, size);
+        memcpy(static_cast<char*>(buffer.versions[buffer.current].mapped) + offset,
+                buffer.shadow.data() + offset, size);
     }
 
     ShaderHandle createShader(const ShaderDesc& desc) override
@@ -1871,8 +1952,9 @@ public:
     void destroy(BufferHandle handle) override
     {
         const BufferSlot slot = handleCast<BufferSlot>(handle);
-        const VulkanBuffer* buffer = buffers_.get(slot);
+        VulkanBuffer* buffer = buffers_.get(slot);
         if (!buffer) return;
+        if (buffer->mapStaging.buffer) releaseMapStaging(*buffer);
         for (std::uint32_t i = 0; i < buffer->versionCount; ++i)
         {
             Garbage item;

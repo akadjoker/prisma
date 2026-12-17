@@ -37,6 +37,12 @@ public:
     virtual SamplerHandle createSampler(const SamplerDesc& desc) = 0;
     virtual void updateBuffer(BufferHandle handle, std::uint32_t offset, const void* data,
             std::uint32_t size) = 0;
+    // updateBuffer in two steps, without a copy of the data: returns where to write the size
+    // bytes at offset, whose previous contents are lost. Write all of them, then unmapBuffer in
+    // the same frame before any other call that uses the buffer. Not inside a render pass;
+    // nullptr on error.
+    virtual void* mapBuffer(BufferHandle handle, std::uint32_t offset, std::uint32_t size) = 0;
+    virtual void unmapBuffer(BufferHandle handle) = 0;
     virtual void updateTexture(TextureHandle handle, std::uint32_t mip, std::uint32_t layer,
             const void* data) = 0;
     virtual void updateTextureRegion(TextureHandle handle, const TextureRegion& region,

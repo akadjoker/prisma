@@ -46,6 +46,15 @@ public:
     }
 
     void updateBuffer(BufferHandle, std::uint32_t, const void*, std::uint32_t) override {}
+    void* mapBuffer(BufferHandle handle, std::uint32_t offset, std::uint32_t size) override
+    {
+        const std::uint32_t* bufferSize = buffers_.get(handleCast<Slot>(handle));
+        if (!bufferSize || size == 0 || static_cast<std::uint64_t>(offset) + size > *bufferSize)
+            return nullptr;
+        mapped_.resize(size);
+        return mapped_.data();
+    }
+    void unmapBuffer(BufferHandle) override {}
     void updateTexture(TextureHandle, std::uint32_t, std::uint32_t, const void*) override {}
     void updateTextureRegion(TextureHandle, const TextureRegion&, const void*) override {}
     void generateMipmaps(TextureHandle) override {}
@@ -134,6 +143,7 @@ private:
 
     Caps caps_;
     ct::SlotMap32<std::uint32_t> buffers_;
+    ct::Vector<unsigned char> mapped_;
     ct::SlotMap32<std::uint32_t> shaders_;
     ct::SlotMap32<std::uint32_t> pipelines_;
     ct::SlotMap32<std::uint32_t> textures_;

@@ -38,6 +38,10 @@ struct GLBuffer
     std::uint32_t current = 0;
     std::uint64_t updatedFrame = ~0ull;
     GLuint versions[kVersions] = {};
+    bool mapped = false;
+    bool copyOnUnmap = false;
+    std::uint32_t mapOffset = 0;
+    ct::Vector<unsigned char> mapCopy;
 };
 
 struct GLBinding
@@ -1053,6 +1057,9 @@ public:
         buffer.versions[0] = buffer.id;
         buffer.stream = desc.update == BufferUpdate::Stream && desc.usage != BufferUsage::Storage &&
                         desc.usage != BufferUsage::Indirect;
+#ifdef __EMSCRIPTEN__
+        buffer.copyOnUnmap = true;
+#endif
         const GLenum target = bindForEdit(buffer);
         glBufferData(target, desc.size, desc.data, toGLUpdate(desc.update));
         label(GL_BUFFER, buffer.id, desc.debugName);
@@ -1157,15 +1164,68 @@ public:
             return;
         }
         GLBuffer* buffer = buffers_.get(handleCast<BufferSlot>(handle));
-        if (!buffer || !data || static_cast<std::uint64_t>(offset) + size > buffer->size)
+        if (!buffer || buffer->mapped || !data ||
+                static_cast<std::uint64_t>(offset) + size > buffer->size)
         {
-            log("updateBuffer: invalid buffer handle or range");
+            log("updateBuffer: invalid buffer handle or range, or the buffer is mapped");
             return;
         }
         if (buffer->stream && buffer->updatedFrame != frameNumber_)
             rotateStreamBuffer(buffer, offset, size);
         const GLenum target = bindForEdit(*buffer);
         glBufferSubData(target, offset, size, data);
+    }
+
+    void* mapBuffer(BufferHandle handle, std::uint32_t offset, std::uint32_t size) override
+    {
+        settleWrites(GL_ALL_BARRIER_BITS);
+        GLBuffer* buffer = buffers_.get(handleCast<BufferSlot>(handle));
+        if (passActive_ || !buffer || buffer->mapped || size == 0 ||
+                static_cast<std::uint64_t>(offset) + size > buffer->size)
+        {
+            log("mapBuffer: invalid handle or range, buffer already mapped, or called inside a "
+                "render pass");
+            return nullptr;
+        }
+        if (buffer->copyOnUnmap)
+        {
+            buffer->mapCopy.resize(size);
+            buffer->mapOffset = offset;
+            buffer->mapped = true;
+            return buffer->mapCopy.data();
+        }
+        if (buffer->stream && buffer->updatedFrame != frameNumber_)
+            rotateStreamBuffer(buffer, offset, size);
+        const GLenum target = bindForEdit(*buffer);
+        void* pointer = glMapBufferRange(target, offset, size,
+                GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT);
+        if (!pointer)
+        {
+            log("mapBuffer: glMapBufferRange failed");
+            return nullptr;
+        }
+        buffer->mapped = true;
+        return pointer;
+    }
+
+    void unmapBuffer(BufferHandle handle) override
+    {
+        GLBuffer* buffer = buffers_.get(handleCast<BufferSlot>(handle));
+        if (!buffer || !buffer->mapped)
+        {
+            log("unmapBuffer: the buffer is not mapped");
+            return;
+        }
+        buffer->mapped = false;
+        if (buffer->copyOnUnmap)
+        {
+            settleWrites(GL_ALL_BARRIER_BITS);
+            glBufferSubData(bindForEdit(*buffer), buffer->mapOffset,
+                    static_cast<GLsizeiptr>(buffer->mapCopy.size()), buffer->mapCopy.data());
+            buffer->mapCopy.clear();
+        }
+        else if (glUnmapBuffer(bindForEdit(*buffer)) == GL_FALSE)
+            log("unmapBuffer: the contents of the buffer were lost");
     }
 
     ShaderHandle createShader(const ShaderDesc& desc) override

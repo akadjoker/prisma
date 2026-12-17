@@ -2408,6 +2408,73 @@ int main(int argc, char** argv)
             driver->present();
             CHECK(messages == 0);
             if (messages) printf("unexpected: %s\n", lastMessage);
+
+            const BufferUpdate modes[3] = { BufferUpdate::Static, BufferUpdate::Dynamic,
+                BufferUpdate::Stream };
+            for (BufferUpdate mode: modes)
+            {
+                BufferDesc mappedDesc = changingDesc;
+                mappedDesc.update = mode;
+                const BufferHandle mapped = driver->createBuffer(mappedDesc);
+                CHECK(mapped.valid());
+                messages = 0;
+                pump(window);
+                driver->beginFrame();
+                const std::uint32_t rounds = mode == BufferUpdate::Static ? 1 : kRounds;
+                for (std::uint32_t i = 0; i < rounds; ++i)
+                {
+                    Params* value =
+                            static_cast<Params*>(driver->mapBuffer(mapped, 0, sizeof(Params)));
+                    CHECK(value != nullptr);
+                    if (!value) break;
+                    const Params cell = { { static_cast<float>(i) / 255.0f, 0.0f, 1.0f, 1.0f },
+                        { 0.0f, 0.0f, 0.0f, 0.0f } };
+                    *value = cell;
+                    driver->unmapBuffer(mapped);
+                    RenderPassDesc cellPass;
+                    cellPass.colors[0].texture = cells[i];
+                    cellPass.colorCount = 1;
+                    driver->beginRenderPass(cellPass);
+                    driver->bindUniformBuffer(2, mapped, 0, sizeof(Params));
+                    driver->bindPipeline(cellPipeline);
+                    driver->bindVertexBuffer(0, buffer, 0);
+                    driver->draw(3, 0);
+                    driver->endRenderPass();
+                }
+                wrong = 0;
+                for (std::uint32_t i = 0; i < rounds; ++i)
+                {
+                    RenderTarget cellTarget;
+                    cellTarget.texture = cells[i];
+                    unsigned char texel[4] = {};
+                    CHECK(driver->readPixels(cellTarget, cellRect, texel));
+                    if (texel[0] != i || texel[2] != 255) ++wrong;
+                }
+                CHECK(wrong == 0);
+                if (wrong)
+                    printf("mapped uniforms (mode %d): %u of %u cells wrong\n",
+                            static_cast<int>(mode), wrong, rounds);
+                CHECK(messages == 0);
+                if (messages) printf("unexpected: %s\n", lastMessage);
+
+                CHECK(driver->mapBuffer(mapped, 8, sizeof(Params)) == nullptr);
+                CHECK(driver->mapBuffer(mapped, 0, 0) == nullptr);
+                CHECK(driver->mapBuffer(mapped, 0, 16) != nullptr);
+                CHECK(driver->mapBuffer(mapped, 0, 16) == nullptr);
+                const Params ignored = {};
+                driver->updateBuffer(mapped, 0, &ignored, 16);
+                driver->unmapBuffer(mapped);
+                driver->unmapBuffer(mapped);
+                driver->beginRenderPass(black);
+                CHECK(driver->mapBuffer(mapped, 0, 16) == nullptr);
+                driver->endRenderPass();
+                CHECK(messages == 6);
+                messages = 0;
+                driver->endFrame();
+                driver->present();
+                driver->destroy(mapped);
+            }
+
             for (TextureHandle& cell: cells) driver->destroy(cell);
             driver->destroy(cellPipeline);
             driver->destroy(changing);
