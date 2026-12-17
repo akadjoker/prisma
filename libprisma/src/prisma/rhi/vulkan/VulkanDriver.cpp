@@ -840,6 +840,14 @@ VkBlendFactor toVkBlendFactor(BlendFactor factor)
             return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
         case BlendFactor::SrcAlphaSaturate:
             return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
+        case BlendFactor::Src1Color:
+            return VK_BLEND_FACTOR_SRC1_COLOR;
+        case BlendFactor::OneMinusSrc1Color:
+            return VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
+        case BlendFactor::Src1Alpha:
+            return VK_BLEND_FACTOR_SRC1_ALPHA;
+        case BlendFactor::OneMinusSrc1Alpha:
+            return VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
     }
     return VK_BLEND_FACTOR_ONE;
 }
@@ -2499,7 +2507,8 @@ public:
                     time ? timePool_ : occlusionPool_, query->slots[slot], count, sizeof(data),
                     data, sizeof(std::uint64_t) * 2,
                     VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT |
-                            (wait ? VK_QUERY_RESULT_WAIT_BIT : 0u));
+                            (wait ? static_cast<VkQueryResultFlags>(VK_QUERY_RESULT_WAIT_BIT)
+                                  : 0u));
             if (status != VK_SUCCESS && status != VK_NOT_READY) continue;
             if (data[1] == 0 || (time && data[3] == 0)) continue;
 
@@ -6298,6 +6307,8 @@ private:
                 caps_.depthClamp = features.features.depthClamp;
                 caps_.depthBiasClamp = features.features.depthBiasClamp;
                 caps_.sampleShading = features.features.sampleRateShading;
+                caps_.dualSourceBlend = features.features.dualSrcBlend &&
+                                        properties.limits.maxFragmentDualSrcAttachments >= 1;
                 caps_.textureBC = features.features.textureCompressionBC;
                 caps_.textureETC2 = features.features.textureCompressionETC2;
                 caps_.textureASTC = features.features.textureCompressionASTC_LDR;
@@ -6466,6 +6477,7 @@ private:
         enabled.depthClamp = caps_.depthClamp;
         enabled.depthBiasClamp = caps_.depthBiasClamp;
         enabled.sampleRateShading = caps_.sampleShading;
+        enabled.dualSrcBlend = caps_.dualSourceBlend;
         enabled.textureCompressionBC = caps_.textureBC;
         enabled.textureCompressionETC2 = caps_.textureETC2;
         enabled.textureCompressionASTC_LDR = caps_.textureASTC;

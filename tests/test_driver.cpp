@@ -23,30 +23,31 @@
 #include <ct/thread.hpp>
 #include <ct/vector.hpp>
 
+#include "address.comp.h"
+#include "bindless.frag.h"
 #include "blocks.frag.h"
+#include "chain.comp.h"
+#include "dual.frag.h"
 #include "no_buffer.vert.h"
 #include "notch.tesc.h"
 #include "notch.tese.h"
 #include "plain.vert.h"
 #include "points.geom.h"
+#include "push.comp.h"
+#include "push.frag.h"
+#include "push.vert.h"
 #include "red.frag.h"
 #include "scaled.frag.h"
 #include "shadow.frag.h"
+#include "spec.comp.h"
+#include "spec.frag.h"
+#include "spec.vert.h"
 #include "storage.frag.h"
 #include "textured.frag.h"
 #include "textured.vert.h"
 #include "two_targets.frag.h"
-#include "unit_zero.frag.h"
 #include "uint_check.frag.h"
-#include "push.vert.h"
-#include "push.frag.h"
-#include "push.comp.h"
-#include "spec.vert.h"
-#include "spec.frag.h"
-#include "spec.comp.h"
-#include "bindless.frag.h"
-#include "address.comp.h"
-#include "chain.comp.h"
+#include "unit_zero.frag.h"
 #include "vertices.comp.h"
 #include "volume.frag.h"
 
@@ -907,6 +908,41 @@ void checkPipelineExtras(Driver* driver, PlatformWindow* window)
     const int refused = 1 + !caps.depthClamp + !caps.depthBiasClamp + !caps.sampleShading;
     CHECK(messages == refused);
     messages = 0;
+
+    printf("dual source blend %d\n", caps.dualSourceBlend);
+    const ShaderHandle dual = makeShader(driver, dual_frag);
+    desc.minSampleShading = 0.0f;
+    desc.specializationConstantCount = 0;
+    desc.fragmentShader = dual;
+    desc.blend = true;
+    desc.srcColor = BlendFactor::Src1Color;
+    desc.dstColor = BlendFactor::Zero;
+    desc.srcAlpha = BlendFactor::Src1Alpha;
+    desc.dstAlpha = BlendFactor::Zero;
+    const PipelineHandle mixed = driver->createPipeline(desc);
+    CHECK(mixed.valid() == caps.dualSourceBlend);
+    if (mixed.valid())
+    {
+        pump(window);
+        driver->beginFrame();
+        driver->beginRenderPass(RenderPassDesc());
+        driver->bindPipeline(mixed);
+        driver->bindVertexBuffer(0, quad, 0);
+        driver->draw(6, 0);
+        driver->endRenderPass();
+        CHECK(pixelIs(160, 120, 64, 128, 191, 2));
+        driver->endFrame();
+        driver->present();
+    }
+    desc.targets.window = false;
+    desc.targets.colors[0] = TextureFormat::RGBA8;
+    desc.targets.colors[1] = TextureFormat::RGBA8;
+    desc.targets.colorCount = 2;
+    CHECK(!driver->createPipeline(desc).valid());
+    CHECK(messages == 1 + !caps.dualSourceBlend);
+    messages = 0;
+    driver->destroy(mixed);
+    driver->destroy(dual);
 
     driver->destroy(quad);
     driver->destroy(tinted);

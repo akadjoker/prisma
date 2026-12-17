@@ -237,6 +237,10 @@ foreach(version 300 310 320)
   if(stage STREQUAL "Geometry")
     string(REPLACE "EmitVertex();" "${emit_fixup}" essl "${essl}")
   endif()
+  if(stage STREQUAL "Fragment" AND essl MATCHES "index = 1\\)")
+    string(REGEX REPLACE "^(#version [^\n]*\n)" "\\1#extension GL_EXT_blend_func_extended : require\n"
+           essl "${essl}")
+  endif()
   string(APPEND text
          "static const char ${NAME}_essl${version}[] = R\"prisma(${essl})prisma\";\n\n")
   set(essl${version} "${NAME}_essl${version}")

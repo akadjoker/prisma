@@ -393,8 +393,28 @@ inline bool validAlias(const TextureDesc& desc, std::uint32_t aliasUsage)
 }
 
 // Pipeline state that needs a capability.
+inline bool secondSource(BlendFactor factor) { return factor >= BlendFactor::Src1Color; }
+
+inline bool secondSource(const BlendState& state)
+{
+    return state.blend && (secondSource(state.srcColor) || secondSource(state.dstColor) ||
+                                  secondSource(state.srcAlpha) || secondSource(state.dstAlpha));
+}
+
+inline bool usesSecondSource(const PipelineDesc& desc)
+{
+    if (!desc.independentBlend)
+        return desc.blend && (secondSource(desc.srcColor) || secondSource(desc.dstColor) ||
+                                     secondSource(desc.srcAlpha) || secondSource(desc.dstAlpha));
+    for (std::uint32_t i = 0; i < TargetFormats::kMaxColors; ++i)
+        if (secondSource(desc.targetBlend[i])) return true;
+    return false;
+}
+
 inline bool rasterFits(const PipelineDesc& desc, const Caps& caps)
 {
+    if (usesSecondSource(desc) && (!caps.dualSourceBlend || desc.targets.colorCount > 1))
+        return false;
     return (!desc.depthClamp || caps.depthClamp) &&
            (desc.depthBiasClamp == 0.0f || caps.depthBiasClamp) &&
            (desc.minSampleShading == 0.0f || caps.sampleShading) && desc.minSampleShading >= 0.0f &&

@@ -62,6 +62,8 @@ struct Caps
     bool depthClamp = false;
     bool depthBiasClamp = false;
     bool sampleShading = false;
+    // BlendFactor::Src1Color and the other second-output factors.
+    bool dualSourceBlend = false;
     bool asyncCompute = false;
     bool asyncTransfer = false;
     std::uint32_t maxTextureSize = 0;

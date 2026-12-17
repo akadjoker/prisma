@@ -492,7 +492,13 @@ enum class BlendFactor : std::uint8_t
     // The colour of Driver::setBlendConstants.
     ConstantColor,
     OneMinusConstantColor,
-    SrcAlphaSaturate
+    SrcAlphaSaturate,
+    // The fragment shader's second output of location 0, declared with index = 1
+    // (Caps::dualSourceBlend); the pipeline then has at most one colour target.
+    Src1Color,
+    OneMinusSrc1Color,
+    Src1Alpha,
+    OneMinusSrc1Alpha
 };
 
 enum class StencilOp : std::uint8_t

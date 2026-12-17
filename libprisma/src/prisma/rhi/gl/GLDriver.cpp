@@ -733,6 +733,10 @@ GLenum toGLCompare(CompareOp op)
 
 const GLenum kConstantColor = 0x8001;
 const GLenum kOneMinusConstantColor = 0x8002;
+const GLenum kSrc1Color = 0x88F9;
+const GLenum kOneMinusSrc1Color = 0x88FA;
+const GLenum kSrc1Alpha = 0x8589;
+const GLenum kOneMinusSrc1Alpha = 0x88FB;
 
 GLenum toGLBlendFactor(BlendFactor factor)
 {
@@ -764,6 +768,14 @@ GLenum toGLBlendFactor(BlendFactor factor)
             return kOneMinusConstantColor;
         case BlendFactor::SrcAlphaSaturate:
             return GL_SRC_ALPHA_SATURATE;
+        case BlendFactor::Src1Color:
+            return kSrc1Color;
+        case BlendFactor::OneMinusSrc1Color:
+            return kOneMinusSrc1Color;
+        case BlendFactor::Src1Alpha:
+            return kSrc1Alpha;
+        case BlendFactor::OneMinusSrc1Alpha:
+            return kOneMinusSrc1Alpha;
     }
     return GL_ONE;
 }
@@ -929,11 +941,13 @@ public:
 #ifdef PRISMA_GLES
         caps_.depthClamp = hasExtension("EXT_depth_clamp");
         caps_.sampleShading = glMinSampleShading != nullptr && (major > 3 || minor >= 2);
+        caps_.dualSourceBlend = hasExtension("EXT_blend_func_extended");
 #else
         caps_.wireframe = true;
         caps_.depthClamp = true;
         caps_.depthBiasClamp = glPolygonOffsetClamp != nullptr;
         caps_.sampleShading = glMinSampleShading != nullptr;
+        caps_.dualSourceBlend = true;
 #endif
 #if !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
         caps_.multipleWindows = true;
@@ -955,6 +969,7 @@ public:
             caps_.depthClamp = false;
             caps_.depthBiasClamp = false;
             caps_.sampleShading = false;
+            caps_.dualSourceBlend = false;
             const auto atMost = [](std::uint32_t& value, std::uint32_t limit) {
                 if (value > limit) value = limit;
             };
@@ -1870,7 +1885,7 @@ public:
                 !vertexLayoutFits(desc, caps_) || !rasterFits(desc, caps_))
         {
             log("createPipeline: invalid shader handle, too many attributes or uniform blocks, or "
-                "a depth clamp, bias clamp or sample shading the device lacks");
+                "a depth clamp, bias clamp, sample shading or dual-source blend the device lacks");
             return false;
         }
         if (!specializationFits(desc.specializationConstants, desc.specializationConstantCount))
