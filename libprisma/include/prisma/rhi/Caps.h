@@ -15,6 +15,8 @@ struct Caps
     bool tessellation = false;
     bool multipleWindows = false;
     bool indirectDraw = false;
+    // drawIndirectCount and drawIndexedIndirectCount.
+    bool indirectCount = false;
     bool baseVertex = false;
     bool baseInstance = false;
     bool transformFeedback = false;

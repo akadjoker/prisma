@@ -160,6 +160,14 @@ public:
             std::uint32_t stride = 0) = 0;
     virtual void drawIndexedIndirect(BufferHandle arguments, std::uint32_t offset,
             std::uint32_t drawCount, std::uint32_t stride = 0) = 0;
+    // Like drawIndirect, with the number of draws read by the GPU from the uint32 at countOffset
+    // (a multiple of 4) of count, and never more than maxDrawCount (Caps::indirectCount).
+    virtual void drawIndirectCount(BufferHandle arguments, std::uint32_t offset,
+            BufferHandle count, std::uint32_t countOffset, std::uint32_t maxDrawCount,
+            std::uint32_t stride = 0) = 0;
+    virtual void drawIndexedIndirectCount(BufferHandle arguments, std::uint32_t offset,
+            BufferHandle count, std::uint32_t countOffset, std::uint32_t maxDrawCount,
+            std::uint32_t stride = 0) = 0;
     virtual void endRenderPass() = 0;
     // Outside any pass: runs the bound feedback pipeline over vertexCount points without
     // rasterizing and captures its feedback varyings, interleaved, into output.

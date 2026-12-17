@@ -3979,6 +3979,59 @@ int main(int argc, char** argv)
             CHECK(pixelIs(140, 40, 0, 0, 0));
             CHECK(pixelIs(20, 200, 0, 255, 0));
 
+            if (driver->caps().indirectCount)
+            {
+                const std::uint32_t countValues[3] = { 1, 0, 5 };
+                BufferDesc countDesc;
+                countDesc.usage = BufferUsage::Indirect;
+                countDesc.size = sizeof(countValues);
+                countDesc.data = countValues;
+                const BufferHandle counts = driver->createBuffer(countDesc);
+                driver->beginRenderPass(black);
+                driver->bindUniformBuffer(2, params, kParamGreen * stride, sizeof(Params));
+                driver->bindPipeline(flat);
+                driver->bindVertexBuffer(0, quad, 0);
+                driver->bindIndexBuffer(quadIndices);
+                driver->drawIndexedIndirectCount(halvesBuffer, 0, counts, 0, 2);
+                driver->endRenderPass();
+                CHECK(pixelIs(140, 40, 0, 255, 0));
+                CHECK(pixelIs(20, 200, 0, 0, 0));
+
+                driver->beginRenderPass(black);
+                driver->bindUniformBuffer(2, params, kParamGreen * stride, sizeof(Params));
+                driver->bindPipeline(flat);
+                driver->bindVertexBuffer(0, quad, 0);
+                driver->bindIndexBuffer(quadIndices);
+                driver->drawIndexedIndirectCount(halvesBuffer, 0, counts, 4, 2);
+                driver->endRenderPass();
+                CHECK(pixelIs(140, 40, 0, 0, 0));
+                CHECK(pixelIs(20, 200, 0, 0, 0));
+
+                driver->beginRenderPass(black);
+                driver->bindUniformBuffer(2, params, kParamGreen * stride, sizeof(Params));
+                driver->bindPipeline(flat);
+                driver->bindVertexBuffer(0, quad, 0);
+                driver->bindIndexBuffer(quadIndices);
+                driver->drawIndexedIndirectCount(halvesBuffer, 0, counts, 8, 2,
+                        sizeof(DrawIndexedIndirectCommand));
+                CHECK(messages == 0);
+                driver->drawIndexedIndirectCount(halvesBuffer, 0, counts, 2, 2);
+                driver->drawIndexedIndirectCount(halvesBuffer, 0, counts, 12, 2);
+                driver->drawIndexedIndirectCount(halvesBuffer, 0, counts, 0, 3);
+                CHECK(messages == 3);
+                messages = 0;
+                driver->endRenderPass();
+                CHECK(pixelIs(140, 40, 0, 255, 0));
+                CHECK(pixelIs(20, 200, 0, 255, 0));
+                driver->destroy(counts);
+            }
+            else
+            {
+                driver->drawIndexedIndirectCount(halvesBuffer, 0, halvesBuffer, 0, 1);
+                CHECK(messages == 1);
+                messages = 0;
+            }
+
             if (storagePipeline.valid())
             {
                 driver->beginRenderPass(black);

@@ -887,6 +887,8 @@ public:
 #else
         caps_.baseVertex = true;
         caps_.baseInstance = true;
+        caps_.indirectCount = caps_.indirectDraw && glMultiDrawArraysIndirectCount != nullptr &&
+                              glMultiDrawElementsIndirectCount != nullptr;
 #endif
 #ifdef PRISMA_GLES
         caps_.independentBlend = glBlendFuncSeparatei != nullptr && glColorMaski != nullptr &&
@@ -913,6 +915,7 @@ public:
         {
             caps_.compute = false;
             caps_.indirectDraw = false;
+            caps_.indirectCount = false;
             caps_.baseVertex = false;
             caps_.baseInstance = false;
             caps_.storageBuffersInGraphics = false;
@@ -2799,6 +2802,58 @@ public:
 #endif
     }
 
+    void drawIndirectCount(BufferHandle handle, std::uint32_t offset, BufferHandle count,
+            std::uint32_t countOffset, std::uint32_t maxDrawCount, std::uint32_t stride) override
+    {
+        const GLBuffer* counts = countBuffer(count, countOffset);
+        const GLBuffer* arguments = counts ? indirectBuffer(handle, offset, maxDrawCount, stride,
+                                                     sizeof(DrawIndirectCommand))
+                                           : nullptr;
+        if (!arguments) return;
+        const GLPipeline* pipeline = prepareDraw(0, 1);
+        if (!pipeline) return;
+#ifndef PRISMA_GLES
+        glBindBuffer(GL_DRAW_INDIRECT_BUFFER, arguments->id);
+        glBindBuffer(GL_PARAMETER_BUFFER, counts->id);
+        glMultiDrawArraysIndirectCount(pipeline->topology,
+                reinterpret_cast<const void*>(static_cast<std::size_t>(offset)),
+                static_cast<GLintptr>(countOffset), static_cast<GLsizei>(maxDrawCount),
+                static_cast<GLsizei>(stride ? stride : sizeof(DrawIndirectCommand)));
+#endif
+    }
+
+    void drawIndexedIndirectCount(BufferHandle handle, std::uint32_t offset, BufferHandle count,
+            std::uint32_t countOffset, std::uint32_t maxDrawCount, std::uint32_t stride) override
+    {
+        const GLBuffer* counts = countBuffer(count, countOffset);
+        const GLBuffer* arguments = counts ? indirectBuffer(handle, offset, maxDrawCount, stride,
+                                                     sizeof(DrawIndexedIndirectCommand))
+                                           : nullptr;
+        if (!arguments) return;
+        const GLPipeline* pipeline = prepareDraw(0, 1);
+        if (!pipeline) return;
+        const GLBuffer* indices = buffers_.get(handleCast<BufferSlot>(indexBuffer_));
+        if (!indices || indices->usage != BufferUsage::Index)
+        {
+            log("drawIndexedIndirectCount: no valid index buffer bound");
+            return;
+        }
+        if (indexDirty_)
+        {
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indices->id);
+            indexDirty_ = false;
+        }
+#ifndef PRISMA_GLES
+        glBindBuffer(GL_DRAW_INDIRECT_BUFFER, arguments->id);
+        glBindBuffer(GL_PARAMETER_BUFFER, counts->id);
+        glMultiDrawElementsIndirectCount(pipeline->topology,
+                indices->indexFormat == IndexFormat::UInt32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT,
+                reinterpret_cast<const void*>(static_cast<std::size_t>(offset)),
+                static_cast<GLintptr>(countOffset), static_cast<GLsizei>(maxDrawCount),
+                static_cast<GLsizei>(stride ? stride : sizeof(DrawIndexedIndirectCommand)));
+#endif
+    }
+
     void drawFeedback(BufferHandle output, std::uint32_t offset, std::uint32_t size,
             std::uint32_t vertexCount) override
     {
@@ -3661,6 +3716,19 @@ private:
             return nullptr;
         }
         return arguments;
+    }
+
+    const GLBuffer* countBuffer(BufferHandle handle, std::uint32_t offset)
+    {
+        const GLBuffer* buffer = buffers_.get(handleCast<BufferSlot>(handle));
+        if (!caps_.indirectCount || !buffer ||
+                (buffer->usage != BufferUsage::Indirect && buffer->usage != BufferUsage::Storage) ||
+                offset % 4 != 0 || static_cast<std::uint64_t>(offset) + 4 > buffer->size)
+        {
+            log("drawIndirectCount: not supported, or invalid count buffer or offset");
+            return nullptr;
+        }
+        return buffer;
     }
 
     const GLPipeline* prepareDispatch()

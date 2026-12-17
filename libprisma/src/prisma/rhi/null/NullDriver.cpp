@@ -126,6 +126,14 @@ public:
     }
     void drawIndirect(BufferHandle, std::uint32_t, std::uint32_t, std::uint32_t) override {}
     void drawIndexedIndirect(BufferHandle, std::uint32_t, std::uint32_t, std::uint32_t) override {}
+    void drawIndirectCount(BufferHandle, std::uint32_t, BufferHandle, std::uint32_t,
+            std::uint32_t, std::uint32_t) override
+    {
+    }
+    void drawIndexedIndirectCount(BufferHandle, std::uint32_t, BufferHandle, std::uint32_t,
+            std::uint32_t, std::uint32_t) override
+    {
+    }
     void drawFeedback(BufferHandle, std::uint32_t, std::uint32_t, std::uint32_t) override {}
     void endRenderPass() override {}
     void beginComputePass() override {}

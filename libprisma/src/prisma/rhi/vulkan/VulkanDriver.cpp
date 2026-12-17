@@ -2865,6 +2865,73 @@ public:
                 vkCmdDrawIndexedIndirect(commands, version.buffer, offset + i * step, 1, step);
     }
 
+    void drawIndirectCount(BufferHandle handle, std::uint32_t offset, BufferHandle count,
+            std::uint32_t countOffset, std::uint32_t maxDrawCount, std::uint32_t stride) override
+    {
+        VulkanBuffer* counts = countBuffer(count, countOffset);
+        VulkanBuffer* arguments = counts ? indirectBuffer(handle, offset, maxDrawCount, stride,
+                                                   sizeof(DrawIndirectCommand))
+                                         : nullptr;
+        if (!arguments || !prepareDraw(0, 1)) return;
+        BufferVersion& version = arguments->versions[arguments->current];
+        BufferVersion& countVersion = counts->versions[counts->current];
+        version.lastUsedFrame = frameNumber_;
+        countVersion.lastUsedFrame = frameNumber_;
+        vkCmdDrawIndirectCount(frames_[frameIndex_].commands, version.buffer, offset,
+                countVersion.buffer, countOffset, maxDrawCount,
+                stride ? stride : sizeof(DrawIndirectCommand));
+    }
+
+    void drawIndexedIndirectCount(BufferHandle handle, std::uint32_t offset, BufferHandle count,
+            std::uint32_t countOffset, std::uint32_t maxDrawCount, std::uint32_t stride) override
+    {
+        VulkanBuffer* counts = countBuffer(count, countOffset);
+        VulkanBuffer* arguments = counts ? indirectBuffer(handle, offset, maxDrawCount, stride,
+                                                   sizeof(DrawIndexedIndirectCommand))
+                                         : nullptr;
+        if (!arguments || !bindIndices() || !prepareDraw(0, 1)) return;
+        BufferVersion& version = arguments->versions[arguments->current];
+        BufferVersion& countVersion = counts->versions[counts->current];
+        version.lastUsedFrame = frameNumber_;
+        countVersion.lastUsedFrame = frameNumber_;
+        vkCmdDrawIndexedIndirectCount(frames_[frameIndex_].commands, version.buffer, offset,
+                countVersion.buffer, countOffset, maxDrawCount,
+                stride ? stride : sizeof(DrawIndexedIndirectCommand));
+    }
+
+    bool bindIndices()
+    {
+        VulkanBuffer* indices = buffers_.get(handleCast<BufferSlot>(indexBuffer_));
+        if (!indices || indices->usage != BufferUsage::Index)
+        {
+            log("drawIndexedIndirectCount: no valid index buffer bound");
+            return false;
+        }
+        BufferVersion& indexVersion = indices->versions[indices->current];
+        indexVersion.lastUsedFrame = frameNumber_;
+        if (indexDirty_)
+        {
+            vkCmdBindIndexBuffer(frames_[frameIndex_].commands, indexVersion.buffer, 0,
+                    indices->indexFormat == IndexFormat::UInt32 ? VK_INDEX_TYPE_UINT32
+                                                                : VK_INDEX_TYPE_UINT16);
+            indexDirty_ = false;
+        }
+        return true;
+    }
+
+    VulkanBuffer* countBuffer(BufferHandle handle, std::uint32_t offset)
+    {
+        VulkanBuffer* buffer = buffers_.get(handleCast<BufferSlot>(handle));
+        if (!caps_.indirectCount || !buffer ||
+                (buffer->usage != BufferUsage::Indirect && buffer->usage != BufferUsage::Storage) ||
+                offset % 4 != 0 || static_cast<std::uint64_t>(offset) + 4 > buffer->size)
+        {
+            log("drawIndirectCount: not supported, or invalid count buffer or offset");
+            return nullptr;
+        }
+        return buffer;
+    }
+
     void drawFeedback(BufferHandle, std::uint32_t, std::uint32_t, std::uint32_t) override
     {
         log("drawFeedback: transform feedback is not available on Vulkan");
@@ -5199,6 +5266,7 @@ private:
                         properties.limits.minUniformBufferOffsetAlignment);
                 pickBindless(devices[d], properties, features12);
                 caps_.bufferAddress = features12.bufferDeviceAddress;
+                caps_.indirectCount = features12.drawIndirectCount;
             }
         }
         if (bestScore < 0)
@@ -5267,6 +5335,7 @@ private:
         features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
         features12.hostQueryReset = caps_.occlusionQueries;
         features12.bufferDeviceAddress = caps_.bufferAddress;
+        features12.drawIndirectCount = caps_.indirectCount;
         if (caps_.bindless)
         {
             features12.runtimeDescriptorArray = VK_TRUE;
