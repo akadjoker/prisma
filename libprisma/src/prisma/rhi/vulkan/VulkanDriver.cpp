@@ -243,11 +243,6 @@ struct Garbage
     VkBuffer buffer = VK_NULL_HANDLE;
     VulkanAllocation allocation;
     VkPipeline pipeline = VK_NULL_HANDLE;
-    VkPipelineLayout layout = VK_NULL_HANDLE;
-    VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
-    VkDescriptorSetLayout textureSetLayout = VK_NULL_HANDLE;
-    VkDescriptorSetLayout storageSetLayout = VK_NULL_HANDLE;
-    VkDescriptorSetLayout imageSetLayout = VK_NULL_HANDLE;
     VkImage image = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
     VkSampler sampler = VK_NULL_HANDLE;
@@ -284,6 +279,58 @@ struct TextureSetKey
             value = ct::hash_combine(value, reinterpret_cast<std::uint64_t>(views[i]));
             value = ct::hash_combine(value, reinterpret_cast<std::uint64_t>(samplers[i]));
         }
+        return value;
+    }
+};
+
+struct SetLayoutKey
+{
+    enum : std::uint32_t
+    {
+        kMaxSlots = 64
+    };
+
+    std::uint32_t type = 0;
+    std::uint32_t stages = 0;
+    std::uint32_t count = 0;
+    std::uint32_t slots[kMaxSlots];
+
+    bool operator==(const SetLayoutKey& other) const
+    {
+        if (type != other.type || stages != other.stages || count != other.count) return false;
+        for (std::uint32_t i = 0; i < count; ++i)
+            if (slots[i] != other.slots[i]) return false;
+        return true;
+    }
+
+    std::uint64_t hash() const
+    {
+        std::uint64_t value = (static_cast<std::uint64_t>(type) << 40) ^
+                              (static_cast<std::uint64_t>(stages) << 8) ^ count;
+        for (std::uint32_t i = 0; i < count; ++i)
+            value = ct::hash_combine(value, static_cast<std::uint64_t>(slots[i]));
+        return value;
+    }
+};
+
+struct PipelineLayoutKey
+{
+    std::uint32_t count = 0;
+    VkDescriptorSetLayout sets[4] = {};
+
+    bool operator==(const PipelineLayoutKey& other) const
+    {
+        if (count != other.count) return false;
+        for (std::uint32_t i = 0; i < count; ++i)
+            if (sets[i] != other.sets[i]) return false;
+        return true;
+    }
+
+    std::uint64_t hash() const
+    {
+        std::uint64_t value = count;
+        for (std::uint32_t i = 0; i < count; ++i)
+            value = ct::hash_combine(value, reinterpret_cast<std::uint64_t>(sets[i]));
         return value;
     }
 };
@@ -689,16 +736,11 @@ public:
             vkDeviceWaitIdle(device_);
             for (VulkanWindow* extra: swapchains_) destroyWindow(extra);
             for (VulkanPipeline& pipeline: pipelines_)
-            {
                 vkDestroyPipeline(device_, pipeline.pipeline, nullptr);
-                vkDestroyPipelineLayout(device_, pipeline.layout, nullptr);
-                vkDestroyDescriptorSetLayout(device_, pipeline.setLayout, nullptr);
-                vkDestroyDescriptorSetLayout(device_, pipeline.textureSetLayout, nullptr);
-                if (pipeline.storageSetLayout)
-                    vkDestroyDescriptorSetLayout(device_, pipeline.storageSetLayout, nullptr);
-                if (pipeline.imageSetLayout)
-                    vkDestroyDescriptorSetLayout(device_, pipeline.imageSetLayout, nullptr);
-            }
+            for (auto entry = pipelineLayouts_.begin(); entry != pipelineLayouts_.end(); ++entry)
+                vkDestroyPipelineLayout(device_, entry->value, nullptr);
+            for (auto entry = setLayouts_.begin(); entry != setLayouts_.end(); ++entry)
+                vkDestroyDescriptorSetLayout(device_, entry->value, nullptr);
             for (VulkanReadback& readback: readbacks_)
             {
                 vkDestroyBuffer(device_, readback.buffer, nullptr);
@@ -908,8 +950,7 @@ public:
             layout.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
             layout.setLayoutCount = 4;
             layout.pSetLayouts = setLayouts;
-            created = vkCreatePipelineLayout(device_, &layout, nullptr, &pipeline.layout) ==
-                      VK_SUCCESS;
+            created = createPipelineLayout(layout, &pipeline.layout);
         }
         if (created)
         {
@@ -926,7 +967,6 @@ public:
         if (!created)
         {
             log("createComputePipeline: could not create the pipeline or its layouts");
-            destroyLayouts(pipeline);
             return PipelineHandle();
         }
         setName(VK_OBJECT_TYPE_PIPELINE, (std::uint64_t) pipeline.pipeline, desc.debugName);
@@ -1285,20 +1325,9 @@ public:
                 pipeline.uniformSlots[j - 1] = swapped;
             }
 
-        VkDescriptorSetLayoutBinding setBindings[PipelineDesc::kMaxUniformBlocks] = {};
-        for (std::uint32_t i = 0; i < pipeline.uniformCount; ++i)
-        {
-            setBindings[i].binding = pipeline.uniformSlots[i];
-            setBindings[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-            setBindings[i].descriptorCount = 1;
-            setBindings[i].stageFlags = graphicsStages();
-        }
-        VkDescriptorSetLayoutCreateInfo setLayout = {};
-        setLayout.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-        setLayout.bindingCount = pipeline.uniformCount;
-        setLayout.pBindings = setBindings;
-        if (vkCreateDescriptorSetLayout(device_, &setLayout, nullptr, &pipeline.setLayout) !=
-                VK_SUCCESS)
+        if (!createSlotLayout(pipeline.uniformSlots, pipeline.uniformCount,
+                    VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, graphicsStages(),
+                    &pipeline.setLayout))
         {
             log("createPipeline: could not create the descriptor set layout");
             return PipelineHandle();
@@ -1322,7 +1351,6 @@ public:
                     kMaxTextureSlots, *evaluation, BindingKind::Texture);
         if (slotOverflow_)
         {
-            vkDestroyDescriptorSetLayout(device_, pipeline.setLayout, nullptr);
             return PipelineHandle();
         }
         for (std::uint32_t i = 1; i < pipeline.textureCount; ++i)
@@ -1334,23 +1362,11 @@ public:
                 pipeline.textureSlots[j - 1] = swapped;
             }
 
-        VkDescriptorSetLayoutBinding textureBindings[PipelineDesc::kMaxTextures] = {};
-        for (std::uint32_t i = 0; i < pipeline.textureCount; ++i)
-        {
-            textureBindings[i].binding = pipeline.textureSlots[i];
-            textureBindings[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            textureBindings[i].descriptorCount = 1;
-            textureBindings[i].stageFlags = graphicsStages();
-        }
-        VkDescriptorSetLayoutCreateInfo textureSetLayout = {};
-        textureSetLayout.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-        textureSetLayout.bindingCount = pipeline.textureCount;
-        textureSetLayout.pBindings = textureBindings;
-        if (vkCreateDescriptorSetLayout(device_, &textureSetLayout, nullptr,
-                    &pipeline.textureSetLayout) != VK_SUCCESS)
+        if (!createSlotLayout(pipeline.textureSlots, pipeline.textureCount,
+                    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, graphicsStages(),
+                    &pipeline.textureSetLayout))
         {
             log("createPipeline: could not create the texture set layout");
-            vkDestroyDescriptorSetLayout(device_, pipeline.setLayout, nullptr);
             return PipelineHandle();
         }
 
@@ -1375,8 +1391,6 @@ public:
                     BindingKind::StorageBuffer);
         if (slotOverflow_)
         {
-            vkDestroyDescriptorSetLayout(device_, pipeline.setLayout, nullptr);
-            vkDestroyDescriptorSetLayout(device_, pipeline.textureSetLayout, nullptr);
             return PipelineHandle();
         }
         if (!createSlotLayout(pipeline.storageSlots, pipeline.storageCount,
@@ -1384,8 +1398,6 @@ public:
                     &pipeline.storageSetLayout))
         {
             log("createPipeline: could not create the storage set layout");
-            vkDestroyDescriptorSetLayout(device_, pipeline.setLayout, nullptr);
-            vkDestroyDescriptorSetLayout(device_, pipeline.textureSetLayout, nullptr);
             return PipelineHandle();
         }
 
@@ -1395,12 +1407,9 @@ public:
         layout.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
         layout.setLayoutCount = 3;
         layout.pSetLayouts = setLayouts;
-        if (vkCreatePipelineLayout(device_, &layout, nullptr, &pipeline.layout) != VK_SUCCESS)
+        if (!createPipelineLayout(layout, &pipeline.layout))
         {
             log("createPipeline: could not create the pipeline layout");
-            vkDestroyDescriptorSetLayout(device_, pipeline.setLayout, nullptr);
-            vkDestroyDescriptorSetLayout(device_, pipeline.textureSetLayout, nullptr);
-            vkDestroyDescriptorSetLayout(device_, pipeline.storageSetLayout, nullptr);
             return PipelineHandle();
         }
 
@@ -1423,10 +1432,6 @@ public:
                     &pipeline.pipeline) != VK_SUCCESS)
         {
             log("createPipeline: could not create the pipeline");
-            vkDestroyPipelineLayout(device_, pipeline.layout, nullptr);
-            vkDestroyDescriptorSetLayout(device_, pipeline.setLayout, nullptr);
-            vkDestroyDescriptorSetLayout(device_, pipeline.textureSetLayout, nullptr);
-            vkDestroyDescriptorSetLayout(device_, pipeline.storageSetLayout, nullptr);
             return PipelineHandle();
         }
         setName(VK_OBJECT_TYPE_PIPELINE, (std::uint64_t) pipeline.pipeline, desc.debugName);
@@ -1710,11 +1715,6 @@ public:
         Garbage item;
         item.frame = frameNumber_;
         item.pipeline = pipeline->pipeline;
-        item.layout = pipeline->layout;
-        item.setLayout = pipeline->setLayout;
-        item.textureSetLayout = pipeline->textureSetLayout;
-        item.storageSetLayout = pipeline->storageSetLayout;
-        item.imageSetLayout = pipeline->imageSetLayout;
         garbage_.push_back(item);
         pipelines_.erase(slot);
     }
@@ -2260,6 +2260,7 @@ public:
         passFormats_ = formats;
         pipeline_ = PipelineHandle();
         boundPipeline_ = VK_NULL_HANDLE;
+        boundLayout_ = VK_NULL_HANDLE;
         indexBuffer_ = BufferHandle();
         for (std::uint32_t i = 0; i < PipelineDesc::kMaxVertexBuffers; ++i)
         {
@@ -2511,6 +2512,7 @@ public:
         writeBarrier(frames_[frameIndex_].commands, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
         pipeline_ = PipelineHandle();
         boundPipeline_ = VK_NULL_HANDLE;
+        boundLayout_ = VK_NULL_HANDLE;
         uniformDirty_ = true;
         textureDirty_ = true;
         storageDirty_ = true;
@@ -3409,14 +3411,6 @@ private:
                 continue;
             }
             if (item.pipeline) vkDestroyPipeline(device_, item.pipeline, nullptr);
-            if (item.layout) vkDestroyPipelineLayout(device_, item.layout, nullptr);
-            if (item.setLayout) vkDestroyDescriptorSetLayout(device_, item.setLayout, nullptr);
-            if (item.textureSetLayout)
-                vkDestroyDescriptorSetLayout(device_, item.textureSetLayout, nullptr);
-            if (item.storageSetLayout)
-                vkDestroyDescriptorSetLayout(device_, item.storageSetLayout, nullptr);
-            if (item.imageSetLayout)
-                vkDestroyDescriptorSetLayout(device_, item.imageSetLayout, nullptr);
             if (item.buffer) vkDestroyBuffer(device_, item.buffer, nullptr);
             if (item.view) deadViews_.push_back(item.view);
             if (item.sampler) deadSamplers_.push_back(item.sampler);
@@ -3635,6 +3629,7 @@ private:
             vkResetCommandBuffer(frames_[frameIndex_].commands, 0);
             beginCommands(frames_[frameIndex_].commands);
             boundPipeline_ = VK_NULL_HANDLE;
+            boundLayout_ = VK_NULL_HANDLE;
             vertexDirty_ = true;
             indexDirty_ = true;
             uniformDirty_ = true;
@@ -4012,9 +4007,13 @@ private:
         {
             vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->pipeline);
             boundPipeline_ = pipeline->pipeline;
-            uniformDirty_ = true;
-            textureDirty_ = true;
-            storageDirty_ = true;
+            if (boundLayout_ != pipeline->layout)
+            {
+                boundLayout_ = pipeline->layout;
+                uniformDirty_ = true;
+                textureDirty_ = true;
+                storageDirty_ = true;
+            }
 
             VkFrontFace frontFace = pipeline->frontFace;
             if (passOffscreen_)
@@ -4092,10 +4091,23 @@ private:
             }
     }
 
+    // Layouts are shared by every pipeline with the same bindings and live until shutdown, so
+    // pipelines with equal layouts keep the descriptor sets bound when one replaces the other.
     bool createSlotLayout(const std::uint32_t* slots, std::uint32_t count, VkDescriptorType type,
             VkShaderStageFlags stages, VkDescriptorSetLayout* layout)
     {
-        VkDescriptorSetLayoutBinding bindings[PipelineDesc::kMaxTextures] = {};
+        SetLayoutKey key;
+        key.type = type;
+        key.stages = stages;
+        key.count = count;
+        for (std::uint32_t i = 0; i < count; ++i) key.slots[i] = slots[i];
+        const VkDescriptorSetLayout* cached = setLayouts_.find(key);
+        if (cached)
+        {
+            *layout = *cached;
+            return true;
+        }
+        VkDescriptorSetLayoutBinding bindings[SetLayoutKey::kMaxSlots] = {};
         for (std::uint32_t i = 0; i < count; ++i)
         {
             bindings[i].binding = slots[i];
@@ -4107,19 +4119,26 @@ private:
         info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
         info.bindingCount = count;
         info.pBindings = bindings;
-        return vkCreateDescriptorSetLayout(device_, &info, nullptr, layout) == VK_SUCCESS;
+        if (vkCreateDescriptorSetLayout(device_, &info, nullptr, layout) != VK_SUCCESS)
+            return false;
+        setLayouts_.put(key, *layout);
+        return true;
     }
 
-    void destroyLayouts(VulkanPipeline& pipeline)
+    bool createPipelineLayout(const VkPipelineLayoutCreateInfo& info, VkPipelineLayout* layout)
     {
-        if (pipeline.layout) vkDestroyPipelineLayout(device_, pipeline.layout, nullptr);
-        if (pipeline.setLayout) vkDestroyDescriptorSetLayout(device_, pipeline.setLayout, nullptr);
-        if (pipeline.textureSetLayout)
-            vkDestroyDescriptorSetLayout(device_, pipeline.textureSetLayout, nullptr);
-        if (pipeline.storageSetLayout)
-            vkDestroyDescriptorSetLayout(device_, pipeline.storageSetLayout, nullptr);
-        if (pipeline.imageSetLayout)
-            vkDestroyDescriptorSetLayout(device_, pipeline.imageSetLayout, nullptr);
+        PipelineLayoutKey key;
+        key.count = info.setLayoutCount;
+        for (std::uint32_t i = 0; i < info.setLayoutCount; ++i) key.sets[i] = info.pSetLayouts[i];
+        const VkPipelineLayout* cached = pipelineLayouts_.find(key);
+        if (cached)
+        {
+            *layout = *cached;
+            return true;
+        }
+        if (vkCreatePipelineLayout(device_, &info, nullptr, layout) != VK_SUCCESS) return false;
+        pipelineLayouts_.put(key, *layout);
+        return true;
     }
 
     // Each frame owns a list of pools: a full pool moves the frame on to the next one,
@@ -4279,10 +4298,14 @@ private:
         {
             vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->pipeline);
             boundPipeline_ = pipeline->pipeline;
-            uniformDirty_ = true;
-            textureDirty_ = true;
-            storageDirty_ = true;
-            imageDirty_ = true;
+            if (boundLayout_ != pipeline->layout)
+            {
+                boundLayout_ = pipeline->layout;
+                uniformDirty_ = true;
+                textureDirty_ = true;
+                storageDirty_ = true;
+                imageDirty_ = true;
+            }
         }
         if (uniformDirty_ && pipeline->uniformCount > 0)
         {
@@ -5156,6 +5179,7 @@ private:
 
     PipelineHandle pipeline_;
     VkPipeline boundPipeline_ = VK_NULL_HANDLE;
+    VkPipelineLayout boundLayout_ = VK_NULL_HANDLE;
     BufferHandle vertexBuffers_[PipelineDesc::kMaxVertexBuffers];
     std::uint32_t vertexOffsets_[PipelineDesc::kMaxVertexBuffers] = {};
     BufferHandle indexBuffer_;
@@ -5195,6 +5219,8 @@ private:
     static constexpr std::uint32_t kTextureSetPoolSets = 4096;
     VkDescriptorPool textureSetPool_ = VK_NULL_HANDLE;
     ct::HashMap<TextureSetKey, VkDescriptorSet> textureSets_;
+    ct::HashMap<SetLayoutKey, VkDescriptorSetLayout> setLayouts_;
+    ct::HashMap<PipelineLayoutKey, VkPipelineLayout> pipelineLayouts_;
     ct::Vector<VkImageView> deadViews_;
     ct::Vector<VkSampler> deadSamplers_;
     using QuerySlotHandle = ct::Handle32<VulkanQuery>;
