@@ -96,6 +96,8 @@ const GLenum kStorageBufferOffsetAlignment = 0x90DF;
 const GLenum kMaxComputeShaderStorageBlocks = 0x90DB;
 const GLenum kMaxComputeImageUniforms = 0x91BD;
 const GLenum kShaderStorageBarrierBit = 0x2000;
+const GLbitfield kShaderReadBarriers = 0x1 | 0x2 | 0x4 | 0x8 | 0x20 | 0x40 | 0x1000 | 0x2000;
+const GLbitfield kFramebufferBarrier = 0x400;
 const GLenum kTextureMaxAnisotropy = 0x84FE;
 const GLenum kMaxTextureMaxAnisotropy = 0x84FF;
 const GLenum kGpuDisjoint = 0x8FBB;
@@ -1014,6 +1016,7 @@ public:
     void updateBuffer(BufferHandle handle, std::uint32_t offset, const void* data,
             std::uint32_t size) override
     {
+        settleWrites(GL_ALL_BARRIER_BITS);
         if (passActive_)
         {
             log("updateBuffer: not allowed inside a render pass");
@@ -1196,6 +1199,7 @@ public:
     void updateTexture(TextureHandle handle, std::uint32_t mip, std::uint32_t layer,
             const void* data) override
     {
+        settleWrites(GL_ALL_BARRIER_BITS);
         const GLTexture* texture = textures_.get(handleCast<TextureSlot>(handle));
         if (passActive_ || !texture || !data || isDepthFormat(texture->format) ||
                 texture->samples > 1 || mip >= texture->mipLevels ||
@@ -1210,6 +1214,7 @@ public:
     void updateTextureRegion(TextureHandle handle, const TextureRegion& region,
             const void* data) override
     {
+        settleWrites(GL_ALL_BARRIER_BITS);
         const GLTexture* texture = textures_.get(handleCast<TextureSlot>(handle));
         if (passActive_ || !texture || !data || isDepthFormat(texture->format) ||
                 texture->samples > 1 || region.mip >= texture->mipLevels ||
@@ -1227,6 +1232,7 @@ public:
 
     void generateMipmaps(TextureHandle handle) override
     {
+        settleWrites(GL_ALL_BARRIER_BITS);
         const GLTexture* texture = textures_.get(handleCast<TextureSlot>(handle));
         if (passActive_ || !texture || texture->samples > 1 ||
                 !canGenerateMipmaps(texture->format, caps_.floatLinearFiltering))
@@ -1242,6 +1248,7 @@ public:
 
     void copyTexture(const TextureCopy& copy) override
     {
+        settleWrites(GL_ALL_BARRIER_BITS);
         const GLTexture* source = textures_.get(handleCast<TextureSlot>(copy.source));
         const GLTexture* destination = textures_.get(handleCast<TextureSlot>(copy.destination));
         if (passActive_ || !validCopy(source, destination, copy,
@@ -1307,6 +1314,7 @@ public:
             BufferHandle destinationHandle, std::uint32_t destinationOffset,
             std::uint32_t size) override
     {
+        settleWrites(GL_ALL_BARRIER_BITS);
         const GLBuffer* source = buffers_.get(handleCast<BufferSlot>(sourceHandle));
         const GLBuffer* destination = buffers_.get(handleCast<BufferSlot>(destinationHandle));
         if (passActive_ || !source || !destination ||
@@ -1327,6 +1335,7 @@ public:
     void fillBuffer(BufferHandle handle, std::uint32_t offset, std::uint32_t size,
             std::uint32_t value) override
     {
+        settleWrites(GL_ALL_BARRIER_BITS);
         GLBuffer* buffer = buffers_.get(handleCast<BufferSlot>(handle));
         if (passActive_ || !buffer || size == 0 || offset % 4 != 0 || size % 4 != 0 ||
                 static_cast<std::uint64_t>(offset) + size > buffer->size)
@@ -1356,6 +1365,7 @@ public:
 
     void clearDepth(TextureHandle handle, float depth) override
     {
+        settleWrites(GL_ALL_BARRIER_BITS);
         const GLTexture* texture = textures_.get(handleCast<TextureSlot>(handle));
         if (passActive_ || !texture || !isDepthFormat(texture->format) || texture->samples > 1 ||
                 !(texture->usage & kTextureRenderTarget))
@@ -2006,6 +2016,7 @@ public:
 
     void beginRenderPass(const RenderPassDesc& desc) override
     {
+        settleWrites(kFramebufferBarrier);
         std::uint32_t width = 0;
         std::uint32_t height = 0;
         if (computeActive_)
@@ -2338,6 +2349,7 @@ public:
     void drawFeedback(BufferHandle output, std::uint32_t offset, std::uint32_t size,
             std::uint32_t vertexCount) override
     {
+        settleWrites(GL_ALL_BARRIER_BITS);
         const GLPipeline* pipeline = pipelines_.get(handleCast<PipelineSlot>(pipeline_));
         const GLBuffer* out = buffers_.get(handleCast<BufferSlot>(output));
         if (passActive_ || !pipeline || !pipeline->feedback || !out || size == 0 ||
@@ -2430,7 +2442,7 @@ public:
     {
         if (!prepareDispatch()) return;
         glDispatchCompute(x, y, z);
-        glMemoryBarrier(GL_ALL_BARRIER_BITS);
+        pendingBarriers_ = GL_ALL_BARRIER_BITS;
     }
 
     void dispatchIndirect(BufferHandle handle, std::uint32_t offset) override
@@ -2449,7 +2461,7 @@ public:
         if (!prepareDispatch()) return;
         glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, arguments->id);
         glDispatchComputeIndirect(offset);
-        glMemoryBarrier(GL_ALL_BARRIER_BITS);
+        pendingBarriers_ = GL_ALL_BARRIER_BITS;
     }
 
     void endComputePass() override
@@ -2468,7 +2480,7 @@ public:
         }
         passActive_ = false;
         restoreMipRanges();
-        if (storageUsedInPass_ && caps_.compute) glMemoryBarrier(GL_ALL_BARRIER_BITS);
+        if (storageUsedInPass_ && caps_.compute) pendingBarriers_ = GL_ALL_BARRIER_BITS;
         storageUsedInPass_ = false;
         if (passOffscreen_) resolvePass();
 
@@ -2575,6 +2587,7 @@ public:
 
     bool readPixels(const RenderTarget& source, const Rect& rect, void* rgba) override
     {
+        settleWrites(GL_ALL_BARRIER_BITS);
         if (!rgba || !readRows(source, rect, rgba, 0)) return false;
         if (!source.texture.valid())
             flipRows(static_cast<unsigned char*>(rgba), rect.width, rect.height);
@@ -2583,6 +2596,7 @@ public:
 
     ReadbackHandle requestReadback(const RenderTarget& source, const Rect& rect) override
     {
+        settleWrites(GL_ALL_BARRIER_BITS);
         const std::uint64_t bytes = static_cast<std::uint64_t>(rect.width) * rect.height * 4;
         if (bytes == 0 || bytes > 0xFFFFFFFFull)
         {
@@ -2641,7 +2655,7 @@ public:
             log("readBuffer: invalid buffer or range, or called inside a render pass");
             return false;
         }
-        if (caps_.compute) glMemoryBarrier(GL_ALL_BARRIER_BITS);
+        settleWrites(GL_ALL_BARRIER_BITS);
         glBindBuffer(GL_COPY_READ_BUFFER, source->id);
 #ifdef __EMSCRIPTEN__
         glGetBufferSubData(GL_COPY_READ_BUFFER, offset, size, data);
@@ -2656,7 +2670,7 @@ public:
 
     void copyFrom(const GLBuffer& source, std::uint32_t offset, std::uint32_t size)
     {
-        if (caps_.compute) glMemoryBarrier(GL_ALL_BARRIER_BITS);
+        settleWrites(GL_ALL_BARRIER_BITS);
         glBindBuffer(GL_COPY_READ_BUFFER, source.id);
         glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, offset, 0, size);
     }
@@ -2961,6 +2975,7 @@ private:
 
     const GLPipeline* prepareDispatch()
     {
+        settleWrites(kShaderReadBarriers);
         const GLPipeline* pipeline = pipelines_.get(handleCast<PipelineSlot>(pipeline_));
         if (!computeActive_ || !pipeline || !pipeline->compute)
         {
@@ -3303,6 +3318,16 @@ private:
     }
 #endif
 
+    // Shader writes are made visible lazily: a dispatch, or a pass that wrote storage, leaves
+    // every barrier pending, and each later use issues only the bits it reads through.
+    void settleWrites(GLbitfield uses)
+    {
+        const GLbitfield bits = pendingBarriers_ & uses;
+        if (!bits) return;
+        glMemoryBarrier(bits);
+        pendingBarriers_ &= ~bits;
+    }
+
     void restoreMipRange(const GLTexture& texture)
     {
         if (!texture.mipRestricted) return;
@@ -3434,6 +3459,7 @@ private:
 
     const GLPipeline* prepareDraw(std::uint64_t vertexEnd, std::uint32_t instanceCount)
     {
+        settleWrites(kShaderReadBarriers);
         const GLPipeline* pipeline = pipelines_.get(handleCast<PipelineSlot>(pipeline_));
         if (!passActive_ || !pipeline || pipeline->compute || pipeline->feedback ||
                 instanceCount == 0)
@@ -3597,6 +3623,7 @@ private:
     QueryHandle openOcclusion_;
     ct::Vector<GLFramebuffer> framebuffers_;
     ct::Vector<TextureHandle> restrictedTextures_;
+    GLbitfield pendingBarriers_ = 0;
     GLuint colorResolves_[RenderPassDesc::kMaxColorTargets] = {};
     GLuint copyFramebuffers_[2] = { 0, 0 };
     GLuint clearFramebuffer_ = 0;
