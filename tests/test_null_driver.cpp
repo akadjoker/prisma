@@ -55,6 +55,17 @@ int main()
         const PipelineHandle pipeline = driver->createPipeline(pipelineDesc);
         CHECK(pipeline.valid());
 
+        const char* const captured[] = { "vPosition" };
+        PipelineDesc feedbackDesc;
+        feedbackDesc.vertexShader = vertexShader;
+        feedbackDesc.feedbackVaryings = captured;
+        feedbackDesc.feedbackVaryingCount = 1;
+        const PipelineHandle feedback = driver->createPipeline(feedbackDesc);
+        CHECK(feedback.valid());
+        driver->destroy(feedback);
+        feedbackDesc.feedbackVaryings = nullptr;
+        CHECK(!driver->createPipeline(feedbackDesc).valid());
+
         driver->beginFrame();
         driver->beginRenderPass(RenderPassDesc());
         driver->bindPipeline(pipeline);

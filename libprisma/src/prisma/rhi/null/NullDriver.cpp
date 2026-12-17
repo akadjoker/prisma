@@ -28,7 +28,9 @@ public:
     PipelineHandle createPipeline(const PipelineDesc& desc) override
     {
         if (!shaders_.contains(handleCast<Slot>(desc.vertexShader)) ||
-                !shaders_.contains(handleCast<Slot>(desc.fragmentShader)))
+                (desc.feedbackVaryingCount == 0 &&
+                        !shaders_.contains(handleCast<Slot>(desc.fragmentShader))) ||
+                (desc.feedbackVaryingCount > 0 && !desc.feedbackVaryings))
             return PipelineHandle();
         return handleCast<PipelineHandle>(pipelines_.insert(0));
     }

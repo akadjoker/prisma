@@ -902,6 +902,60 @@ int main(int argc, char** argv)
         }
 
         {
+            TextureDesc chainDesc;
+            chainDesc.width = 8;
+            chainDesc.height = 8;
+            chainDesc.mipLevels = 2;
+            chainDesc.usage = kTextureRenderTarget | kTextureSampled;
+            const TextureHandle chain = driver->createTexture(chainDesc);
+            PipelineDesc downDesc = texturedPipelineDesc;
+            downDesc.depthTest = false;
+            downDesc.targets = TargetFormats();
+            downDesc.targets.window = false;
+            downDesc.targets.colorCount = 1;
+            downDesc.targets.colors[0] = TextureFormat::RGBA8;
+            const PipelineHandle down = driver->createPipeline(downDesc);
+            CHECK(chain.valid() && down.valid());
+
+            RenderPassDesc top;
+            top.colors[0].texture = chain;
+            top.colorCount = 1;
+            top.clearColor[0] = 1.0f;
+            top.clearColor[1] = 0.0f;
+            top.clearColor[2] = 0.0f;
+            RenderPassDesc next;
+            next.colors[0].texture = chain;
+            next.colors[0].mip = 1;
+            next.colorCount = 1;
+
+            messages = 0;
+            pump(window);
+            driver->beginFrame();
+            driver->beginRenderPass(top);
+            driver->endRenderPass();
+            driver->beginRenderPass(next);
+            driver->bindPipeline(down);
+            driver->bindVertexBuffer(0, buffer, 0);
+            driver->bindTextureMip(3, chain, 0, nearest);
+            driver->draw(3, 0);
+            driver->endRenderPass();
+            driver->beginRenderPass(black);
+            driver->bindPipeline(textured);
+            driver->bindVertexBuffer(0, buffer, 0);
+            driver->bindTextureMip(3, chain, 1, nearest);
+            driver->draw(3, 0);
+            driver->endRenderPass();
+            CHECK(pixelIs(160, 120, 255, 0, 0));
+            driver->endFrame();
+            driver->present();
+            CHECK(messages == 0);
+            if (messages) printf("unexpected: %s\n", lastMessage);
+
+            driver->destroy(down);
+            driver->destroy(chain);
+        }
+
+        {
             const std::uint32_t side = 2048;
             ct::Vector<unsigned char> texels;
             texels.resize(static_cast<size_t>(side) * side * 4);
