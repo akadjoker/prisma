@@ -1,0 +1,24 @@
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(set = 2, binding = 0, std430) readonly buffer Source
+{
+    uint uSource[64];
+};
+
+layout(set = 2, binding = 1, std430) buffer Target
+{
+    uint uTarget[64];
+};
+
+layout(push_constant) uniform Step
+{
+    uint uAdd;
+} step;
+
+void main()
+{
+    const uint index = gl_GlobalInvocationID.x;
+    uTarget[index] = uSource[index] + step.uAdd;
+}

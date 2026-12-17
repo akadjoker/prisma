@@ -75,6 +75,7 @@ struct VulkanShader
     std::uint32_t slotCount[4] = {};
     std::uint32_t slots[4][PipelineDesc::kMaxTextures] = {};
     std::uint32_t pushSize = 0;
+    std::uint32_t storageReadOnly = 0;
     std::uint32_t boolCount = 0;
     std::uint32_t boolIds[ShaderDesc::kMaxBindings] = {};
 };
@@ -126,6 +127,8 @@ struct VulkanPipeline
     VkDescriptorSetLayout storageSetLayout = VK_NULL_HANDLE;
     std::uint32_t storageCount = 0;
     std::uint32_t storageSlots[PipelineDesc::kMaxStorageBuffers] = {};
+    // Storage slots that every stage declaring them only reads.
+    std::uint32_t storageReadOnly = 0;
     VkDescriptorSetLayout imageSetLayout = VK_NULL_HANDLE;
     std::uint32_t imageCount = 0;
     std::uint32_t imageSlots[ComputePipelineDesc::kMaxStorageTextures] = {};
@@ -186,6 +189,19 @@ struct ImageSlot
 {
     TextureHandle texture;
     std::uint32_t mip = 0;
+    StorageAccess access = StorageAccess::ReadWrite;
+};
+
+// A buffer version or an image mip that the compute pass touched since its last barrier.
+struct ComputeAccess
+{
+    std::uint64_t object = 0;
+    std::uint32_t mip = 0;
+
+    bool operator==(const ComputeAccess& other) const
+    {
+        return object == other.object && mip == other.mip;
+    }
 };
 
 struct UniformBinding
@@ -967,6 +983,7 @@ public:
                 ComputePipelineDesc::kMaxStorageBuffers, *shader, BindingKind::StorageBuffer);
         mergeSlots(pipeline.imageSlots, pipeline.imageCount, caps_.maxComputeStorageTextures,
                 ComputePipelineDesc::kMaxStorageTextures, *shader, BindingKind::StorageTexture);
+        pipeline.storageReadOnly = readOnlySlots(&shader, 1);
         if (slotOverflow_) return PipelineHandle();
         sortSlots(pipeline.uniformSlots, pipeline.uniformCount);
         sortSlots(pipeline.textureSlots, pipeline.textureCount);
@@ -1131,6 +1148,9 @@ public:
                 return ShaderHandle();
             }
             shader.slots[kind][shader.slotCount[kind]++] = desc.bindings[i].slot;
+            if (desc.bindings[i].kind == BindingKind::StorageBuffer && desc.bindings[i].readOnly &&
+                    desc.bindings[i].slot < 32)
+                shader.storageReadOnly |= 1u << desc.bindings[i].slot;
         }
         VkShaderModuleCreateInfo info = {};
         info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
@@ -1466,6 +1486,9 @@ public:
             mergeSlots(pipeline.storageSlots, pipeline.storageCount,
                     PipelineDesc::kMaxStorageBuffers, PipelineDesc::kMaxStorageBuffers, *evaluation,
                     BindingKind::StorageBuffer);
+        const VulkanShader* const stageShaders[5] = { vertex, fragment, geometry, control,
+            evaluation };
+        pipeline.storageReadOnly = readOnlySlots(stageShaders, 5);
         if (slotOverflow_)
         {
             return PipelineHandle();
@@ -2647,11 +2670,10 @@ public:
         storageBindings_[slot].offset = offset;
         storageBindings_[slot].size = size;
         storageDirty_ = true;
-        if (passActive_) storageUsedInPass_ = true;
     }
 
     void bindStorageTexture(std::uint32_t slot, TextureHandle handle, std::uint32_t mip,
-            StorageAccess) override
+            StorageAccess access) override
     {
         const VulkanTexture* texture = textures_.get(handleCast<TextureSlotHandle>(handle));
         if (!texture || !(texture->usage & kTextureStorage) || mip >= texture->mipLevels ||
@@ -2663,6 +2685,7 @@ public:
         }
         imageBindings_[slot].texture = handle;
         imageBindings_[slot].mip = mip;
+        imageBindings_[slot].access = access;
         imageDirty_ = true;
     }
 
@@ -2676,8 +2699,8 @@ public:
         VkCommandBuffer commands = frames_[frameIndex_].commands;
         const VulkanPipeline* pipeline = prepareDispatch(commands);
         if (!pipeline) return;
+        trackDispatch(*pipeline, commands, VK_NULL_HANDLE);
         vkCmdDispatch(commands, x, y, z);
-        finishDispatch(commands);
     }
 
     void dispatchIndirect(BufferHandle handle, std::uint32_t offset) override
@@ -2698,8 +2721,8 @@ public:
         if (!pipeline) return;
         BufferVersion& version = arguments->versions[arguments->current];
         version.lastUsedFrame = frameNumber_;
+        trackDispatch(*pipeline, commands, version.buffer);
         vkCmdDispatchIndirect(commands, version.buffer, offset);
-        finishDispatch(commands);
     }
 
     void endComputePass() override
@@ -4182,6 +4205,9 @@ private:
             if (!bindTextures(*pipeline, commands)) return nullptr;
             textureDirty_ = false;
         }
+        for (std::uint32_t i = 0; i < pipeline->storageCount; ++i)
+            if (!(pipeline->storageReadOnly & (1u << pipeline->storageSlots[i])))
+                storageUsedInPass_ = true;
         if (storageDirty_ && pipeline->storageCount > 0)
         {
             if (!bindStorageBuffers(*pipeline, commands)) return nullptr;
@@ -4225,6 +4251,25 @@ private:
             }
             slots[count++] = slot;
         }
+    }
+
+    static std::uint32_t readOnlySlots(const VulkanShader* const* shaders, std::uint32_t count)
+    {
+        const std::uint32_t storage = static_cast<std::uint32_t>(BindingKind::StorageBuffer);
+        std::uint32_t declared = 0;
+        std::uint32_t written = 0;
+        for (std::uint32_t i = 0; i < count; ++i)
+        {
+            if (!shaders[i]) continue;
+            for (std::uint32_t j = 0; j < shaders[i]->slotCount[storage]; ++j)
+            {
+                const std::uint32_t slot = shaders[i]->slots[storage][j];
+                if (slot >= 32) continue;
+                declared |= 1u << slot;
+                if (!(shaders[i]->storageReadOnly & (1u << slot))) written |= 1u << slot;
+            }
+        }
+        return declared & ~written;
     }
 
     static void sortSlots(std::uint32_t* slots, std::uint32_t count)
@@ -4422,8 +4467,83 @@ private:
         return true;
     }
 
+    static bool listed(const ct::Vector<ComputeAccess>& list, const ComputeAccess& access)
+    {
+        for (size_t i = 0; i < list.size(); ++i)
+            if (list[i] == access) return true;
+        return false;
+    }
+
+    // Before a dispatch: a barrier only when it touches what an earlier dispatch of the pass
+    // wrote, or writes what one read, since the last barrier.
+    void trackDispatch(const VulkanPipeline& pipeline, VkCommandBuffer commands, VkBuffer arguments)
+    {
+        const std::uint32_t kMaxAccesses =
+                PipelineDesc::kMaxStorageBuffers + ComputePipelineDesc::kMaxStorageTextures + 1;
+        ComputeAccess accesses[kMaxAccesses];
+        bool writes[kMaxAccesses];
+        std::uint32_t count = 0;
+        for (std::uint32_t i = 0; i < pipeline.storageCount; ++i)
+        {
+            const std::uint32_t slot = pipeline.storageSlots[i];
+            const VulkanBuffer* buffer =
+                    buffers_.get(handleCast<BufferSlot>(storageBindings_[slot].handle));
+            if (!buffer) continue;
+            accesses[count].object = (std::uint64_t) buffer->versions[buffer->current].buffer;
+            accesses[count].mip = ~0u;
+            writes[count++] = !(pipeline.storageReadOnly & (1u << slot));
+        }
+        for (std::uint32_t i = 0; i < pipeline.imageCount; ++i)
+        {
+            const ImageSlot& binding = imageBindings_[pipeline.imageSlots[i]];
+            const VulkanTexture* texture =
+                    textures_.get(handleCast<TextureSlotHandle>(binding.texture));
+            if (!texture) continue;
+            accesses[count].object = (std::uint64_t) texture->image;
+            accesses[count].mip = binding.mip;
+            writes[count++] = binding.access != StorageAccess::Read;
+        }
+        if (arguments)
+        {
+            accesses[count].object = (std::uint64_t) arguments;
+            accesses[count].mip = ~0u;
+            writes[count++] = false;
+        }
+        bool hazard = false;
+        for (std::uint32_t i = 0; i < count && !hazard; ++i)
+            hazard = listed(computeWrites_, accesses[i]) ||
+                     (writes[i] && listed(computeReads_, accesses[i]));
+        if (hazard)
+        {
+            VkMemoryBarrier2 barrier = {};
+            barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+            barrier.srcStageMask =
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+            barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+            barrier.dstStageMask = barrier.srcStageMask;
+            barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+                                    VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+            VkDependencyInfo info = {};
+            info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            info.memoryBarrierCount = 1;
+            info.pMemoryBarriers = &barrier;
+            vkCmdPipelineBarrier2(commands, &info);
+            computeWrites_.clear();
+            computeReads_.clear();
+        }
+        for (std::uint32_t i = 0; i < count; ++i)
+        {
+            ct::Vector<ComputeAccess>& list = writes[i] ? computeWrites_ : computeReads_;
+            if (!listed(list, accesses[i])) list.push_back(accesses[i]);
+        }
+    }
+
+    // What the compute pass wrote becomes visible to every later command.
     void settleImages(VkCommandBuffer commands)
     {
+        if (!computeWrites_.empty()) finishDispatch(commands);
+        computeWrites_.clear();
+        computeReads_.clear();
         for (size_t i = 0; i < generalImages_.size(); ++i)
             restoreImage(commands, generalImages_[i]);
         generalImages_.clear();
@@ -5348,6 +5468,8 @@ private:
     bool passSkipped_ = false;
     bool computeActive_ = false;
     ct::Vector<ImageSlot> generalImages_;
+    ct::Vector<ComputeAccess> computeWrites_;
+    ct::Vector<ComputeAccess> computeReads_;
     bool storageUsedInPass_ = false;
     bool fragmentStores_ = false;
     bool vertexStores_ = false;

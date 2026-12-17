@@ -305,6 +305,8 @@ struct ShaderBinding
     BindingKind kind = BindingKind::UniformBlock;
     const char* name = nullptr;
     std::uint32_t slot = 0;
+    // A storage buffer the shader declares readonly.
+    bool readOnly = false;
 };
 
 struct ShaderDesc

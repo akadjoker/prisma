@@ -43,6 +43,7 @@
 #include "spec.vert.h"
 #include "spec.frag.h"
 #include "spec.comp.h"
+#include "chain.comp.h"
 #include "vertices.comp.h"
 #include "volume.frag.h"
 
@@ -809,6 +810,80 @@ int main(int argc, char** argv)
             driver->destroy(results);
             driver->destroy(specPipeline);
             driver->destroy(specCompute);
+        }
+
+        if (driver->caps().compute)
+        {
+            const ShaderHandle chainCompute = makeShader(driver, chain_comp);
+            ComputePipelineDesc chainDesc;
+            chainDesc.shader = chainCompute;
+            chainDesc.storageBufferCount = 2;
+            chainDesc.storageBuffers[0].name = "Source";
+            chainDesc.storageBuffers[0].slot = 0;
+            chainDesc.storageBuffers[1].name = "Target";
+            chainDesc.storageBuffers[1].slot = 1;
+            const PipelineHandle chainPipeline = driver->createComputePipeline(chainDesc);
+            std::uint32_t start[64];
+            for (std::uint32_t i = 0; i < 64; ++i) start[i] = i;
+            const std::uint32_t ones[64] = { 1, 1, 1 };
+            BufferDesc chainBufferDesc;
+            chainBufferDesc.usage = BufferUsage::Storage;
+            chainBufferDesc.size = sizeof(start);
+            chainBufferDesc.data = start;
+            const BufferHandle a = driver->createBuffer(chainBufferDesc);
+            chainBufferDesc.data = ones;
+            const BufferHandle e = driver->createBuffer(chainBufferDesc);
+            chainBufferDesc.data = nullptr;
+            const BufferHandle b = driver->createBuffer(chainBufferDesc);
+            const BufferHandle c = driver->createBuffer(chainBufferDesc);
+            const BufferHandle d = driver->createBuffer(chainBufferDesc);
+            const BufferHandle f = driver->createBuffer(chainBufferDesc);
+            CHECK(chainPipeline.valid() && a.valid() && b.valid() && c.valid() && d.valid() &&
+                    e.valid() && f.valid());
+            const auto step = [&](BufferHandle source, BufferHandle target, std::uint32_t add)
+            {
+                driver->bindStorageBuffer(0, source, 0, sizeof(start));
+                driver->bindStorageBuffer(1, target, 0, sizeof(start));
+                driver->setPushConstants(0, &add, sizeof(add));
+            };
+            messages = 0;
+            pump(window);
+            driver->beginFrame();
+            driver->beginComputePass();
+            driver->bindPipeline(chainPipeline);
+            step(a, b, 1);
+            driver->dispatch(1, 1, 1);
+            step(b, c, 10);
+            driver->dispatch(1, 1, 1);
+            step(a, b, 100);
+            driver->dispatch(1, 1, 1);
+            step(b, a, 1000);
+            driver->dispatch(1, 1, 1);
+            step(e, d, 0);
+            driver->dispatch(1, 1, 1);
+            step(a, f, 0);
+            driver->dispatchIndirect(d, 0);
+            driver->endComputePass();
+            driver->endFrame();
+            driver->present();
+            std::uint32_t values[4][64] = {};
+            CHECK(driver->readBuffer(a, 0, sizeof(start), values[0]));
+            CHECK(driver->readBuffer(b, 0, sizeof(start), values[1]));
+            CHECK(driver->readBuffer(c, 0, sizeof(start), values[2]));
+            CHECK(driver->readBuffer(f, 0, sizeof(start), values[3]));
+            bool chained = true;
+            for (std::uint32_t i = 0; i < 64; ++i)
+                chained = chained && values[0][i] == i + 1100 && values[1][i] == i + 100 &&
+                          values[2][i] == i + 11 && values[3][i] == i + 1100;
+            CHECK(chained);
+            if (!chained)
+                printf("chain %u %u %u %u\n", values[0][5], values[1][5], values[2][5],
+                        values[3][5]);
+            CHECK(messages == 0);
+            if (messages) printf("unexpected: %s\n", lastMessage);
+            for (const BufferHandle buffer: { a, b, c, d, e, f }) driver->destroy(buffer);
+            driver->destroy(chainPipeline);
+            driver->destroy(chainCompute);
         }
 
         {
