@@ -357,7 +357,9 @@ enum class ShaderStage : std::uint8_t
     Compute,
     Geometry,
     TessControl,
-    TessEval
+    TessEval,
+    Task,
+    Mesh
 };
 
 enum class BindingKind : std::uint8_t
@@ -668,6 +670,10 @@ struct PipelineDesc
     ShaderHandle geometryShader;
     ShaderHandle tessControlShader;
     ShaderHandle tessEvalShader;
+    // A mesh pipeline (Caps::meshShaders) has a mesh shader, maybe a task shader before it, and
+    // no vertex, geometry or tessellation shader and no vertex input; Driver::drawMesh draws it.
+    ShaderHandle taskShader;
+    ShaderHandle meshShader;
     std::uint32_t patchControlPoints = 0;
     VertexAttribute attributes[kMaxAttributes];
     std::uint32_t attributeCount = 0;

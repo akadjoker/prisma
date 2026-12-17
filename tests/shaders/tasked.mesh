@@ -1,0 +1,26 @@
+#version 450
+#extension GL_EXT_mesh_shader : require
+
+layout(local_size_x = 1) in;
+layout(triangles, max_vertices = 4, max_primitives = 2) out;
+
+struct Payload
+{
+    float green;
+};
+taskPayloadSharedEXT Payload payload;
+
+layout(location = 0) out vec4 vColor[];
+
+void main()
+{
+    SetMeshOutputsEXT(4, 2);
+    gl_MeshVerticesEXT[0].gl_Position = vec4(-1.0, -1.0, 0.5, 1.0);
+    gl_MeshVerticesEXT[1].gl_Position = vec4(1.0, -1.0, 0.5, 1.0);
+    gl_MeshVerticesEXT[2].gl_Position = vec4(1.0, 1.0, 0.5, 1.0);
+    gl_MeshVerticesEXT[3].gl_Position = vec4(-1.0, 1.0, 0.5, 1.0);
+    for (int i = 0; i < 4; ++i)
+        vColor[i] = vec4(0.0, payload.green, 1.0, 1.0);
+    gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0, 1, 2);
+    gl_PrimitiveTriangleIndicesEXT[1] = uvec3(0, 2, 3);
+}

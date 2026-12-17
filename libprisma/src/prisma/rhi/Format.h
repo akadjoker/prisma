@@ -411,8 +411,18 @@ inline bool usesSecondSource(const PipelineDesc& desc)
     return false;
 }
 
+inline bool meshFits(const PipelineDesc& desc, const Caps& caps)
+{
+    if (!desc.meshShader.valid()) return !desc.taskShader.valid();
+    return caps.meshShaders && !desc.vertexShader.valid() && !desc.geometryShader.valid() &&
+           !desc.tessControlShader.valid() && !desc.tessEvalShader.valid() &&
+           desc.attributeCount == 0 && desc.vertexBufferCount == 0 && !desc.feedbackVaryings &&
+           desc.topology != Topology::Patches && !isAdjacency(desc.topology);
+}
+
 inline bool rasterFits(const PipelineDesc& desc, const Caps& caps)
 {
+    if (!meshFits(desc, caps)) return false;
     if (usesSecondSource(desc) && (!caps.dualSourceBlend || desc.targets.colorCount > 1))
         return false;
     return (!desc.depthClamp || caps.depthClamp) &&

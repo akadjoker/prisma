@@ -159,6 +159,7 @@ struct VulkanPipeline
     VkShaderStageFlags pushStages = 0;
     bool bindless = false;
     bool addresses = false;
+    bool mesh = false;
 };
 
 struct ReadSource
@@ -853,6 +854,7 @@ VkBlendFactor toVkBlendFactor(BlendFactor factor)
 }
 
 const std::uint32_t kUniformSlotCount = 16;
+const std::uint32_t kGraphicsStages = 6;
 const std::uint32_t kMaxSegments = 255;
 const std::uint32_t kMaxListWaits = 8;
 
@@ -1487,6 +1489,12 @@ public:
             return ShaderHandle();
         }
 
+        if ((desc.stage == ShaderStage::Task || desc.stage == ShaderStage::Mesh) &&
+                !caps_.meshShaders)
+        {
+            log("createShader: task and mesh shaders need Caps::meshShaders");
+            return ShaderHandle();
+        }
         VulkanShader shader;
         shader.stage = desc.stage;
         for (std::uint32_t i = 0; i < desc.bindingCount; ++i)
@@ -1563,8 +1571,15 @@ public:
                 desc.tessEvalShader.valid()
                         ? shaders_.get(handleCast<ShaderSlot>(desc.tessEvalShader))
                         : nullptr;
+        const VulkanShader* mesh = desc.meshShader.valid()
+                                           ? shaders_.get(handleCast<ShaderSlot>(desc.meshShader))
+                                           : nullptr;
+        const VulkanShader* task = desc.taskShader.valid()
+                                           ? shaders_.get(handleCast<ShaderSlot>(desc.taskShader))
+                                           : nullptr;
         const bool patches = desc.topology == Topology::Patches;
-        bool valid = vertex && fragment && desc.attributeCount <= PipelineDesc::kMaxAttributes &&
+        const VulkanShader* first = mesh ? mesh : vertex;
+        bool valid = first && fragment && desc.attributeCount <= PipelineDesc::kMaxAttributes &&
                      desc.vertexBufferCount <= PipelineDesc::kMaxVertexBuffers &&
                      desc.targets.colorCount <= TargetFormats::kMaxColors &&
                      desc.uniformBlockCount <= PipelineDesc::kMaxUniformBlocks &&
@@ -1594,6 +1609,10 @@ public:
                 ((control || evaluation) && !caps_.tessellation))
             valid = false;
         if (desc.independentBlend && !caps_.independentBlend) valid = false;
+        if ((mesh && mesh->stage != ShaderStage::Mesh) ||
+                (desc.taskShader.valid() && (!task || task->stage != ShaderStage::Task)) ||
+                (vertex && vertex->stage != ShaderStage::Vertex))
+            valid = false;
         if (!valid)
         {
             log("createPipeline: invalid shader handle or vertex input");
@@ -1603,13 +1622,21 @@ public:
         VkPipelineShaderStageCreateInfo stages[5] = {};
         std::uint32_t stageCount = 2;
         stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-        stages[0].module = vertex->module;
+        stages[0].stage = mesh ? VK_SHADER_STAGE_MESH_BIT_EXT : VK_SHADER_STAGE_VERTEX_BIT;
+        stages[0].module = first->module;
         stages[0].pName = "main";
         stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
         stages[1].module = fragment->module;
         stages[1].pName = "main";
+        if (task)
+        {
+            stages[2].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            stages[2].stage = VK_SHADER_STAGE_TASK_BIT_EXT;
+            stages[2].module = task->module;
+            stages[2].pName = "main";
+            stageCount = 3;
+        }
         if (geometry)
         {
             stages[2].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -1631,10 +1658,12 @@ public:
             stages[stageCount].pName = "main";
             ++stageCount;
         }
-        const VulkanShader* const shaders[5] = { vertex, fragment, geometry, control, evaluation };
+        const VulkanShader* const shaders[kGraphicsStages] = { first, fragment, geometry, control,
+            evaluation, task };
         VulkanSpecialization specialization;
-        const VkSpecializationInfo* specializationInfo = specialization.fill(
-                desc.specializationConstants, desc.specializationConstantCount, shaders, 5);
+        const VkSpecializationInfo* specializationInfo =
+                specialization.fill(desc.specializationConstants, desc.specializationConstantCount,
+                        shaders, kGraphicsStages);
         for (std::uint32_t i = 0; i < stageCount; ++i)
             stages[i].pSpecializationInfo = specializationInfo;
         VkPipelineTessellationStateCreateInfo tessellation = {};
@@ -1775,6 +1804,7 @@ public:
         VulkanPipeline pipeline;
         pipeline.targets = desc.targets;
         pipeline.frontFace = raster.frontFace;
+        pipeline.mesh = mesh != nullptr;
         pipeline.vertexBufferCount = desc.vertexBufferCount;
         for (std::uint32_t i = 0; i < desc.vertexBufferCount; ++i)
             pipeline.vertexBuffers[i] = desc.vertexBuffers[i];
@@ -1783,22 +1813,11 @@ public:
         pipeline.uniformCount = desc.uniformBlockCount;
         for (std::uint32_t i = 0; i < desc.uniformBlockCount; ++i)
             pipeline.uniformSlots[i] = desc.uniformBlocks[i].slot;
-        mergeSlots(pipeline.uniformSlots, pipeline.uniformCount, PipelineDesc::kMaxUniformBlocks,
-                kMaxUniformSlots, *vertex, BindingKind::UniformBlock);
-        mergeSlots(pipeline.uniformSlots, pipeline.uniformCount, PipelineDesc::kMaxUniformBlocks,
-                kMaxUniformSlots, *fragment, BindingKind::UniformBlock);
-        if (geometry)
-            mergeSlots(pipeline.uniformSlots, pipeline.uniformCount,
-                    PipelineDesc::kMaxUniformBlocks, kMaxUniformSlots, *geometry,
-                    BindingKind::UniformBlock);
-        if (control)
-            mergeSlots(pipeline.uniformSlots, pipeline.uniformCount,
-                    PipelineDesc::kMaxUniformBlocks, kMaxUniformSlots, *control,
-                    BindingKind::UniformBlock);
-        if (evaluation)
-            mergeSlots(pipeline.uniformSlots, pipeline.uniformCount,
-                    PipelineDesc::kMaxUniformBlocks, kMaxUniformSlots, *evaluation,
-                    BindingKind::UniformBlock);
+        for (std::uint32_t i = 0; i < kGraphicsStages; ++i)
+            if (shaders[i])
+                mergeSlots(pipeline.uniformSlots, pipeline.uniformCount,
+                        PipelineDesc::kMaxUniformBlocks, kMaxUniformSlots, *shaders[i],
+                        BindingKind::UniformBlock);
         if (slotOverflow_) return PipelineHandle();
         for (std::uint32_t i = 1; i < pipeline.uniformCount; ++i)
             for (std::uint32_t j = i;
@@ -1820,19 +1839,10 @@ public:
         pipeline.textureCount = desc.textureCount;
         for (std::uint32_t i = 0; i < desc.textureCount; ++i)
             pipeline.textureSlots[i] = desc.textures[i].slot;
-        mergeSlots(pipeline.textureSlots, pipeline.textureCount, PipelineDesc::kMaxTextures,
-                kMaxTextureSlots, *vertex, BindingKind::Texture);
-        mergeSlots(pipeline.textureSlots, pipeline.textureCount, PipelineDesc::kMaxTextures,
-                kMaxTextureSlots, *fragment, BindingKind::Texture);
-        if (geometry)
-            mergeSlots(pipeline.textureSlots, pipeline.textureCount, PipelineDesc::kMaxTextures,
-                    kMaxTextureSlots, *geometry, BindingKind::Texture);
-        if (control)
-            mergeSlots(pipeline.textureSlots, pipeline.textureCount, PipelineDesc::kMaxTextures,
-                    kMaxTextureSlots, *control, BindingKind::Texture);
-        if (evaluation)
-            mergeSlots(pipeline.textureSlots, pipeline.textureCount, PipelineDesc::kMaxTextures,
-                    kMaxTextureSlots, *evaluation, BindingKind::Texture);
+        for (std::uint32_t i = 0; i < kGraphicsStages; ++i)
+            if (shaders[i])
+                mergeSlots(pipeline.textureSlots, pipeline.textureCount, PipelineDesc::kMaxTextures,
+                        kMaxTextureSlots, *shaders[i], BindingKind::Texture);
         if (slotOverflow_)
         {
             return PipelineHandle();
@@ -1857,25 +1867,12 @@ public:
         pipeline.storageCount = desc.storageBufferCount;
         for (std::uint32_t i = 0; i < desc.storageBufferCount; ++i)
             pipeline.storageSlots[i] = desc.storageBuffers[i].slot;
-        mergeSlots(pipeline.storageSlots, pipeline.storageCount, PipelineDesc::kMaxStorageBuffers,
-                PipelineDesc::kMaxStorageBuffers, *vertex, BindingKind::StorageBuffer);
-        mergeSlots(pipeline.storageSlots, pipeline.storageCount, PipelineDesc::kMaxStorageBuffers,
-                PipelineDesc::kMaxStorageBuffers, *fragment, BindingKind::StorageBuffer);
-        if (geometry)
-            mergeSlots(pipeline.storageSlots, pipeline.storageCount,
-                    PipelineDesc::kMaxStorageBuffers, PipelineDesc::kMaxStorageBuffers, *geometry,
-                    BindingKind::StorageBuffer);
-        if (control)
-            mergeSlots(pipeline.storageSlots, pipeline.storageCount,
-                    PipelineDesc::kMaxStorageBuffers, PipelineDesc::kMaxStorageBuffers, *control,
-                    BindingKind::StorageBuffer);
-        if (evaluation)
-            mergeSlots(pipeline.storageSlots, pipeline.storageCount,
-                    PipelineDesc::kMaxStorageBuffers, PipelineDesc::kMaxStorageBuffers, *evaluation,
-                    BindingKind::StorageBuffer);
-        const VulkanShader* const stageShaders[5] = { vertex, fragment, geometry, control,
-            evaluation };
-        pipeline.storageReadOnly = readOnlySlots(stageShaders, 5);
+        for (std::uint32_t i = 0; i < kGraphicsStages; ++i)
+            if (shaders[i])
+                mergeSlots(pipeline.storageSlots, pipeline.storageCount,
+                        PipelineDesc::kMaxStorageBuffers, PipelineDesc::kMaxStorageBuffers,
+                        *shaders[i], BindingKind::StorageBuffer);
+        pipeline.storageReadOnly = readOnlySlots(shaders, kGraphicsStages);
         if (slotOverflow_)
         {
             return PipelineHandle();
@@ -1888,10 +1885,10 @@ public:
             return PipelineHandle();
         }
 
-        for (std::uint32_t i = 0; i < 5; ++i)
+        for (std::uint32_t i = 0; i < kGraphicsStages; ++i)
         {
-            if (stageShaders[i] && stageShaders[i]->bindless) pipeline.bindless = true;
-            if (stageShaders[i] && stageShaders[i]->addresses) pipeline.addresses = true;
+            if (shaders[i] && shaders[i]->bindless) pipeline.bindless = true;
+            if (shaders[i] && shaders[i]->addresses) pipeline.addresses = true;
         }
         VkDescriptorSetLayout emptyLayout = VK_NULL_HANDLE;
         if (pipeline.bindless &&
@@ -1907,10 +1904,9 @@ public:
         layout.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
         layout.setLayoutCount = pipeline.bindless ? 5 : 3;
         layout.pSetLayouts = setLayouts;
-        const VulkanShader* pushShaders[5] = { vertex, fragment, geometry, control, evaluation };
-        for (std::uint32_t i = 0; i < 5; ++i)
-            if (pushShaders[i] && pushShaders[i]->pushSize > pipeline.pushSize)
-                pipeline.pushSize = pushShaders[i]->pushSize;
+        for (std::uint32_t i = 0; i < kGraphicsStages; ++i)
+            if (shaders[i] && shaders[i]->pushSize > pipeline.pushSize)
+                pipeline.pushSize = shaders[i]->pushSize;
         pipeline.pushStages = graphicsStages();
         const VkPushConstantRange range = { pipeline.pushStages, 0, pipeline.pushSize };
         layout.pushConstantRangeCount = pipeline.pushSize > 0 ? 1 : 0;
@@ -1926,8 +1922,8 @@ public:
         info.pNext = &rendering;
         info.stageCount = stageCount;
         info.pStages = stages;
-        info.pVertexInputState = &vertexInput;
-        info.pInputAssemblyState = &assembly;
+        info.pVertexInputState = mesh ? nullptr : &vertexInput;
+        info.pInputAssemblyState = mesh ? nullptr : &assembly;
         if (patches) info.pTessellationState = &tessellation;
         info.pViewportState = &viewport;
         info.pRasterizationState = &raster;
@@ -3223,6 +3219,41 @@ public:
         return buffer;
     }
 
+    void drawMesh(std::uint32_t x, std::uint32_t y, std::uint32_t z) override
+    {
+        if (!caps_.meshShaders || x > caps_.maxMeshGroups || y > caps_.maxMeshGroups ||
+                z > caps_.maxMeshGroups || static_cast<std::uint64_t>(x) * y * z > meshGroupTotal_)
+        {
+            log("drawMesh: no mesh shaders, or more groups than the device allows");
+            return;
+        }
+        if (x == 0 || y == 0 || z == 0 || !prepareDraw(0, 1, 0, true)) return;
+        drawMeshTasks_(cmd(), x, y, z);
+    }
+
+    void drawMeshIndirect(BufferHandle handle, std::uint32_t offset, std::uint32_t drawCount,
+            std::uint32_t stride) override
+    {
+        if (!caps_.meshShaders)
+        {
+            log("drawMeshIndirect: mesh shaders need Caps::meshShaders");
+            return;
+        }
+        VulkanBuffer* arguments =
+                indirectBuffer(handle, offset, drawCount, stride, sizeof(DispatchIndirectCommand));
+        if (!arguments || !prepareDraw(0, 1, 0, true)) return;
+
+        const std::uint32_t step = stride ? stride : sizeof(DispatchIndirectCommand);
+        BufferVersion& version = arguments->versions[arguments->current];
+        markUsed(version.lastUsedFrame, frameNumber_);
+        VkCommandBuffer commands = cmd();
+        if (multiDrawIndirect_ || drawCount == 1)
+            drawMeshTasksIndirect_(commands, version.buffer, offset, drawCount, step);
+        else
+            for (std::uint32_t i = 0; i < drawCount; ++i)
+                drawMeshTasksIndirect_(commands, version.buffer, offset + i * step, 1, step);
+    }
+
     void drawFeedback(BufferHandle, std::uint32_t, std::uint32_t, std::uint32_t) override
     {
         log("drawFeedback: transform feedback is not available on Vulkan");
@@ -3350,8 +3381,8 @@ public:
         {
             VkMemoryBarrier2 barrier = {};
             barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-            barrier.srcStageMask =
-                    VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            barrier.srcStageMask = VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+                                   VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
             barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
             barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
             barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
@@ -5516,7 +5547,7 @@ private:
     }
 
     const VulkanPipeline* prepareDraw(std::uint64_t vertexEnd, std::uint32_t instanceCount,
-            std::uint32_t firstInstance = 0)
+            std::uint32_t firstInstance = 0, bool mesh = false)
     {
         Recording& rec = r();
         const VulkanPipeline* pipeline = pipelines_.get(handleCast<PipelineSlot>(rec.pipeline_));
@@ -5529,6 +5560,12 @@ private:
         if (!sameTargets(pipeline->targets, rec.passFormats_))
         {
             log("draw: the pipeline was created for different render targets than this pass");
+            return nullptr;
+        }
+        if (pipeline->mesh != mesh)
+        {
+            log(mesh ? "drawMesh: the bound pipeline has no mesh shader"
+                     : "draw: a mesh pipeline is drawn with drawMesh");
             return nullptr;
         }
 
@@ -5620,6 +5657,8 @@ private:
         if (caps_.tessellation)
             stages |= VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
                       VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
+        if (caps_.meshShaders)
+            stages |= VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT;
         return stages;
     }
 
@@ -6348,6 +6387,7 @@ private:
                 caps_.uniformBufferOffsetAlignment = static_cast<std::uint32_t>(
                         properties.limits.minUniformBufferOffsetAlignment);
                 pickBindless(devices[d], properties, features12);
+                pickMesh(devices[d]);
                 caps_.bufferAddress = features12.bufferDeviceAddress;
                 caps_.indirectCount = features12.drawIndirectCount;
             }
@@ -6401,6 +6441,37 @@ private:
                          samplers >= 2;
         caps_.maxBindlessTextures = caps_.bindless ? textures : 0;
         caps_.maxBindlessSamplers = caps_.bindless ? samplers : 0;
+    }
+
+    void pickMesh(VkPhysicalDevice device)
+    {
+        caps_.meshShaders = false;
+        caps_.maxMeshGroups = 0;
+        if (!hasDeviceExtension(device, VK_EXT_MESH_SHADER_EXTENSION_NAME)) return;
+        VkPhysicalDeviceMeshShaderFeaturesEXT mesh = {};
+        mesh.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 features = {};
+        features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        features.pNext = &mesh;
+        vkGetPhysicalDeviceFeatures2(device, &features);
+        VkPhysicalDeviceMeshShaderPropertiesEXT limits = {};
+        limits.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 properties = {};
+        properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        properties.pNext = &limits;
+        vkGetPhysicalDeviceProperties2(device, &properties);
+        caps_.meshShaders = mesh.meshShader && mesh.taskShader;
+        if (!caps_.meshShaders) return;
+        std::uint32_t groups = ~0u;
+        for (int i = 0; i < 3; ++i)
+        {
+            if (limits.maxTaskWorkGroupCount[i] < groups) groups = limits.maxTaskWorkGroupCount[i];
+            if (limits.maxMeshWorkGroupCount[i] < groups) groups = limits.maxMeshWorkGroupCount[i];
+        }
+        caps_.maxMeshGroups = groups;
+        meshGroupTotal_ = limits.maxTaskWorkGroupTotalCount < limits.maxMeshWorkGroupTotalCount
+                                  ? limits.maxTaskWorkGroupTotalCount
+                                  : limits.maxMeshWorkGroupTotalCount;
     }
 
     static bool hasDeviceExtension(VkPhysicalDevice device, const char* name)
@@ -6469,6 +6540,11 @@ private:
         }
         features13.pNext = &features12;
         features13.synchronization2 = VK_TRUE;
+        VkPhysicalDeviceMeshShaderFeaturesEXT meshFeatures = {};
+        meshFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
+        meshFeatures.meshShader = VK_TRUE;
+        meshFeatures.taskShader = VK_TRUE;
+        if (caps_.meshShaders) features12.pNext = &meshFeatures;
 
         VkPhysicalDeviceFeatures enabled = {};
         enabled.samplerAnisotropy = caps_.maxAnisotropy > 1.0f;
@@ -6488,10 +6564,11 @@ private:
         enabled.fragmentStoresAndAtomics = fragmentStores_;
         enabled.vertexPipelineStoresAndAtomics = vertexStores_;
 
-        const char* extensions[2];
+        const char* extensions[3];
         std::uint32_t extensionCount = 0;
         if (!offscreen_) extensions[extensionCount++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
         if (caps_.memoryBudget) extensions[extensionCount++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
+        if (caps_.meshShaders) extensions[extensionCount++] = VK_EXT_MESH_SHADER_EXTENSION_NAME;
         VkDeviceCreateInfo info = {};
         info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         info.pNext = &features13;
@@ -6541,6 +6618,14 @@ private:
         if (debugUtils_)
             setObjectName_ = reinterpret_cast<PFN_vkSetDebugUtilsObjectNameEXT>(
                     vkGetDeviceProcAddr(device_, "vkSetDebugUtilsObjectNameEXT"));
+        if (caps_.meshShaders)
+        {
+            drawMeshTasks_ = reinterpret_cast<PFN_vkCmdDrawMeshTasksEXT>(
+                    vkGetDeviceProcAddr(device_, "vkCmdDrawMeshTasksEXT"));
+            drawMeshTasksIndirect_ = reinterpret_cast<PFN_vkCmdDrawMeshTasksIndirectEXT>(
+                    vkGetDeviceProcAddr(device_, "vkCmdDrawMeshTasksIndirectEXT"));
+            caps_.meshShaders = drawMeshTasks_ && drawMeshTasksIndirect_;
+        }
         return true;
     }
 
@@ -7183,6 +7268,9 @@ private:
     std::uint64_t stagingBytes_ = 0;
 
     PFN_vkSetDebugUtilsObjectNameEXT setObjectName_ = nullptr;
+    PFN_vkCmdDrawMeshTasksEXT drawMeshTasks_ = nullptr;
+    PFN_vkCmdDrawMeshTasksIndirectEXT drawMeshTasksIndirect_ = nullptr;
+    std::uint32_t meshGroupTotal_ = 0;
     PFN_vkCmdBeginDebugUtilsLabelEXT beginLabel_ = nullptr;
     PFN_vkCmdEndDebugUtilsLabelEXT endLabel_ = nullptr;
     bool debugUtils_ = false;

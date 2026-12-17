@@ -619,6 +619,9 @@ GLenum toGLShaderType(ShaderStage stage)
             return GL_TESS_EVALUATION_SHADER;
         case ShaderStage::Compute:
             return GL_COMPUTE_SHADER;
+        case ShaderStage::Task:
+        case ShaderStage::Mesh:
+            break;
     }
     return GL_VERTEX_SHADER;
 }
@@ -1293,6 +1296,11 @@ public:
             return ShaderHandle();
         }
 
+        if (desc.stage == ShaderStage::Task || desc.stage == ShaderStage::Mesh)
+        {
+            log("createShader: task and mesh shaders need Caps::meshShaders");
+            return ShaderHandle();
+        }
         if (desc.stage == ShaderStage::Compute && !caps_.compute)
         {
             log("createShader: compute shaders are not supported");
@@ -3020,6 +3028,16 @@ public:
                 static_cast<GLintptr>(countOffset), static_cast<GLsizei>(maxDrawCount),
                 static_cast<GLsizei>(stride ? stride : sizeof(DrawIndexedIndirectCommand)));
 #endif
+    }
+
+    void drawMesh(std::uint32_t, std::uint32_t, std::uint32_t) override
+    {
+        log("drawMesh: mesh shaders need Caps::meshShaders");
+    }
+
+    void drawMeshIndirect(BufferHandle, std::uint32_t, std::uint32_t, std::uint32_t) override
+    {
+        log("drawMeshIndirect: mesh shaders need Caps::meshShaders");
     }
 
     void drawFeedback(BufferHandle output, std::uint32_t offset, std::uint32_t size,

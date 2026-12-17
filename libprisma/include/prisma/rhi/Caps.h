@@ -64,6 +64,9 @@ struct Caps
     bool sampleShading = false;
     // BlendFactor::Src1Color and the other second-output factors.
     bool dualSourceBlend = false;
+    // Task and mesh shaders; drawMesh takes at most maxMeshGroups groups in each dimension.
+    bool meshShaders = false;
+    std::uint32_t maxMeshGroups = 0;
     bool asyncCompute = false;
     bool asyncTransfer = false;
     std::uint32_t maxTextureSize = 0;

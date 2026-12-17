@@ -28,6 +28,9 @@
 #include "blocks.frag.h"
 #include "chain.comp.h"
 #include "dual.frag.h"
+#include "green.task.h"
+#include "halves.mesh.h"
+#include "mesh_color.frag.h"
 #include "no_buffer.vert.h"
 #include "notch.tesc.h"
 #include "notch.tese.h"
@@ -43,6 +46,7 @@
 #include "spec.frag.h"
 #include "spec.vert.h"
 #include "storage.frag.h"
+#include "tasked.mesh.h"
 #include "textured.frag.h"
 #include "textured.vert.h"
 #include "two_targets.frag.h"
@@ -953,6 +957,101 @@ void checkPipelineExtras(Driver* driver, PlatformWindow* window)
     driver->destroy(fragment);
 }
 
+void checkMeshShaders(Driver* driver, PlatformWindow* window, BufferHandle quad)
+{
+    messages = 0;
+    const Caps& caps = driver->caps();
+    printf("mesh shaders %d, %u groups a dimension\n", caps.meshShaders, caps.maxMeshGroups);
+    const ShaderHandle halves = makeShader(driver, halves_mesh);
+    const ShaderHandle tasked = makeShader(driver, tasked_mesh);
+    const ShaderHandle green = makeShader(driver, green_task);
+    if (!caps.meshShaders)
+    {
+        CHECK(!halves.valid() && !tasked.valid() && !green.valid());
+        CHECK(messages == 3);
+        messages = 0;
+        return;
+    }
+    const ShaderHandle color = makeShader(driver, mesh_color_frag);
+    PipelineDesc desc;
+    desc.meshShader = halves;
+    desc.fragmentShader = color;
+    const PipelineHandle split = driver->createPipeline(desc);
+    desc.meshShader = tasked;
+    desc.taskShader = green;
+    const PipelineHandle fed = driver->createPipeline(desc);
+    CHECK(split.valid() && fed.valid());
+
+    const DispatchIndirectCommand two = { 2, 1, 1 };
+    BufferDesc argumentsDesc;
+    argumentsDesc.usage = BufferUsage::Indirect;
+    argumentsDesc.size = sizeof(two);
+    argumentsDesc.data = &two;
+    const BufferHandle arguments = driver->createBuffer(argumentsDesc);
+    CHECK(arguments.valid());
+
+    pump(window);
+    driver->beginFrame();
+    driver->beginRenderPass(RenderPassDesc());
+    driver->bindPipeline(split);
+    driver->drawMesh(2, 1, 1);
+    driver->endRenderPass();
+    CHECK(pixelIs(80, 120, 0, 0, 255));
+    CHECK(pixelIs(240, 120, 255, 0, 255));
+    driver->beginRenderPass(RenderPassDesc());
+    driver->bindPipeline(fed);
+    driver->drawMesh(1, 1, 1);
+    driver->endRenderPass();
+    CHECK(pixelIs(80, 120, 0, 255, 255));
+    CHECK(pixelIs(240, 120, 0, 255, 255));
+    driver->beginRenderPass(RenderPassDesc());
+    driver->bindPipeline(split);
+    driver->drawMeshIndirect(arguments, 0, 1);
+    driver->endRenderPass();
+    CHECK(pixelIs(80, 120, 0, 0, 255));
+    CHECK(pixelIs(240, 120, 255, 0, 255));
+    CHECK(messages == 0);
+    if (messages) printf("unexpected: %s\n", lastMessage);
+    messages = 0;
+
+    const ShaderHandle vertex = makeShader(driver, plain_vert);
+    const ShaderHandle red = makeShader(driver, red_frag);
+    PipelineDesc plainDesc;
+    plainDesc.vertexShader = vertex;
+    plainDesc.fragmentShader = red;
+    plainDesc.vertexBuffers[0].stride = sizeof(float) * 2;
+    plainDesc.vertexBufferCount = 1;
+    plainDesc.attributeCount = 1;
+    plainDesc.attributes[0].format = VertexFormat::Float2;
+    const PipelineHandle plain = driver->createPipeline(plainDesc);
+    CHECK(plain.valid());
+    plainDesc.meshShader = halves;
+    CHECK(!driver->createPipeline(plainDesc).valid());
+    driver->beginRenderPass(RenderPassDesc());
+    driver->bindPipeline(split);
+    driver->draw(6, 0);
+    driver->drawMesh(caps.maxMeshGroups + 1, 1, 1);
+    driver->bindPipeline(plain);
+    driver->bindVertexBuffer(0, quad, 0);
+    driver->drawMesh(1, 1, 1);
+    driver->endRenderPass();
+    driver->endFrame();
+    driver->present();
+    CHECK(messages == 4);
+    messages = 0;
+
+    driver->destroy(plain);
+    driver->destroy(vertex);
+    driver->destroy(red);
+    driver->destroy(arguments);
+    driver->destroy(split);
+    driver->destroy(fed);
+    driver->destroy(color);
+    driver->destroy(halves);
+    driver->destroy(tasked);
+    driver->destroy(green);
+}
+
 struct CellPush
 {
     float red;
@@ -1560,6 +1659,7 @@ int main(int argc, char** argv)
         checkMemoryUsage(driver);
         checkAliasing(driver, window);
         checkPipelineExtras(driver, window);
+        checkMeshShaders(driver, window, quad);
 
         if (driver->caps().compute)
         {

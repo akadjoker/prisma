@@ -141,6 +141,8 @@ public:
     {
     }
     void drawFeedback(BufferHandle, std::uint32_t, std::uint32_t, std::uint32_t) override {}
+    void drawMesh(std::uint32_t, std::uint32_t, std::uint32_t) override {}
+    void drawMeshIndirect(BufferHandle, std::uint32_t, std::uint32_t, std::uint32_t) override {}
     void endRenderPass() override {}
     void beginComputePass() override {}
     void bindStorageBuffer(std::uint32_t, BufferHandle, std::uint32_t, std::uint32_t) override {}

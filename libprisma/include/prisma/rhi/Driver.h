@@ -208,6 +208,11 @@ public:
     virtual void drawIndexedIndirectCount(BufferHandle arguments, std::uint32_t offset,
             BufferHandle count, std::uint32_t countOffset, std::uint32_t maxDrawCount,
             std::uint32_t stride = 0) = 0;
+    // With a mesh pipeline bound: x * y * z task groups, or mesh groups when it has no task shader.
+    virtual void drawMesh(std::uint32_t x, std::uint32_t y, std::uint32_t z) = 0;
+    // drawCount DispatchIndirectCommand records, stride apart, each one drawMesh.
+    virtual void drawMeshIndirect(BufferHandle arguments, std::uint32_t offset,
+            std::uint32_t drawCount, std::uint32_t stride = 0) = 0;
     virtual void endRenderPass() = 0;
     // Outside any pass: runs the bound feedback pipeline over vertexCount points without
     // rasterizing and captures its feedback varyings, interleaved, into output.
