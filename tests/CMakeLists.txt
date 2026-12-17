@@ -22,7 +22,7 @@ if(PRISMA_OPENGL AND TARGET platform AND PRISMA_SHADER_TOOLS)
     shaders/unit_zero.frag shaders/uint_check.frag shaders/push.vert shaders/push.frag
     shaders/push.comp shaders/spec.vert shaders/spec.frag shaders/spec.comp
     shaders/chain.comp shaders/bindless.frag shaders/address.comp shaders/dual.frag
-    shaders/halves.mesh shaders/tasked.mesh shaders/green.task shaders/mesh_color.frag shaders/ray.frag)
+    shaders/halves.mesh shaders/tasked.mesh shaders/green.task shaders/mesh_color.frag shaders/ray.frag shaders/ray.comp)
   find_library(PRISMA_EGL EGL)
   if(NOT PRISMA_EGL)
     message(FATAL_ERROR "prisma tests: libEGL is needed to run the GPU tests without a window")

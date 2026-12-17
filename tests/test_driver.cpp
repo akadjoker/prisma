@@ -39,6 +39,7 @@
 #include "push.comp.h"
 #include "push.frag.h"
 #include "push.vert.h"
+#include "ray.comp.h"
 #include "ray.frag.h"
 #include "red.frag.h"
 #include "scaled.frag.h"
@@ -1055,6 +1056,102 @@ void checkMeshShaders(Driver* driver, PlatformWindow* window, BufferHandle quad)
     driver->destroy(green);
 }
 
+// Eight rays along +z at x = -0.875 .. 0.875: the indexed quad over x < 0 at z = 0 (id 51,
+// mask 1) and a quad over x > 0 without an index buffer, moved to z = 0.5 (id 7, mask 2).
+void checkRayCompute(Driver* driver, PlatformWindow* window, AccelerationStructureHandle left,
+        AccelerationStructureHandle top)
+{
+    messages = 0;
+    const float right[] = { 0.0f, -1.0f, 0.0f, 1.0f, -1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, -1.0f,
+        0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f };
+    BufferDesc vertexDesc;
+    vertexDesc.usage = BufferUsage::Storage;
+    vertexDesc.size = sizeof(right);
+    vertexDesc.data = right;
+    const BufferHandle vertices = driver->createBuffer(vertexDesc);
+    RayGeometry geometry;
+    geometry.vertexBuffer = vertices;
+    geometry.vertexCount = 6;
+    AccelerationStructureDesc bottomDesc;
+    bottomDesc.geometries = &geometry;
+    bottomDesc.geometryCount = 1;
+    const AccelerationStructureHandle second = driver->createAccelerationStructure(bottomDesc);
+
+    const ShaderHandle shader = makeShader(driver, ray_comp);
+    ComputePipelineDesc desc;
+    desc.shader = shader;
+    desc.storageBufferCount = 1;
+    desc.storageBuffers[0].name = "Results";
+    desc.storageBuffers[0].slot = 0;
+    const PipelineHandle pipeline = driver->createComputePipeline(desc);
+    BufferHandle results[3];
+    BufferDesc resultsDesc;
+    resultsDesc.usage = BufferUsage::Storage;
+    resultsDesc.size = sizeof(std::uint32_t) * 16;
+    for (BufferHandle& each: results) each = driver->createBuffer(resultsDesc);
+    CHECK(second.valid() && pipeline.valid() && results[2].valid());
+
+    RayInstance instances[2];
+    instances[0].bottom = left;
+    instances[0].id = 51;
+    instances[0].mask = 0x01;
+    instances[1].bottom = second;
+    instances[1].id = 7;
+    instances[1].mask = 0x02;
+    instances[1].transform[11] = 0.5f;
+    const std::uint32_t masks[3] = { 0xFF, 0x02, 0xFF };
+    pump(window);
+    driver->beginFrame();
+    for (int run = 0; run < 3; ++run)
+    {
+        if (run != 1) driver->buildTopLevel(top, instances, run == 0 ? 2 : 0);
+        driver->setPushConstants(0, &masks[run], sizeof(masks[run]));
+        driver->beginComputePass();
+        driver->bindPipeline(pipeline);
+        driver->bindAccelerationStructure(0, top);
+        driver->bindStorageBuffer(0, results[run], 0, sizeof(std::uint32_t) * 16);
+        driver->dispatch(1, 1, 1);
+        driver->endComputePass();
+    }
+    driver->endFrame();
+    driver->present();
+    CHECK(messages == 0);
+    if (messages) printf("unexpected: %s\n", lastMessage);
+    messages = 0;
+
+    const std::uint32_t miss = 0xFFFFFFFFu;
+    bool expected = true;
+    for (int run = 0; run < 3; ++run)
+    {
+        std::uint32_t values[16] = {};
+        CHECK(driver->readBuffer(results[run], 0, sizeof(values), values));
+        for (int i = 0; i < 8; ++i)
+        {
+            const bool leftSide = i < 4;
+            std::uint32_t id = leftSide ? 51 : 7;
+            std::uint32_t distance = leftSide ? 1000 : 1500;
+            if ((run == 1 && leftSide) || run == 2)
+            {
+                id = miss;
+                distance = 0;
+            }
+            if (values[i] != id || values[8 + i] != distance)
+            {
+                printf("ray compute: run %d ray %d gave id %u t %u, wanted %u t %u\n", run, i,
+                        values[i], values[8 + i], id, distance);
+                expected = false;
+            }
+        }
+    }
+    CHECK(expected);
+
+    for (BufferHandle each: results) driver->destroy(each);
+    driver->destroy(pipeline);
+    driver->destroy(shader);
+    driver->destroy(second);
+    driver->destroy(vertices);
+}
+
 void checkRayQueries(Driver* driver, PlatformWindow* window)
 {
     messages = 0;
@@ -1149,6 +1246,8 @@ void checkRayQueries(Driver* driver, PlatformWindow* window)
     CHECK(!driver->createAccelerationStructure(bottomDesc).valid());
     CHECK(messages == 4);
     messages = 0;
+
+    checkRayCompute(driver, window, bottom, top);
 
     driver->destroy(pipeline);
     driver->destroy(quad);
