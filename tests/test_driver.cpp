@@ -44,6 +44,7 @@
 #include "spec.frag.h"
 #include "spec.comp.h"
 #include "bindless.frag.h"
+#include "address.comp.h"
 #include "chain.comp.h"
 #include "vertices.comp.h"
 #include "volume.frag.h"
@@ -594,6 +595,74 @@ void checkBindless(Driver* driver, PlatformWindow* window, BufferHandle quad,
     driver->destroy(sampler);
 }
 
+void dispatchAddresses(Driver* driver, std::uint64_t source, std::uint64_t target,
+        std::uint32_t add)
+{
+    const std::uint32_t push[5] = { static_cast<std::uint32_t>(source),
+        static_cast<std::uint32_t>(source >> 32), static_cast<std::uint32_t>(target),
+        static_cast<std::uint32_t>(target >> 32), add };
+    driver->setPushConstants(0, push, sizeof(push));
+    driver->dispatch(1, 1, 1);
+}
+
+void checkBufferAddresses(Driver* driver, PlatformWindow* window)
+{
+    CHECK(driver->bufferAddress(BufferHandle()) == 0);
+    messages = 0;
+    const ShaderHandle shader = makeShader(driver, address_comp);
+    if (!driver->caps().bufferAddress)
+    {
+        CHECK(!shader.valid() && messages == 1);
+        messages = 0;
+        return;
+    }
+    CHECK(shader.valid());
+    ComputePipelineDesc desc;
+    desc.shader = shader;
+    const PipelineHandle pipeline = driver->createComputePipeline(desc);
+    CHECK(pipeline.valid());
+
+    std::uint32_t values[64];
+    for (std::uint32_t i = 0; i < 64; ++i) values[i] = i;
+    BufferDesc bufferDesc;
+    bufferDesc.usage = BufferUsage::Storage;
+    bufferDesc.size = sizeof(values);
+    bufferDesc.data = values;
+    const BufferHandle first = driver->createBuffer(bufferDesc);
+    bufferDesc.data = nullptr;
+    const BufferHandle second = driver->createBuffer(bufferDesc);
+    const std::uint64_t firstAddress = driver->bufferAddress(first);
+    const std::uint64_t secondAddress = driver->bufferAddress(second);
+    CHECK(firstAddress != 0 && secondAddress != 0 && firstAddress != secondAddress);
+
+    pump(window);
+    driver->beginFrame();
+    driver->beginComputePass();
+    driver->bindPipeline(pipeline);
+    dispatchAddresses(driver, firstAddress, secondAddress, 100);
+    dispatchAddresses(driver, secondAddress, firstAddress, 1000);
+    dispatchAddresses(driver, firstAddress, secondAddress, 10000);
+    driver->endComputePass();
+    driver->endFrame();
+    driver->present();
+
+    std::uint32_t firstValues[64] = {};
+    std::uint32_t secondValues[64] = {};
+    CHECK(driver->readBuffer(first, 0, sizeof(firstValues), firstValues));
+    CHECK(driver->readBuffer(second, 0, sizeof(secondValues), secondValues));
+    bool same = true;
+    for (std::uint32_t i = 0; i < 64; ++i)
+        same = same && firstValues[i] == i + 1100 && secondValues[i] == i + 11100;
+    CHECK(same);
+    CHECK(messages == 0);
+    if (messages) printf("unexpected: %s\n", lastMessage);
+    messages = 0;
+    driver->destroy(first);
+    driver->destroy(second);
+    driver->destroy(pipeline);
+    driver->destroy(shader);
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1006,6 +1075,7 @@ int main(int argc, char** argv)
         }
 
         checkBindless(driver, window, quad, quadIndices);
+        if (driver->caps().compute) checkBufferAddresses(driver, window);
 
         if (driver->caps().compute)
         {

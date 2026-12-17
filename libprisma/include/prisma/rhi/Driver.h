@@ -61,6 +61,15 @@ public:
         (void) handle;
         return 0;
     }
+    // The GPU address of the buffer's contents that the commands recorded next will see
+    // (Caps::bufferAddress), 0 without the cap. Dynamic and Stream buffers move to another
+    // address when updated or mapped, so take it again after each update. Inside a compute pass,
+    // a dispatch whose shader uses addresses waits for every earlier dispatch of the pass.
+    virtual std::uint64_t bufferAddress(BufferHandle handle) const
+    {
+        (void) handle;
+        return 0;
+    }
     virtual void generateMipmaps(TextureHandle handle) = 0;
     virtual void copyTexture(const TextureCopy& copy) = 0;
     virtual void copyBuffer(BufferHandle source, std::uint32_t sourceOffset,

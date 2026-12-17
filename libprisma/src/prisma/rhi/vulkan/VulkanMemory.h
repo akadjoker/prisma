@@ -31,7 +31,7 @@ enum class VulkanMemoryKind : std::uint8_t
 class VulkanMemory
 {
 public:
-    void init(VkPhysicalDevice physicalDevice, VkDevice device);
+    void init(VkPhysicalDevice physicalDevice, VkDevice device, bool deviceAddress = false);
     void shutdown();
 
     bool allocate(const VkMemoryRequirements& requirements, VkMemoryPropertyFlags wanted,
@@ -73,6 +73,7 @@ private:
     ct::Vector<Block> blocks_;
     FreeRanges ranges_;
     std::uint32_t nextId_ = 1;
+    bool deviceAddress_ = false;
 };
 
 } // namespace prisma

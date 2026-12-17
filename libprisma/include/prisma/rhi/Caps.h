@@ -40,6 +40,9 @@ struct Caps
     bool bindless = false;
     std::uint32_t maxBindlessTextures = 0;
     std::uint32_t maxBindlessSamplers = 0;
+    // Shaders may read and write buffers through Driver::bufferAddress
+    // (GL_EXT_buffer_reference). Vulkan only.
+    bool bufferAddress = false;
     std::uint32_t maxTextureSize = 0;
     std::uint32_t maxCubeTextureSize = 0;
     std::uint32_t max3DTextureSize = 0;

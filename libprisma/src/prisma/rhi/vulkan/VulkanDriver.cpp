@@ -56,6 +56,7 @@ struct BufferVersion
     VulkanAllocation allocation;
     void* mapped = nullptr;
     std::uint64_t lastUsedFrame = kNeverUsed;
+    VkDeviceAddress address = 0;
 };
 
 struct VulkanBuffer
@@ -93,6 +94,7 @@ struct VulkanShader
     std::uint32_t boolCount = 0;
     std::uint32_t boolIds[ShaderDesc::kMaxBindings] = {};
     bool bindless = false;
+    bool addresses = false;
 };
 
 struct VulkanSpecialization
@@ -150,6 +152,7 @@ struct VulkanPipeline
     std::uint32_t pushSize = 0;
     VkShaderStageFlags pushStages = 0;
     bool bindless = false;
+    bool addresses = false;
 };
 
 struct ReadSource
@@ -219,6 +222,25 @@ struct ComputeAccess
         return object == other.object && mip == other.mip;
     }
 };
+
+const std::uint64_t kAnyBuffer = 1;
+const ComputeAccess kAnyAccess = { kAnyBuffer, ~0u };
+const std::uint32_t kCapabilityPhysicalStorageBufferAddresses = 5347;
+
+bool usesCapability(const std::uint32_t* words, std::uint32_t count, std::uint32_t capability)
+{
+    const std::uint32_t kOpCapability = 17;
+    for (std::uint32_t i = 5; i < count;)
+    {
+        const std::uint32_t length = words[i] >> 16;
+        const std::uint32_t opcode = words[i] & 0xFFFFu;
+        if (length == 0) return false;
+        if (opcode == kOpCapability && i + 1 < count && words[i + 1] == capability) return true;
+        if (opcode != kOpCapability && opcode != 11 && opcode != 10 && opcode != 14) return false;
+        i += length;
+    }
+    return false;
+}
 
 struct UniformBinding
 {
@@ -997,6 +1019,7 @@ public:
                 break;
         }
         buffer.vkUsage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        if (caps_.bufferAddress) buffer.vkUsage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
         const bool visible = desc.update != BufferUpdate::Static;
         if (!createVersion(buffer, desc.debugName, visible)) return BufferHandle();
         buffer.gpuWritten = !visible;
@@ -1095,6 +1118,7 @@ public:
         if (created)
         {
             pipeline.bindless = shader->bindless;
+            pipeline.addresses = shader->addresses;
             const VkDescriptorSetLayout setLayouts[5] = { pipeline.setLayout,
                 pipeline.textureSetLayout, pipeline.storageSetLayout, pipeline.imageSetLayout,
                 bindlessLayout_ };
@@ -1336,6 +1360,13 @@ public:
             if (desc.bindings[i].kind == BindingKind::StorageBuffer && desc.bindings[i].readOnly &&
                     desc.bindings[i].slot < 32)
                 shader.storageReadOnly |= 1u << desc.bindings[i].slot;
+        }
+        shader.addresses = usesCapability(static_cast<const std::uint32_t*>(desc.spirv),
+                desc.spirvSize / 4, kCapabilityPhysicalStorageBufferAddresses);
+        if (shader.addresses && !caps_.bufferAddress)
+        {
+            log("createShader: the shader uses buffer addresses, which need Caps::bufferAddress");
+            return ShaderHandle();
         }
         VkShaderModuleCreateInfo info = {};
         info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
@@ -1687,7 +1718,10 @@ public:
         }
 
         for (std::uint32_t i = 0; i < 5; ++i)
+        {
             if (stageShaders[i] && stageShaders[i]->bindless) pipeline.bindless = true;
+            if (stageShaders[i] && stageShaders[i]->addresses) pipeline.addresses = true;
+        }
         VkDescriptorSetLayout emptyLayout = VK_NULL_HANDLE;
         if (pipeline.bindless &&
                 !createSlotLayout(nullptr, 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, graphicsStages(),
@@ -3756,6 +3790,13 @@ private:
             return false;
         }
         version.mapped = visible ? version.allocation.mapped : nullptr;
+        if (buffer.vkUsage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)
+        {
+            VkBufferDeviceAddressInfo address = {};
+            address.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+            address.buffer = version.buffer;
+            version.address = vkGetBufferDeviceAddress(device_, &address);
+        }
         setName(VK_OBJECT_TYPE_BUFFER, (std::uint64_t) version.buffer, name);
         buffer.versions.push_back(version);
         ++buffer.versionCount;
@@ -4431,6 +4472,7 @@ private:
         for (std::uint32_t i = 0; i < pipeline->storageCount; ++i)
             if (!(pipeline->storageReadOnly & (1u << pipeline->storageSlots[i])))
                 storageUsedInPass_ = true;
+        if (pipeline->addresses) storageUsedInPass_ = true;
         if (storageDirty_ && pipeline->storageCount > 0)
         {
             if (!bindStorageBuffers(*pipeline, commands)) return nullptr;
@@ -4702,7 +4744,7 @@ private:
     void trackDispatch(const VulkanPipeline& pipeline, VkCommandBuffer commands, VkBuffer arguments)
     {
         const std::uint32_t kMaxAccesses =
-                PipelineDesc::kMaxStorageBuffers + ComputePipelineDesc::kMaxStorageTextures + 1;
+                PipelineDesc::kMaxStorageBuffers + ComputePipelineDesc::kMaxStorageTextures + 2;
         ComputeAccess accesses[kMaxAccesses];
         bool writes[kMaxAccesses];
         std::uint32_t count = 0;
@@ -4732,7 +4774,14 @@ private:
             accesses[count].mip = ~0u;
             writes[count++] = false;
         }
-        bool hazard = false;
+        if (pipeline.addresses)
+        {
+            accesses[count].object = kAnyBuffer;
+            accesses[count].mip = ~0u;
+            writes[count++] = true;
+        }
+        bool hazard = listed(computeWrites_, kAnyAccess) ||
+                      (pipeline.addresses && (!computeWrites_.empty() || !computeReads_.empty()));
         for (std::uint32_t i = 0; i < count && !hazard; ++i)
             hazard = listed(computeWrites_, accesses[i]) ||
                      (writes[i] && listed(computeReads_, accesses[i]));
@@ -5149,6 +5198,7 @@ private:
                 caps_.uniformBufferOffsetAlignment = static_cast<std::uint32_t>(
                         properties.limits.minUniformBufferOffsetAlignment);
                 pickBindless(devices[d], properties, features12);
+                caps_.bufferAddress = features12.bufferDeviceAddress;
             }
         }
         if (bestScore < 0)
@@ -5216,6 +5266,7 @@ private:
         VkPhysicalDeviceVulkan12Features features12 = {};
         features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
         features12.hostQueryReset = caps_.occlusionQueries;
+        features12.bufferDeviceAddress = caps_.bufferAddress;
         if (caps_.bindless)
         {
             features12.runtimeDescriptorArray = VK_TRUE;
@@ -5256,7 +5307,7 @@ private:
             return false;
         }
         vkGetDeviceQueue(device_, queueFamily_, 0, &queue_);
-        memory_.init(physicalDevice_, device_);
+        memory_.init(physicalDevice_, device_, caps_.bufferAddress);
         VkFormatProperties depthProperties;
         vkGetPhysicalDeviceFormatProperties(physicalDevice_, VK_FORMAT_D24_UNORM_S8_UINT,
                 &depthProperties);
@@ -5440,6 +5491,12 @@ private:
                 binding == 0 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLER;
         write.pImageInfo = image;
         vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+    }
+
+    std::uint64_t bufferAddress(BufferHandle handle) const override
+    {
+        const VulkanBuffer* buffer = buffers_.get(handleCast<BufferSlot>(handle));
+        return buffer ? buffer->versions[buffer->current].address : 0;
     }
 
     std::uint32_t bindlessIndex(TextureHandle handle) const override

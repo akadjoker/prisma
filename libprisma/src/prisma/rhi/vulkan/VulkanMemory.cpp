@@ -11,9 +11,10 @@ const VkDeviceSize kSmallestBlock = 4u * 1024u * 1024u;
 
 } // namespace
 
-void VulkanMemory::init(VkPhysicalDevice physicalDevice, VkDevice device)
+void VulkanMemory::init(VkPhysicalDevice physicalDevice, VkDevice device, bool deviceAddress)
 {
     device_ = device;
+    deviceAddress_ = deviceAddress;
     vkGetPhysicalDeviceMemoryProperties(physicalDevice, &properties_);
 }
 
@@ -52,6 +53,10 @@ bool VulkanMemory::createBlock(VkDeviceSize size, std::uint32_t type, VulkanMemo
     info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     info.allocationSize = size;
     info.memoryTypeIndex = type;
+    VkMemoryAllocateFlagsInfo flags = {};
+    flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+    flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    if (deviceAddress_ && kind == VulkanMemoryKind::Buffer) info.pNext = &flags;
     if (vkAllocateMemory(device_, &info, nullptr, &block->memory) != VK_SUCCESS) return false;
 
     const bool visible = (properties_.memoryTypes[type].propertyFlags &
