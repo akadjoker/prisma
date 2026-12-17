@@ -2645,6 +2645,44 @@ int main(int argc, char** argv)
             float generated[12] = {};
             CHECK(driver->readBuffer(gpuVertices, 0, sizeof(generated), generated));
             CHECK(generated[0] == -1.0f && generated[1] == -1.0f && generated[3] == 1.0f);
+
+            {
+                const float blue[8] = { 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+                const float red[8] = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+                BufferDesc rotatingDesc;
+                rotatingDesc.usage = BufferUsage::Uniform;
+                rotatingDesc.size = sizeof(blue);
+                rotatingDesc.data = blue;
+                rotatingDesc.update = BufferUpdate::Stream;
+                const BufferHandle rotating = driver->createBuffer(rotatingDesc);
+                TextureDesc rotatedDesc;
+                rotatedDesc.width = 8;
+                rotatedDesc.height = 8;
+                rotatedDesc.usage = kTextureSampled | kTextureStorage;
+                const TextureHandle rotated = driver->createTexture(rotatedDesc);
+                CHECK(rotating.valid() && rotated.valid());
+                messages = 0;
+                driver->beginComputePass();
+                driver->bindPipeline(fillPipeline);
+                driver->bindUniformBuffer(2, rotating, 0, sizeof(blue));
+                driver->bindStorageTexture(0, rotated, 0, StorageAccess::Write);
+                driver->dispatch(1, 1, 1);
+                driver->updateBuffer(rotating, 0, red, sizeof(red));
+                driver->dispatch(1, 1, 1);
+                driver->endComputePass();
+                unsigned char texel[4] = {};
+                RenderTarget rotatedTarget;
+                rotatedTarget.texture = rotated;
+                Rect texelRect;
+                texelRect.width = 1;
+                texelRect.height = 1;
+                CHECK(driver->readPixels(rotatedTarget, texelRect, texel));
+                CHECK(texel[0] == 255 && texel[2] == 0);
+                CHECK(messages == 0);
+                if (messages) printf("unexpected: %s\n", lastMessage);
+                driver->destroy(rotated);
+                driver->destroy(rotating);
+            }
             CHECK(generated[4] == 3.0f && generated[5] == -1.0f);
             CHECK(generated[8] == -1.0f && generated[9] == 3.0f);
             DrawIndirectCommand generatedArguments;

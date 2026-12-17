@@ -985,6 +985,10 @@ public:
                 memcpy(buffer->versions[next].mapped, buffer->shadow.data(), buffer->written);
                 buffer->versions[next].lastUsedFrame = kNeverUsed;
                 buffer->current = next;
+                vertexDirty_ = true;
+                indexDirty_ = true;
+                uniformDirty_ = true;
+                storageDirty_ = true;
                 return;
             }
         }

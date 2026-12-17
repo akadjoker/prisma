@@ -1984,6 +1984,7 @@ public:
             return;
         }
         state_.bindUniformBufferRange(slot, buffer->id, offset, size);
+        uniformBindings_[slot] = { handle, offset, size };
     }
 
     void bindTexture(std::uint32_t slot, TextureHandle textureHandle,
@@ -2203,6 +2204,7 @@ public:
             return;
         }
         glBindBufferRange(GL_SHADER_STORAGE_BUFFER, slot, buffer->id, offset, size);
+        storageBindings_[slot] = { handle, offset, size };
         if (passActive_) storageUsedInPass_ = true;
     }
 
@@ -3056,6 +3058,28 @@ private:
         buffer->current = next;
         buffer->id = buffer->versions[next];
         buffer->updatedFrame = frameNumber_;
+        rebindRotated(buffer);
+    }
+
+    void rebindRotated(const GLBuffer* buffer)
+    {
+        for (std::uint32_t slot = 0; slot < GLState::kMaxUniformSlots; ++slot)
+        {
+            const RangeBinding& binding = uniformBindings_[slot];
+            if (binding.buffer.valid() &&
+                    buffers_.get(handleCast<BufferSlot>(binding.buffer)) == buffer)
+                state_.bindUniformBufferRange(slot, buffer->id, binding.offset, binding.size);
+        }
+        for (std::uint32_t slot = 0; slot < PipelineDesc::kMaxStorageBuffers; ++slot)
+        {
+            const RangeBinding& binding = storageBindings_[slot];
+            if (binding.buffer.valid() &&
+                    buffers_.get(handleCast<BufferSlot>(binding.buffer)) == buffer)
+                glBindBufferRange(GL_SHADER_STORAGE_BUFFER, slot, buffer->id, binding.offset,
+                        binding.size);
+        }
+        vertexDirty_ = true;
+        indexDirty_ = true;
     }
 
 #ifndef PRISMA_GLES
@@ -3387,6 +3411,15 @@ private:
     BufferHandle indexBuffer_;
     bool vertexDirty_ = true;
     bool indexDirty_ = true;
+
+    struct RangeBinding
+    {
+        BufferHandle buffer;
+        std::uint32_t offset = 0;
+        std::uint32_t size = 0;
+    };
+    RangeBinding uniformBindings_[GLState::kMaxUniformSlots];
+    RangeBinding storageBindings_[PipelineDesc::kMaxStorageBuffers];
 };
 
 } // namespace
