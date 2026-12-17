@@ -2413,6 +2413,25 @@ public:
         samplers_.erase(slot);
     }
 
+    AccelerationStructureHandle createAccelerationStructure(
+            const AccelerationStructureDesc&) override
+    {
+        log("createAccelerationStructure: ray queries need Caps::rayQuery");
+        return AccelerationStructureHandle();
+    }
+
+    void destroy(AccelerationStructureHandle) override {}
+
+    void buildTopLevel(AccelerationStructureHandle, const RayInstance*, std::uint32_t) override
+    {
+        log("buildTopLevel: ray queries need Caps::rayQuery");
+    }
+
+    void bindAccelerationStructure(std::uint32_t, AccelerationStructureHandle) override
+    {
+        log("bindAccelerationStructure: ray queries need Caps::rayQuery");
+    }
+
     QueryHandle createQuery(QueryType type) override
     {
         if (type == QueryType::Time && !caps_.timerQueries) return QueryHandle();
@@ -3834,6 +3853,7 @@ private:
                 case BindingKind::SpecUInt:
                 case BindingKind::SpecBool:
                 case BindingKind::Bindless:
+                case BindingKind::AccelerationStructure:
                     break;
                 case BindingKind::PushFloat:
                 case BindingKind::PushInt:

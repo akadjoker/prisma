@@ -98,6 +98,17 @@ public:
     virtual QueryHandle createQuery(QueryType type) = 0;
     virtual void destroy(QueryHandle handle) = 0;
 
+    // Caps::rayQuery; outside render passes and on the frame's own list.
+    virtual AccelerationStructureHandle createAccelerationStructure(
+            const AccelerationStructureDesc& desc) = 0;
+    virtual void destroy(AccelerationStructureHandle handle) = 0;
+    // Rebuilds a top level from count instances; commands recorded after it see the new one.
+    virtual void buildTopLevel(AccelerationStructureHandle top, const RayInstance* instances,
+            std::uint32_t count) = 0;
+    // `layout(set = 5, binding = slot) uniform accelerationStructureEXT`, for draws and
+    // dispatches; slot below kMaxAccelerationStructures.
+    virtual void bindAccelerationStructure(std::uint32_t slot, AccelerationStructureHandle top) = 0;
+
     virtual SwapchainHandle createSwapchain(const SwapchainDesc& desc) = 0;
     virtual void destroy(SwapchainHandle handle) = 0;
 

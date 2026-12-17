@@ -39,6 +39,7 @@
 #include "push.comp.h"
 #include "push.frag.h"
 #include "push.vert.h"
+#include "ray.frag.h"
 #include "red.frag.h"
 #include "scaled.frag.h"
 #include "shadow.frag.h"
@@ -1054,6 +1055,111 @@ void checkMeshShaders(Driver* driver, PlatformWindow* window, BufferHandle quad)
     driver->destroy(green);
 }
 
+void checkRayQueries(Driver* driver, PlatformWindow* window)
+{
+    messages = 0;
+    const Caps& caps = driver->caps();
+    printf("ray queries %d\n", caps.rayQuery);
+    const ShaderHandle fragment = makeShader(driver, ray_frag);
+    AccelerationStructureDesc topDesc;
+    topDesc.top = true;
+    topDesc.maxInstances = 4;
+    const AccelerationStructureHandle refused = driver->createAccelerationStructure(topDesc);
+    if (!caps.rayQuery)
+    {
+        CHECK(!fragment.valid() && !refused.valid());
+        CHECK(messages == 2);
+        messages = 0;
+        return;
+    }
+    driver->destroy(refused);
+
+    const float corners[] = { -1.0f, -1.0f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f, 1.0f, 0.0f, -1.0f, 1.0f,
+        0.0f };
+    const std::uint16_t order[] = { 0, 1, 2, 0, 2, 3 };
+    BufferDesc vertexDesc;
+    vertexDesc.size = sizeof(corners);
+    vertexDesc.data = corners;
+    const BufferHandle vertices = driver->createBuffer(vertexDesc);
+    BufferDesc indexDesc;
+    indexDesc.usage = BufferUsage::Index;
+    indexDesc.indexFormat = IndexFormat::UInt16;
+    indexDesc.size = sizeof(order);
+    indexDesc.data = order;
+    const BufferHandle indices = driver->createBuffer(indexDesc);
+    RayGeometry geometry;
+    geometry.vertexBuffer = vertices;
+    geometry.vertexCount = 4;
+    geometry.indexBuffer = indices;
+    geometry.indexCount = 6;
+    AccelerationStructureDesc bottomDesc;
+    bottomDesc.geometries = &geometry;
+    bottomDesc.geometryCount = 1;
+    const AccelerationStructureHandle bottom = driver->createAccelerationStructure(bottomDesc);
+    const AccelerationStructureHandle top = driver->createAccelerationStructure(topDesc);
+    CHECK(bottom.valid() && top.valid());
+
+    const ShaderHandle vertex = makeShader(driver, plain_vert);
+    PipelineDesc desc;
+    desc.vertexShader = vertex;
+    desc.fragmentShader = fragment;
+    desc.vertexBuffers[0].stride = sizeof(float) * 2;
+    desc.vertexBufferCount = 1;
+    desc.attributeCount = 1;
+    desc.attributes[0].format = VertexFormat::Float2;
+    const PipelineHandle pipeline = driver->createPipeline(desc);
+    const float screen[] = { -1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, -1.0f,
+        1.0f };
+    BufferDesc screenDesc;
+    screenDesc.size = sizeof(screen);
+    screenDesc.data = screen;
+    const BufferHandle quad = driver->createBuffer(screenDesc);
+    CHECK(pipeline.valid() && quad.valid());
+
+    RayInstance instance;
+    instance.bottom = bottom;
+    instance.id = 51;
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        pump(window);
+        driver->beginFrame();
+        instance.transform[3] = pass == 0 ? 0.0f : 1.0f;
+        driver->buildTopLevel(top, &instance, 1);
+        driver->beginRenderPass(RenderPassDesc());
+        driver->bindPipeline(pipeline);
+        driver->bindAccelerationStructure(1, top);
+        driver->bindVertexBuffer(0, quad, 0);
+        driver->draw(6, 0);
+        driver->endRenderPass();
+        CHECK(pixelIs(80, 120, pass == 0 ? 51 : 0, pass == 0 ? 255 : 0, 0));
+        CHECK(pixelIs(240, 120, pass == 1 ? 51 : 0, pass == 1 ? 255 : 0, 0));
+        driver->endFrame();
+        driver->present();
+    }
+    CHECK(messages == 0);
+    if (messages) printf("unexpected: %s\n", lastMessage);
+    messages = 0;
+
+    driver->buildTopLevel(bottom, &instance, 1);
+    driver->bindAccelerationStructure(0, bottom);
+    RayInstance twice[5];
+    for (RayInstance& each: twice) each.bottom = bottom;
+    driver->buildTopLevel(top, twice, 5);
+    geometry.indexCount = 5;
+    CHECK(!driver->createAccelerationStructure(bottomDesc).valid());
+    CHECK(messages == 4);
+    messages = 0;
+
+    driver->destroy(pipeline);
+    driver->destroy(quad);
+    driver->destroy(vertex);
+    driver->destroy(fragment);
+    driver->destroy(top);
+    driver->destroy(bottom);
+    driver->destroy(vertices);
+    driver->destroy(indices);
+}
+
 struct CellPush
 {
     float red;
@@ -1662,6 +1768,7 @@ int main(int argc, char** argv)
         checkAliasing(driver, window);
         checkPipelineExtras(driver, window);
         checkMeshShaders(driver, window, quad);
+        checkRayQueries(driver, window);
 
         if (driver->caps().compute)
         {

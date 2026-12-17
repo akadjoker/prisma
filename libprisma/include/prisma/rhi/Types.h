@@ -105,6 +105,7 @@ struct SamplerTag;
 struct QueryTag;
 struct ReadbackTag;
 struct SwapchainTag;
+struct AccelerationStructureTag;
 
 using BufferHandle = ct::Handle32<BufferTag>;
 using ShaderHandle = ct::Handle32<ShaderTag>;
@@ -114,6 +115,7 @@ using SamplerHandle = ct::Handle32<SamplerTag>;
 using QueryHandle = ct::Handle32<QueryTag>;
 using ReadbackHandle = ct::Handle32<ReadbackTag>;
 using SwapchainHandle = ct::Handle32<SwapchainTag>;
+using AccelerationStructureHandle = ct::Handle32<AccelerationStructureTag>;
 
 enum class Queue : std::uint8_t
 {
@@ -375,12 +377,14 @@ enum class BindingKind : std::uint8_t
     SpecInt,
     SpecUInt,
     SpecBool,
-    Bindless
+    Bindless,
+    AccelerationStructure
 };
 
 const std::uint32_t kBindlessSet = 4;
 
 const std::uint32_t kMaxPushConstantSize = 128;
+const std::uint32_t kMaxAccelerationStructures = 4;
 const std::uint32_t kMaxSpecializationConstants = 16;
 
 struct ShaderBinding
@@ -616,6 +620,44 @@ struct SpecializationConstant
         std::int32_t i;
         float f;
     };
+};
+
+// Triangles of a bottom-level acceleration structure (Caps::rayQuery): float3 positions, and
+// a triangle list from the index buffer, or from the vertices in order without one.
+struct RayGeometry
+{
+    BufferHandle vertexBuffer;
+    std::uint32_t vertexOffset = 0;
+    std::uint32_t vertexStride = 12;
+    std::uint32_t vertexCount = 0;
+    BufferHandle indexBuffer;
+    std::uint32_t indexOffset = 0;
+    std::uint32_t indexCount = 0;
+    bool opaque = true;
+};
+
+// One placement of a bottom-level structure in a top-level one.
+struct RayInstance
+{
+    // Rows of a 3x4 matrix from object to world space.
+    float transform[12] = { 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f,
+        0.0f };
+    // 24 bits, read in shaders as the instance custom index.
+    std::uint32_t id = 0;
+    std::uint8_t mask = 0xFF;
+    bool cullDisable = false;
+    AccelerationStructureHandle bottom;
+};
+
+struct AccelerationStructureDesc
+{
+    // A bottom level is built from its geometries when created; a top level holds up to
+    // maxInstances and is built by Driver::buildTopLevel.
+    bool top = false;
+    const RayGeometry* geometries = nullptr;
+    std::uint32_t geometryCount = 0;
+    std::uint32_t maxInstances = 0;
+    const char* debugName = nullptr;
 };
 
 struct ComputePipelineDesc

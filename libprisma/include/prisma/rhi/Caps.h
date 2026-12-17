@@ -67,6 +67,8 @@ struct Caps
     // Task and mesh shaders; drawMesh takes at most maxMeshGroups groups in each dimension.
     bool meshShaders = false;
     std::uint32_t maxMeshGroups = 0;
+    // Acceleration structures read by ray queries in any shader stage.
+    bool rayQuery = false;
     bool asyncCompute = false;
     bool asyncTransfer = false;
     std::uint32_t maxTextureSize = 0;

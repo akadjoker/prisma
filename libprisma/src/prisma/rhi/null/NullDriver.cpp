@@ -92,6 +92,14 @@ public:
         return handleCast<QueryHandle>(queries_.insert(0));
     }
     void destroy(QueryHandle handle) override { queries_.erase(handleCast<Slot>(handle)); }
+    AccelerationStructureHandle createAccelerationStructure(
+            const AccelerationStructureDesc&) override
+    {
+        return AccelerationStructureHandle();
+    }
+    void destroy(AccelerationStructureHandle) override {}
+    void buildTopLevel(AccelerationStructureHandle, const RayInstance*, std::uint32_t) override {}
+    void bindAccelerationStructure(std::uint32_t, AccelerationStructureHandle) override {}
     SwapchainHandle createSwapchain(const SwapchainDesc&) override
     {
         return handleCast<SwapchainHandle>(swapchains_.insert(0));
