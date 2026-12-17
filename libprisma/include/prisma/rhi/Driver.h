@@ -137,6 +137,10 @@ public:
     // frame, to decide what to stream in or drop.
     virtual MemoryUsage memoryUsage() const { return MemoryUsage(); }
 
+    // The colour space of every window, fixed when the driver is created; what the fragment
+    // shaders that draw to a window must write.
+    virtual ColorSpace windowColorSpace() const { return ColorSpace::SRGB; }
+
     // Command lists (Caps::commandLists). Inside a frame, on the thread that called beginFrame:
     // reserves the next place in the order the frame's commands reach the GPU, after everything
     // recorded so far; what that thread records later without a list goes after it. A Compute

@@ -59,6 +59,16 @@ struct BlobCache
             std::size_t valueSize) = nullptr;
 };
 
+// How the window's pixels are read by the display. SRGB: 8 bits, sRGB-encoded values (the
+// default). HDR10: 10 bits, colours in BT.2020 encoded with the PQ curve (ST 2084). HDRLinear:
+// 16-bit float, linear scRGB, 1.0 = 80 nits, values past 1.0 and below 0.
+enum class ColorSpace : std::uint8_t
+{
+    SRGB,
+    HDR10,
+    HDRLinear
+};
+
 struct DriverDesc
 {
     DriverType type = DriverType::Null;
@@ -74,6 +84,9 @@ struct DriverDesc
     // lists run on the graphics queue: one queue, and resources owned by it alone, which
     // records a little faster.
     bool asyncQueues = false;
+    // The colour space asked for the windows; Driver::windowColorSpace says what they got
+    // (SRGB when the display or the backend has no HDR).
+    ColorSpace windowColorSpace = ColorSpace::SRGB;
     BlobCache blobCache;
 };
 

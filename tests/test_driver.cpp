@@ -406,6 +406,77 @@ void checkBlobCache(DriverDesc desc, PlatformWindow* window)
 
 // Fills layers or slices 1 and 2 of each texture from data with a padded row and a padded
 // image, in one call, and reads every texel back.
+// Vulkan without a surface draws the window into images of its own, which take the colour
+// space asked for; a real surface may not offer it (Mesa's headless surface offers sRGB only).
+void checkWindowColorSpace(DriverDesc desc, PlatformWindow* window)
+{
+    VulkanPlatform offscreen;
+    if (desc.vulkan)
+    {
+        offscreen = *desc.vulkan;
+        offscreen.createSurface = nullptr;
+        desc.vulkan = &offscreen;
+    }
+    const ColorSpace spaces[2] = { ColorSpace::HDR10, ColorSpace::HDRLinear };
+    for (ColorSpace space: spaces)
+    {
+        desc.windowColorSpace = space;
+        DriverError error = DriverError::None;
+        Driver* driver = createDriver(desc, &error);
+        CHECK(driver != nullptr);
+        if (!driver) return;
+        readDriver = driver;
+        messages = 0;
+        const bool vulkan = driver->type() == DriverType::Vulkan;
+        CHECK(driver->windowColorSpace() == (vulkan ? space : ColorSpace::SRGB));
+        const ShaderHandle vertex = makeShader(driver, spec_vert);
+        const ShaderHandle fragment = makeShader(driver, spec_frag);
+        PipelineDesc pipelineDesc;
+        pipelineDesc.vertexShader = vertex;
+        pipelineDesc.fragmentShader = fragment;
+        pipelineDesc.vertexBuffers[0].stride = sizeof(float) * 2;
+        pipelineDesc.vertexBufferCount = 1;
+        pipelineDesc.attributeCount = 1;
+        pipelineDesc.attributes[0].format = VertexFormat::Float2;
+        const PipelineHandle pipeline = driver->createPipeline(pipelineDesc);
+        const float corners[] = { -1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f,
+            -1.0f, 1.0f };
+        BufferDesc bufferDesc;
+        bufferDesc.size = sizeof(corners);
+        bufferDesc.data = corners;
+        const BufferHandle quad = driver->createBuffer(bufferDesc);
+        CHECK(pipeline.valid() && quad.valid());
+        pump(window);
+        driver->beginFrame();
+        driver->beginRenderPass(RenderPassDesc());
+        driver->bindPipeline(pipeline);
+        driver->bindVertexBuffer(0, quad, 0);
+        driver->draw(6, 0);
+        driver->endRenderPass();
+        unsigned char pixel[4] = {};
+        Rect rect;
+        rect.x = 160;
+        rect.y = 120;
+        rect.width = 1;
+        rect.height = 1;
+        const bool read = driver->readPixels(RenderTarget(), rect, pixel);
+        CHECK(read == !vulkan);
+        CHECK(messages == (vulkan ? 1 : 0));
+        if (messages != (vulkan ? 1 : 0)) printf("unexpected: %s\n", lastMessage);
+        messages = 0;
+        driver->endFrame();
+        driver->present();
+        CHECK(messages == 0);
+        if (messages) printf("unexpected: %s\n", lastMessage);
+        driver->destroy(quad);
+        driver->destroy(pipeline);
+        driver->destroy(vertex);
+        driver->destroy(fragment);
+        destroyDriver(driver);
+    }
+    messages = 0;
+}
+
 void checkPitchedUploads(Driver* driver)
 {
     const TextureType types[3] = { TextureType::Texture2DArray, TextureType::Texture3D,
@@ -5717,6 +5788,7 @@ int main(int argc, char** argv)
     }
 
     checkBlobCache(desc, window);
+    if (headlessMode) checkWindowColorSpace(desc, window);
 
     if (headlessMode)
     {

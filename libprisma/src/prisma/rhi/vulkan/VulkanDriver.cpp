@@ -1033,9 +1033,10 @@ public:
         if (instance_) vkDestroyInstance(instance_, nullptr);
     }
 
-    DriverError init(bool debug, bool asyncQueues)
+    DriverError init(bool debug, bool asyncQueues, ColorSpace colorSpace)
     {
         asyncQueues_ = asyncQueues;
+        requestedColorSpace_ = colorSpace;
         if (!createInstance(debug)) return DriverError::ContextFailed;
         mainWindow_.platform = platform_;
 
@@ -3762,7 +3763,8 @@ public:
             if (!frameReady_ || !window || !window->acquired || !window->canRead ||
                     window->images[window->imageIndex].layout == VK_IMAGE_LAYOUT_UNDEFINED)
             {
-                log("readPixels: the window can only be read during a frame, after drawing to it");
+                log("readPixels: the window can only be read during a frame, after drawing to it, "
+                    "and not when it is HDR");
                 return false;
             }
             read.image = window->images[window->imageIndex].image;
@@ -4626,6 +4628,18 @@ private:
 
     // Over the device-local heaps. With VK_EXT_memory_budget the system's numbers; without it
     // 80 % of the heap and the memory this driver holds, as VMA's vmaGetHeapBudgets does.
+    ColorSpace windowColorSpace() const override { return colorSpace_; }
+
+    // The swapchain format of an HDR colour space, as Wicked's Vulkan backend pairs them.
+    static VkSurfaceFormatKHR hdrFormat(ColorSpace space)
+    {
+        if (space == ColorSpace::HDR10)
+            return { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT };
+        if (space == ColorSpace::HDRLinear)
+            return { VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT };
+        return { VK_FORMAT_UNDEFINED, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
+    }
+
     MemoryUsage memoryUsage() const override
     {
         const VkPhysicalDeviceMemoryProperties& memory = memory_.properties();
@@ -6022,6 +6036,8 @@ private:
         }
         if (utils) extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
         debugUtils_ = utils;
+        if (hasInstanceExtension(nullptr, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME))
+            extensions.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
 
         VkApplicationInfo application = {};
         application.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
@@ -6693,8 +6709,13 @@ private:
         window_->platform.framebufferSize(window_->platform.user, &extent.width, &extent.height);
         if (extent.width == 0 || extent.height == 0) return false;
         window_->extent = extent;
-        window_->canRead = true;
-        window_->format = VK_FORMAT_R8G8B8A8_UNORM;
+        // No display: the images take the format of the colour space asked for.
+        const VkSurfaceFormatKHR wanted = hdrFormat(requestedColorSpace_);
+        window_->format =
+                wanted.format != VK_FORMAT_UNDEFINED ? wanted.format : VK_FORMAT_R8G8B8A8_UNORM;
+        colorSpace_ =
+                wanted.format != VK_FORMAT_UNDEFINED ? requestedColorSpace_ : ColorSpace::SRGB;
+        window_->canRead = colorSpace_ == ColorSpace::SRGB;
         format_ = window_->format;
 
         VkSemaphoreCreateInfo semaphore = {};
@@ -6791,20 +6812,35 @@ private:
         vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice_, window_->surface, &formatCount,
                 formats.data());
         if (formatCount == 0) return false;
-        VkSurfaceFormatKHR chosen = formats[0];
+        // The main window takes the colour space asked for when the surface has it, and every
+        // other window the main window's format and colour space.
+        const bool first = window_ == &mainWindow_ && format_ == VK_FORMAT_UNDEFINED;
+        VkSurfaceFormatKHR wanted = { format_, surfaceColorSpace_ };
+        if (first) wanted = hdrFormat(requestedColorSpace_);
+        VkSurfaceFormatKHR chosen = {};
         bool found = false;
-        for (std::uint32_t i = 0; !found && format_ != VK_FORMAT_UNDEFINED && i < formatCount; ++i)
+        for (std::uint32_t i = 0; !found && wanted.format != VK_FORMAT_UNDEFINED && i < formatCount;
+                ++i)
         {
-            found = formats[i].format == format_;
+            found = formats[i].format == wanted.format &&
+                    formats[i].colorSpace == wanted.colorSpace;
             if (found) chosen = formats[i];
         }
-        for (std::uint32_t i = 0; !found && i < formatCount; ++i)
+        for (std::uint32_t i = 0;
+                !found && (first || format_ == VK_FORMAT_UNDEFINED) && i < formatCount; ++i)
         {
-            found = formats[i].format == VK_FORMAT_B8G8R8A8_UNORM ||
-                    formats[i].format == VK_FORMAT_R8G8B8A8_UNORM;
+            found = (formats[i].format == VK_FORMAT_B8G8R8A8_UNORM ||
+                            formats[i].format == VK_FORMAT_R8G8B8A8_UNORM) &&
+                    formats[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
             if (found) chosen = formats[i];
         }
-        if (window_ != &mainWindow_ && format_ != VK_FORMAT_UNDEFINED && chosen.format != format_)
+        for (std::uint32_t i = 0;
+                !found && (first || format_ == VK_FORMAT_UNDEFINED) && i < formatCount; ++i)
+        {
+            found = formats[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+            if (found) chosen = formats[i];
+        }
+        if (!found)
         {
             log("Vulkan: the window cannot use the colour format of the main window");
             return false;
@@ -6839,8 +6875,12 @@ private:
         info.imageExtent = extent;
         info.imageArrayLayers = 1;
         info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        const bool eightBit = chosen.format == VK_FORMAT_B8G8R8A8_UNORM ||
+                              chosen.format == VK_FORMAT_R8G8B8A8_UNORM ||
+                              chosen.format == VK_FORMAT_B8G8R8A8_SRGB ||
+                              chosen.format == VK_FORMAT_R8G8B8A8_SRGB;
         window_->canRead =
-                (capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+                eightBit && (capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
         if (window_->canRead) info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
         info.preTransform =
@@ -6863,7 +6903,15 @@ private:
         window_->swapchain = created;
         window_->extent = extent;
         window_->format = chosen.format;
-        if (window_ == &mainWindow_) format_ = chosen.format;
+        if (window_ == &mainWindow_)
+        {
+            format_ = chosen.format;
+            surfaceColorSpace_ = chosen.colorSpace;
+            colorSpace_ = chosen.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT ? ColorSpace::HDR10
+                          : chosen.colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT
+                                  ? ColorSpace::HDRLinear
+                                  : ColorSpace::SRGB;
+        }
 
         vkGetSwapchainImagesKHR(device_, window_->swapchain, &imageCount, nullptr);
         ct::Vector<VkImage> images;
@@ -6970,6 +7018,9 @@ private:
     VkCommandPool commandPool_ = VK_NULL_HANDLE;
 
     VkFormat format_ = VK_FORMAT_UNDEFINED;
+    VkColorSpaceKHR surfaceColorSpace_ = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    ColorSpace requestedColorSpace_ = ColorSpace::SRGB;
+    ColorSpace colorSpace_ = ColorSpace::SRGB;
 
     Frame frames_[kFramesInFlight];
     std::uint32_t frameIndex_ = 0;
@@ -7088,7 +7139,7 @@ Driver* createVulkanDriver(const DriverDesc& desc, DriverError* error)
     }
 
     VulkanDriver* driver = new VulkanDriver(*vulkan, desc.log, desc.blobCache);
-    *error = driver->init(desc.debug, desc.asyncQueues);
+    *error = driver->init(desc.debug, desc.asyncQueues, desc.windowColorSpace);
     if (*error != DriverError::None)
     {
         delete driver;
