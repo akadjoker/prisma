@@ -40,6 +40,9 @@
 #include "push.vert.h"
 #include "push.frag.h"
 #include "push.comp.h"
+#include "spec.vert.h"
+#include "spec.frag.h"
+#include "spec.comp.h"
 #include "vertices.comp.h"
 #include "volume.frag.h"
 
@@ -692,6 +695,120 @@ int main(int argc, char** argv)
             driver->destroy(results);
             driver->destroy(pushPipeline);
             driver->destroy(pushCompute);
+        }
+
+        {
+            const ShaderHandle specVertex = makeShader(driver, spec_vert);
+            const ShaderHandle specFragment = makeShader(driver, spec_frag);
+            PipelineDesc specDesc;
+            specDesc.vertexShader = specVertex;
+            specDesc.fragmentShader = specFragment;
+            specDesc.vertexBuffers[0].stride = sizeof(float) * 2;
+            specDesc.vertexBufferCount = 1;
+            specDesc.attributeCount = 1;
+            specDesc.attributes[0].format = VertexFormat::Float2;
+            const PipelineHandle plain = driver->createPipeline(specDesc);
+            specDesc.specializationConstantCount = 5;
+            SpecializationConstant* constants = specDesc.specializationConstants;
+            for (std::uint32_t i = 0; i < 5; ++i) constants[i].id = i;
+            constants[0].f = 1.0f;
+            constants[1].f = 1.0f;
+            constants[2].i = 127;
+            constants[3].u = 255;
+            constants[4].u = 1;
+            const PipelineHandle pink = driver->createPipeline(specDesc);
+            constants[0].f = 0.0f;
+            constants[2].i = -1;
+            constants[3].u = 0;
+            constants[4].u = 7;
+            const PipelineHandle red = driver->createPipeline(specDesc);
+            CHECK(plain.valid() && pink.valid() && red.valid());
+            messages = 0;
+            for (int frame = 0; frame < 2; ++frame)
+            {
+                pump(window);
+                driver->beginFrame();
+                driver->beginRenderPass(RenderPassDesc());
+                driver->bindVertexBuffer(0, quad, 0);
+                driver->bindIndexBuffer(quadIndices);
+                driver->bindPipeline(frame == 0 ? plain : red);
+                driver->drawIndexed(6, 0);
+                driver->bindPipeline(pink);
+                driver->drawIndexed(6, 0);
+                driver->endRenderPass();
+                CHECK(pixelIs(240, 120, 255, 128, 255));
+                if (frame == 0)
+                    CHECK(pixelIs(80, 120, 0, 255, 0));
+                else
+                    CHECK(pixelIs(80, 120, 255, 0, 0));
+                driver->endFrame();
+                driver->present();
+            }
+            CHECK(messages == 0);
+            if (messages) printf("unexpected: %s\n", lastMessage);
+            constants[4].id = 3;
+            CHECK(!driver->createPipeline(specDesc).valid());
+            constants[4].id = 4;
+            specDesc.specializationConstantCount = kMaxSpecializationConstants + 1;
+            CHECK(!driver->createPipeline(specDesc).valid());
+            CHECK(messages == 2);
+            messages = 0;
+            driver->destroy(red);
+            driver->destroy(pink);
+            driver->destroy(plain);
+            driver->destroy(specFragment);
+            driver->destroy(specVertex);
+        }
+
+        if (driver->caps().compute)
+        {
+            const ShaderHandle specCompute = makeShader(driver, spec_comp);
+            ComputePipelineDesc specDesc;
+            specDesc.shader = specCompute;
+            specDesc.storageBufferCount = 1;
+            specDesc.storageBuffers[0].name = "Results";
+            specDesc.storageBuffers[0].slot = 0;
+            specDesc.specializationConstantCount = 5;
+            SpecializationConstant* constants = specDesc.specializationConstants;
+            constants[0].id = 1;
+            constants[0].u = 8;
+            constants[1].id = 2;
+            constants[1].f = 2.5f;
+            constants[2].id = 3;
+            constants[2].i = -3;
+            constants[3].id = 4;
+            constants[3].u = 1;
+            constants[4].id = 5;
+            constants[4].u = 0x7F800000u;
+            const PipelineHandle specPipeline = driver->createComputePipeline(specDesc);
+            std::int32_t initial[9];
+            for (std::int32_t& value: initial) value = -100;
+            BufferDesc resultsDesc;
+            resultsDesc.usage = BufferUsage::Storage;
+            resultsDesc.size = sizeof(initial);
+            resultsDesc.data = initial;
+            const BufferHandle results = driver->createBuffer(resultsDesc);
+            CHECK(specPipeline.valid() && results.valid());
+            messages = 0;
+            pump(window);
+            driver->beginFrame();
+            driver->beginComputePass();
+            driver->bindPipeline(specPipeline);
+            driver->bindStorageBuffer(0, results, 0, sizeof(initial));
+            driver->dispatch(1, 1, 1);
+            driver->endComputePass();
+            driver->endFrame();
+            driver->present();
+            std::int32_t values[9] = {};
+            CHECK(driver->readBuffer(results, 0, sizeof(values), values));
+            for (std::int32_t i = 0; i < 8; ++i)
+                CHECK(values[i] == -(static_cast<std::int32_t>(i * 2.5f) - 3));
+            CHECK(values[8] == 1);
+            CHECK(messages == 0);
+            if (messages) printf("unexpected: %s\n", lastMessage);
+            driver->destroy(results);
+            driver->destroy(specPipeline);
+            driver->destroy(specCompute);
         }
 
         {

@@ -184,6 +184,15 @@ bool bindingsFit(const Desc& desc, const Caps& caps)
     return true;
 }
 
+inline bool specializationFits(const SpecializationConstant* constants, std::uint32_t count)
+{
+    if (count > kMaxSpecializationConstants) return false;
+    for (std::uint32_t i = 0; i < count; ++i)
+        for (std::uint32_t j = 0; j < i; ++j)
+            if (constants[i].id == constants[j].id) return false;
+    return true;
+}
+
 inline std::uint32_t vertexFormatBytes(VertexFormat format)
 {
     switch (format)

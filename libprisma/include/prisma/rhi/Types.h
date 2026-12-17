@@ -290,10 +290,15 @@ enum class BindingKind : std::uint8_t
     StorageTexture,
     PushFloat,
     PushInt,
-    PushUInt
+    PushUInt,
+    SpecFloat,
+    SpecInt,
+    SpecUInt,
+    SpecBool
 };
 
 const std::uint32_t kMaxPushConstantSize = 128;
+const std::uint32_t kMaxSpecializationConstants = 16;
 
 struct ShaderBinding
 {
@@ -505,6 +510,19 @@ struct DispatchIndirectCommand
     std::uint32_t z = 1;
 };
 
+// The value of a constant_id constant of the pipeline's shaders: the member that matches the
+// constant's type, a bool as u = 0 or 1. Each id once per pipeline.
+struct SpecializationConstant
+{
+    std::uint32_t id = 0;
+    union
+    {
+        std::uint32_t u = 0;
+        std::int32_t i;
+        float f;
+    };
+};
+
 struct ComputePipelineDesc
 {
     enum : std::uint32_t
@@ -524,6 +542,8 @@ struct ComputePipelineDesc
     std::uint32_t storageBufferCount = 0;
     StorageBinding storageTextures[kMaxStorageTextures];
     std::uint32_t storageTextureCount = 0;
+    SpecializationConstant specializationConstants[kMaxSpecializationConstants];
+    std::uint32_t specializationConstantCount = 0;
     const char* debugName = nullptr;
 };
 
@@ -602,6 +622,9 @@ struct PipelineDesc
     float depthBiasSlope = 0.0f;
     bool wireframe = false;
     bool alphaToCoverage = false;
+
+    SpecializationConstant specializationConstants[kMaxSpecializationConstants];
+    std::uint32_t specializationConstantCount = 0;
 
     const char* debugName = nullptr;
 };

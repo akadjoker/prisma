@@ -54,6 +54,8 @@ struct GLShader
     ShaderStage stage = ShaderStage::Vertex;
     std::uint32_t bindingCount = 0;
     GLBinding bindings[ShaderDesc::kMaxBindings];
+    ct::Vector<char> source;
+    ct::Vector<char> innerSource;
 };
 
 const std::uint32_t kMaxMipViews = 16;
@@ -563,6 +565,26 @@ GLVertexFormat toGLVertexFormat(VertexFormat format)
     return { 4, GL_FLOAT, GL_FALSE, false };
 }
 
+GLenum toGLShaderType(ShaderStage stage)
+{
+    switch (stage)
+    {
+        case ShaderStage::Vertex:
+            return GL_VERTEX_SHADER;
+        case ShaderStage::Fragment:
+            return GL_FRAGMENT_SHADER;
+        case ShaderStage::Geometry:
+            return GL_GEOMETRY_SHADER;
+        case ShaderStage::TessControl:
+            return GL_TESS_CONTROL_SHADER;
+        case ShaderStage::TessEval:
+            return GL_TESS_EVALUATION_SHADER;
+        case ShaderStage::Compute:
+            return GL_COMPUTE_SHADER;
+    }
+    return GL_VERTEX_SHADER;
+}
+
 GLenum toGLTopology(Topology topology)
 {
     switch (topology)
@@ -1012,19 +1034,24 @@ public:
                 !allNamed(desc.textures, desc.textureCount) ||
                 !allNamed(desc.storageBuffers, desc.storageBufferCount) ||
                 !allNamed(desc.storageTextures, desc.storageTextureCount) ||
-                !bindingsFit(desc, caps_))
+                !bindingsFit(desc, caps_) ||
+                !specializationFits(desc.specializationConstants, desc.specializationConstantCount))
         {
             log("createComputePipeline: compute not supported, invalid shader, too many bindings "
-                "or a binding without a name");
+                "or specialization constants, or a binding without a name");
             return PipelineHandle();
         }
 
+        const GLuint id = specializeShader(*shader, false, desc.specializationConstants,
+                desc.specializationConstantCount, desc.debugName);
+        if (!id) return PipelineHandle();
         GLPipeline pipeline;
         pipeline.compute = true;
         pipeline.program = glCreateProgram();
-        glAttachShader(pipeline.program, shader->id);
+        glAttachShader(pipeline.program, id);
         glLinkProgram(pipeline.program);
-        glDetachShader(pipeline.program, shader->id);
+        glDetachShader(pipeline.program, id);
+        if (id != shader->id) glDeleteShader(id);
         GLint linked = GL_FALSE;
         glGetProgramiv(pipeline.program, GL_LINK_STATUS, &linked);
         if (!linked)
@@ -1122,12 +1149,7 @@ public:
         }
         GLShader shader;
         shader.stage = desc.stage;
-        const GLenum type = desc.stage == ShaderStage::Vertex        ? GL_VERTEX_SHADER
-                            : desc.stage == ShaderStage::Fragment    ? GL_FRAGMENT_SHADER
-                            : desc.stage == ShaderStage::Geometry    ? GL_GEOMETRY_SHADER
-                            : desc.stage == ShaderStage::TessControl ? GL_TESS_CONTROL_SHADER
-                            : desc.stage == ShaderStage::TessEval    ? GL_TESS_EVALUATION_SHADER
-                                                                     : GL_COMPUTE_SHADER;
+        const GLenum type = toGLShaderType(desc.stage);
         shader.id = compileShader(type, desc.source, desc.debugName);
         if (!shader.id) return ShaderHandle();
         if (desc.innerSource &&
@@ -1151,6 +1173,7 @@ public:
                 return ShaderHandle();
             }
             if (desc.bindings[i].kind >= BindingKind::PushFloat &&
+                    desc.bindings[i].kind <= BindingKind::PushUInt &&
                     desc.bindings[i].slot >= kMaxPushConstantSize / 4)
             {
                 log("createShader: a push constant is past kMaxPushConstantSize");
@@ -1162,6 +1185,11 @@ public:
             binding.slot = desc.bindings[i].slot;
             strcpy(binding.name, desc.bindings[i].name);
             ++shader.bindingCount;
+            if (binding.kind >= BindingKind::SpecFloat && shader.source.empty())
+            {
+                keepText(shader.source, desc.source);
+                if (shader.innerId) keepText(shader.innerSource, desc.innerSource);
+            }
         }
         return handleCast<ShaderHandle>(shaders_.insert(shader));
     }
@@ -1577,6 +1605,11 @@ public:
             log("createPipeline: invalid shader handle or too many attributes or uniform blocks");
             return false;
         }
+        if (!specializationFits(desc.specializationConstants, desc.specializationConstantCount))
+        {
+            log("createPipeline: too many specialization constants, or one id given twice");
+            return false;
+        }
 
         if (shared)
         {
@@ -1584,18 +1617,31 @@ public:
             pipeline.feedback = desc.feedbackVaryingCount > 0;
             return true;
         }
-        pipeline.program = glCreateProgram();
         const bool extraStages = geometry || control;
-        const GLuint vertexId = extraStages && vertex->innerId ? vertex->innerId : vertex->id;
-        const GLuint evaluationId = evaluation && geometry && evaluation->innerId
-                                            ? evaluation->innerId
-                                    : evaluation ? evaluation->id
-                                                 : 0;
-        glAttachShader(pipeline.program, vertexId);
-        glAttachShader(pipeline.program, fragment ? fragment->id : emptyFragmentShader());
-        if (geometry) glAttachShader(pipeline.program, geometry->id);
-        if (control) glAttachShader(pipeline.program, control->id);
-        if (evaluation) glAttachShader(pipeline.program, evaluationId);
+        const GLShader* stages[5] = { vertex, fragment, geometry, control, evaluation };
+        const bool inner[5] = { extraStages && vertex->innerId != 0, false, false, false,
+            evaluation && geometry && evaluation->innerId != 0 };
+        GLuint ids[5] = {};
+        GLuint plain[5] = {};
+        for (std::uint32_t i = 0; i < 5; ++i)
+        {
+            if (!stages[i]) continue;
+            plain[i] = inner[i] ? stages[i]->innerId : stages[i]->id;
+            ids[i] = specializeShader(*stages[i], inner[i], desc.specializationConstants,
+                    desc.specializationConstantCount, desc.debugName);
+            if (ids[i]) continue;
+            for (std::uint32_t j = 0; j < i; ++j)
+                if (ids[j] != plain[j]) glDeleteShader(ids[j]);
+            return false;
+        }
+        pipeline.program = glCreateProgram();
+        if (!fragment) ids[1] = plain[1] = emptyFragmentShader();
+        for (std::uint32_t i = 0; i < 5; ++i)
+        {
+            if (!ids[i]) continue;
+            glAttachShader(pipeline.program, ids[i]);
+            if (ids[i] != plain[i]) glDeleteShader(ids[i]);
+        }
         if (desc.feedbackVaryingCount > 0)
         {
             glTransformFeedbackVaryings(pipeline.program,
@@ -1633,20 +1679,7 @@ public:
             return false;
         }
         const bool patches = desc.topology == Topology::Patches;
-        const bool extraStages = geometry || control;
-        const GLuint vertexId = extraStages && vertex->innerId ? vertex->innerId : vertex->id;
-        const GLuint evaluationId = evaluation && geometry && evaluation->innerId
-                                            ? evaluation->innerId
-                                    : evaluation ? evaluation->id
-                                                 : 0;
-        if (!shared)
-        {
-            glDetachShader(pipeline.program, vertexId);
-            glDetachShader(pipeline.program, fragment ? fragment->id : emptyFragmentShader());
-            if (geometry) glDetachShader(pipeline.program, geometry->id);
-            if (control) glDetachShader(pipeline.program, control->id);
-            if (evaluation) glDetachShader(pipeline.program, evaluationId);
-        }
+        if (!shared) detachShaders(pipeline.program);
 
         GLint linked = GL_FALSE;
         glGetProgramiv(pipeline.program, GL_LINK_STATUS, &linked);
@@ -1855,6 +1888,13 @@ public:
         {
             key.add(&desc.storageBuffers[i].slot, sizeof desc.storageBuffers[i].slot);
             key.addName(desc.storageBuffers[i].name);
+        }
+        key.add(&desc.specializationConstantCount, sizeof desc.specializationConstantCount);
+        for (std::uint32_t i = 0;
+                i < desc.specializationConstantCount && i < kMaxSpecializationConstants; ++i)
+        {
+            key.add(&desc.specializationConstants[i].id, sizeof desc.specializationConstants[i].id);
+            key.add(&desc.specializationConstants[i].u, sizeof desc.specializationConstants[i].u);
         }
         key.finish();
         return key;
@@ -3099,11 +3139,92 @@ private:
         return caps_.textureASTC;
     }
 
+    static void detachShaders(GLuint program)
+    {
+        GLuint shaders[5];
+        GLsizei count = 0;
+        glGetAttachedShaders(program, 5, &count, shaders);
+        for (GLsizei i = 0; i < count; ++i) glDetachShader(program, shaders[i]);
+    }
+
+    static void keepText(ct::Vector<char>& text, const char* source)
+    {
+        const std::size_t length = strlen(source) + 1;
+        text.resize(length);
+        memcpy(text.data(), source, length);
+    }
+
     GLuint compileShader(GLenum type, const char* source, const char* name)
+    {
+        return compileShader(type, 1, &source, nullptr, name);
+    }
+
+    // The shader compiled again with the pipeline's values for its constant_id constants, defined
+    // after the #version line ahead of the defaults the cross compiler wrote; the plain shader when
+    // none of the values is for it, 0 when the compile fails.
+    GLuint specializeShader(const GLShader& shader, bool inner,
+            const SpecializationConstant* constants, std::uint32_t count, const char* name)
+    {
+        const GLuint plain = inner ? shader.innerId : shader.id;
+        const ct::Vector<char>& text = inner ? shader.innerSource : shader.source;
+        if (count == 0 || text.empty()) return plain;
+        char defines[kMaxSpecializationConstants * 64];
+        int used = 0;
+        for (std::uint32_t i = 0; i < count; ++i)
+            for (std::uint32_t j = 0; j < shader.bindingCount; ++j)
+            {
+                const GLBinding& binding = shader.bindings[j];
+                if (binding.kind < BindingKind::SpecFloat || binding.slot != constants[i].id)
+                    continue;
+                char value[32];
+                specializationText(binding.kind, constants[i], value);
+                used += snprintf(defines + used, sizeof(defines) - static_cast<std::size_t>(used),
+                        "#define SPIRV_CROSS_CONSTANT_ID_%u %s\n", constants[i].id, value);
+                break;
+            }
+        if (used == 0) return plain;
+        const char* source = text.data();
+        const char* line = strchr(source, '\n');
+        const char* rest = line ? line + 1 : source + strlen(source);
+        const char* parts[3] = { source, defines, rest };
+        const GLint lengths[3] = { static_cast<GLint>(rest - source), used, -1 };
+        return compileShader(toGLShaderType(shader.stage), 3, parts, lengths, name);
+    }
+
+    static void specializationText(BindingKind kind, const SpecializationConstant& constant,
+            char (&text)[32])
+    {
+        switch (kind)
+        {
+            case BindingKind::SpecFloat:
+                if ((constant.u & 0x7F800000u) == 0x7F800000u)
+                    snprintf(text, sizeof(text), "uintBitsToFloat(0x%08Xu)", constant.u);
+                else
+                {
+                    snprintf(text, sizeof(text), "%.9g", static_cast<double>(constant.f));
+                    if (!strpbrk(text, ".eE")) strcat(text, ".0");
+                }
+                break;
+            case BindingKind::SpecInt:
+                if (constant.i == INT32_MIN) strcpy(text, "(-2147483647 - 1)");
+                else
+                    snprintf(text, sizeof(text), "%d", constant.i);
+                break;
+            case BindingKind::SpecUInt:
+                snprintf(text, sizeof(text), "%uu", constant.u);
+                break;
+            default:
+                strcpy(text, constant.u ? "true" : "false");
+                break;
+        }
+    }
+
+    GLuint compileShader(GLenum type, GLsizei count, const char** parts, const GLint* lengths,
+            const char* name)
     {
         const GLuint id = glCreateShader(type);
         label(GL_SHADER, id, name);
-        glShaderSource(id, 1, &source, nullptr);
+        glShaderSource(id, count, parts, lengths);
         glCompileShader(id);
         GLint compiled = GL_FALSE;
         glGetShaderiv(id, GL_COMPILE_STATUS, &compiled);
@@ -3175,6 +3296,11 @@ private:
                     if (!caps_.compute ||
                             !mapStorageTexture(program, binding.name, binding.slot, false))
                         return false;
+                    break;
+                case BindingKind::SpecFloat:
+                case BindingKind::SpecInt:
+                case BindingKind::SpecUInt:
+                case BindingKind::SpecBool:
                     break;
                 case BindingKind::PushFloat:
                 case BindingKind::PushInt:

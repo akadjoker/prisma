@@ -1,4 +1,5 @@
 #include "prisma/rhi/Driver.h"
+#include "prisma/rhi/Format.h"
 #include "prisma/rhi/HandleCast.h"
 
 namespace prisma
@@ -30,14 +31,17 @@ public:
         if (!shaders_.contains(handleCast<Slot>(desc.vertexShader)) ||
                 (desc.feedbackVaryingCount == 0 &&
                         !shaders_.contains(handleCast<Slot>(desc.fragmentShader))) ||
-                (desc.feedbackVaryingCount > 0 && !desc.feedbackVaryings))
+                (desc.feedbackVaryingCount > 0 && !desc.feedbackVaryings) ||
+                !specializationFits(desc.specializationConstants, desc.specializationConstantCount))
             return PipelineHandle();
         return handleCast<PipelineHandle>(pipelines_.insert(0));
     }
 
     PipelineHandle createComputePipeline(const ComputePipelineDesc& desc) override
     {
-        if (!shaders_.contains(handleCast<Slot>(desc.shader))) return PipelineHandle();
+        if (!shaders_.contains(handleCast<Slot>(desc.shader)) ||
+                !specializationFits(desc.specializationConstants, desc.specializationConstantCount))
+            return PipelineHandle();
         return handleCast<PipelineHandle>(pipelines_.insert(0));
     }
 

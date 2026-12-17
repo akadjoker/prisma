@@ -75,6 +75,37 @@ struct VulkanShader
     std::uint32_t slotCount[4] = {};
     std::uint32_t slots[4][PipelineDesc::kMaxTextures] = {};
     std::uint32_t pushSize = 0;
+    std::uint32_t boolCount = 0;
+    std::uint32_t boolIds[ShaderDesc::kMaxBindings] = {};
+};
+
+struct VulkanSpecialization
+{
+    VkSpecializationMapEntry entries[kMaxSpecializationConstants] = {};
+    std::uint32_t data[kMaxSpecializationConstants] = {};
+    VkSpecializationInfo info = {};
+
+    const VkSpecializationInfo* fill(const SpecializationConstant* constants, std::uint32_t count,
+            const VulkanShader* const* shaders, std::uint32_t shaderCount)
+    {
+        if (count == 0) return nullptr;
+        for (std::uint32_t i = 0; i < count; ++i)
+        {
+            entries[i].constantID = constants[i].id;
+            entries[i].offset = i * 4;
+            entries[i].size = 4;
+            data[i] = constants[i].u;
+            for (std::uint32_t j = 0; j < shaderCount; ++j)
+                for (std::uint32_t k = 0; shaders[j] && k < shaders[j]->boolCount; ++k)
+                    if (shaders[j]->boolIds[k] == constants[i].id)
+                        data[i] = constants[i].u ? VK_TRUE : VK_FALSE;
+        }
+        info.mapEntryCount = count;
+        info.pMapEntries = entries;
+        info.dataSize = count * 4;
+        info.pData = data;
+        return &info;
+    }
 };
 
 struct VulkanPipeline
@@ -900,13 +931,15 @@ public:
         for (std::uint32_t i = 0; valid && i < desc.storageBufferCount; ++i)
             if (desc.storageBuffers[i].slot >= ComputePipelineDesc::kMaxStorageBuffers)
                 valid = false;
-        valid = valid && bindingsFit(desc, caps_);
+        valid = valid && bindingsFit(desc, caps_) &&
+                specializationFits(desc.specializationConstants, desc.specializationConstantCount);
         for (std::uint32_t i = 0; valid && i < desc.storageTextureCount; ++i)
             if (desc.storageTextures[i].slot >= ComputePipelineDesc::kMaxStorageTextures)
                 valid = false;
         if (!valid)
         {
-            log("createComputePipeline: invalid shader or too many bindings");
+            log("createComputePipeline: invalid shader, or too many bindings or specialization "
+                "constants");
             return PipelineHandle();
         }
 
@@ -972,6 +1005,9 @@ public:
             info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
             info.stage.module = shader->module;
             info.stage.pName = "main";
+            VulkanSpecialization specialization;
+            info.stage.pSpecializationInfo = specialization.fill(desc.specializationConstants,
+                    desc.specializationConstantCount, &shader, 1);
             info.layout = pipeline.layout;
             created = vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &info, nullptr,
                               &pipeline.pipeline) == VK_SUCCESS;
@@ -1064,12 +1100,20 @@ public:
             log("createShader: the Vulkan backend needs SPIR-V in ShaderDesc::spirv");
             return ShaderHandle();
         }
+        if (desc.bindingCount > ShaderDesc::kMaxBindings)
+        {
+            log("createShader: too many bindings");
+            return ShaderHandle();
+        }
 
         VulkanShader shader;
         shader.stage = desc.stage;
         for (std::uint32_t i = 0; i < desc.bindingCount; ++i)
         {
             const std::uint32_t kind = static_cast<std::uint32_t>(desc.bindings[i].kind);
+            if (desc.bindings[i].kind == BindingKind::SpecBool)
+                shader.boolIds[shader.boolCount++] = desc.bindings[i].slot;
+            if (desc.bindings[i].kind >= BindingKind::SpecFloat) continue;
             if (desc.bindings[i].kind >= BindingKind::PushFloat)
             {
                 const std::uint32_t end = (desc.bindings[i].slot + 1) * 4;
@@ -1130,7 +1174,8 @@ public:
             if (desc.textures[i].slot >= kMaxTextureSlots) valid = false;
         for (std::uint32_t i = 0; valid && i < desc.uniformBlockCount; ++i)
             if (desc.uniformBlocks[i].slot >= kMaxUniformSlots) valid = false;
-        valid = valid && vertexLayoutFits(desc, caps_) && bindingsFit(desc, caps_);
+        valid = valid && vertexLayoutFits(desc, caps_) && bindingsFit(desc, caps_) &&
+                specializationFits(desc.specializationConstants, desc.specializationConstantCount);
         if (desc.geometryShader.valid() &&
                 (!geometry || geometry->stage != ShaderStage::Geometry || !caps_.geometryShaders))
             valid = false;
@@ -1183,6 +1228,12 @@ public:
             stages[stageCount].pName = "main";
             ++stageCount;
         }
+        const VulkanShader* const shaders[5] = { vertex, fragment, geometry, control, evaluation };
+        VulkanSpecialization specialization;
+        const VkSpecializationInfo* specializationInfo = specialization.fill(
+                desc.specializationConstants, desc.specializationConstantCount, shaders, 5);
+        for (std::uint32_t i = 0; i < stageCount; ++i)
+            stages[i].pSpecializationInfo = specializationInfo;
         VkPipelineTessellationStateCreateInfo tessellation = {};
         tessellation.sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO;
         tessellation.patchControlPoints = desc.patchControlPoints;
