@@ -50,6 +50,7 @@ void captureLog(const char* message)
     ++messages;
     strncpy(lastMessage, message, sizeof(lastMessage) - 1);
     lastMessage[sizeof(lastMessage) - 1] = '\0';
+    if (getenv("PRISMA_TEST_LOG")) fprintf(stderr, "log: %s\n", message);
 }
 
 PlatformWindow* contextWindow = nullptr;
@@ -3859,6 +3860,46 @@ int main(int argc, char** argv)
         if (messages) printf("unexpected: %s\n", lastMessage);
         printf("queries: ready after %d frames, gpu time %llu ns\n", queryFrames,
                 static_cast<unsigned long long>(timeResult));
+
+        messages = 0;
+        pump(window);
+        driver->beginFrame();
+        if (timeQuery.valid()) driver->beginQuery(timeQuery);
+        driver->beginRenderPass(black);
+        driver->bindPipeline(flat);
+        driver->bindVertexBuffer(0, buffer, 0);
+        driver->bindUniformBuffer(2, params, kParamNearBlue * stride, sizeof(Params));
+        for (int twice = 0; twice < 2; ++twice)
+        {
+            driver->beginQuery(visibleQuery);
+            driver->draw(3, 0);
+            driver->endQuery(visibleQuery);
+        }
+        driver->endRenderPass();
+        if (timeQuery.valid()) driver->endQuery(timeQuery);
+        visibleResult = 7;
+        CHECK(driver->queryResult(visibleQuery, &visibleResult, true));
+        CHECK(visibleResult == 1);
+        if (timeQuery.valid()) CHECK(driver->queryResult(timeQuery, &timeResult, true));
+        driver->endFrame();
+        driver->present();
+        CHECK(messages == 0);
+        if (messages) printf("unexpected: %s\n", lastMessage);
+
+        {
+            TextureDesc integerDesc;
+            integerDesc.format = TextureFormat::R32UInt;
+            integerDesc.width = 4;
+            integerDesc.height = 4;
+            integerDesc.mipLevels = 3;
+            const TextureHandle integerTexture = driver->createTexture(integerDesc);
+            CHECK(integerTexture.valid());
+            messages = 0;
+            driver->generateMipmaps(integerTexture);
+            CHECK(messages == 1);
+            messages = 0;
+            driver->destroy(integerTexture);
+        }
 
         messages = 0;
         pump(window);

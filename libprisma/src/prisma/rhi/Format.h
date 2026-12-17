@@ -151,6 +151,18 @@ inline bool isFloatFormat(TextureFormat format)
            format == TextureFormat::RGBA32F;
 }
 
+inline bool isFloat32Format(TextureFormat format)
+{
+    return format == TextureFormat::R32F || format == TextureFormat::RG32F ||
+           format == TextureFormat::RGBA32F;
+}
+
+inline bool canGenerateMipmaps(TextureFormat format, bool floatLinearFiltering)
+{
+    return !isDepthFormat(format) && !isCompressedFormat(format) &&
+           format != TextureFormat::R32UInt && (floatLinearFiltering || !isFloat32Format(format));
+}
+
 inline bool isStorageFormat(TextureFormat format, bool gles)
 {
     if (format == TextureFormat::RGBA8 || format == TextureFormat::RGBA16F ||

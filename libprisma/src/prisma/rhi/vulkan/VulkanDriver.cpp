@@ -228,6 +228,8 @@ struct VulkanQuery
     QueryType type = QueryType::Occlusion;
     std::uint32_t slots[kQuerySlots] = {};
     std::uint64_t sequence[kQuerySlots] = {};
+    std::uint64_t usedFrame[kQuerySlots] = {};
+    bool used[kQuerySlots] = {};
     std::uint32_t next = 0;
     std::int32_t active = -1;
 };
@@ -318,8 +320,8 @@ VkPipelineStageFlags2 layoutStage(VkImageLayout layout)
     switch (layout)
     {
         case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
-            return VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            return VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+                   VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
         case VK_IMAGE_LAYOUT_GENERAL:
             return VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
         case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
@@ -329,7 +331,8 @@ VkPipelineStageFlags2 layoutStage(VkImageLayout layout)
             return VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
         case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
             return VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
-                   VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+                   VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
         default:
             return VK_PIPELINE_STAGE_2_NONE;
     }
@@ -351,7 +354,8 @@ VkAccessFlags2 layoutAccess(VkImageLayout layout)
             return VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
         case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
             return VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                   VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                   VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                   VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
         default:
             return 0;
     }
@@ -952,6 +956,7 @@ public:
             VkBufferCopy region = {};
             region.dstOffset = offset;
             region.size = size;
+            writeBarrier(commands, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT);
             vkCmdCopyBuffer(commands, staging, version.buffer, 1, &region);
             transferBarrier(commands);
             stagingUsed(size);
@@ -1459,7 +1464,8 @@ public:
             const std::size_t imageBytes = levelBytes(desc.format, desc.width, desc.height);
             for (std::uint32_t i = 0; i < images; ++i)
                 recordUpload(texture, 0, i, static_cast<const char*>(desc.data) + i * imageBytes);
-            if (desc.generateMipmaps && !isCompressedFormat(desc.format)) recordMipmaps(texture);
+            if (desc.generateMipmaps && canGenerateMipmaps(desc.format, caps_.floatLinearFiltering))
+                recordMipmaps(texture);
         }
         return handleCast<TextureHandle>(textures_.insert(texture));
     }
@@ -1544,6 +1550,7 @@ public:
         region.srcOffset = sourceOffset;
         region.dstOffset = destinationOffset;
         region.size = size;
+        writeBarrier(commands, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT);
         vkCmdCopyBuffer(commands, from.buffer, to.buffer, 1, &region);
         transferBarrier(commands);
     }
@@ -1564,6 +1571,7 @@ public:
         buffer->gpuWritten = true;
 
         VkCommandBuffer commands = transferCommands();
+        writeBarrier(commands, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT);
         vkCmdFillBuffer(commands, version.buffer, offset, size, value);
         transferBarrier(commands);
     }
@@ -1658,10 +1666,11 @@ public:
     void generateMipmaps(TextureHandle handle) override
     {
         const VulkanTexture* texture = textures_.get(handleCast<TextureSlotHandle>(handle));
-        if (passActive_ || !texture || isDepthFormat(texture->format) || texture->samples > 1 ||
-                isCompressedFormat(texture->format))
+        if (passActive_ || !texture || texture->samples > 1 ||
+                !canGenerateMipmaps(texture->format, caps_.floatLinearFiltering))
         {
-            log("generateMipmaps: invalid handle or format, or called inside a render pass");
+            log("generateMipmaps: invalid handle, a format that cannot be filtered, or called "
+                "inside a render pass");
             return;
         }
         recordMipmaps(*texture);
@@ -1811,10 +1820,24 @@ public:
                 "render pass");
             return;
         }
-        const std::uint32_t slot = query->next;
+        std::uint32_t slot = kQuerySlots;
+        for (std::uint32_t i = 0; i < kQuerySlots && slot == kQuerySlots; ++i)
+        {
+            const std::uint32_t candidate = (query->next + i) % kQuerySlots;
+            if (!query->used[candidate] ||
+                    query->usedFrame[candidate] + kFramesInFlight <= waitedFrame_)
+                slot = candidate;
+        }
+        if (slot == kQuerySlots)
+        {
+            log("beginQuery: every copy of this query is still in use by the GPU");
+            return;
+        }
         query->next = (slot + 1) % kQuerySlots;
         query->active = static_cast<std::int32_t>(slot);
         query->sequence[slot] = 0;
+        query->used[slot] = true;
+        query->usedFrame[slot] = frameNumber_;
 
         VkCommandBuffer commands = frames_[frameIndex_].commands;
         const std::uint32_t index = query->slots[slot];
@@ -1873,6 +1896,16 @@ public:
                 if (query->sequence[slot] != 0 &&
                         (newest == kQuerySlots || query->sequence[slot] > query->sequence[newest]))
                     newest = slot;
+        if (wait && newest != kQuerySlots && frameReady_ &&
+                query->usedFrame[newest] == frameNumber_)
+        {
+            if (passActive_ || computeActive_)
+            {
+                log("queryResult: waiting for a query of this frame needs its pass to be ended");
+                return false;
+            }
+            flush();
+        }
         for (std::uint32_t slot = 0; slot < kQuerySlots; ++slot)
         {
             if (query->sequence[slot] == 0 || query->sequence[slot] < bestSequence) continue;
@@ -1891,7 +1924,8 @@ public:
             bestSlot = slot;
             if (time)
                 *result = static_cast<std::uint64_t>(
-                        static_cast<double>(data[2] - data[0]) * timestampPeriod_);
+                        static_cast<double>((data[2] - data[0]) & timestampMask_) *
+                        timestampPeriod_);
             else
                 *result = data[0] ? 1 : 0;
         }
@@ -2159,11 +2193,11 @@ public:
         {
             if (desc.swapchain.valid() && !useSwapchain(desc.swapchain)) return;
             SwapchainImage& target = window_->images[window_->imageIndex];
-            if (target.layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
-                transition(commands, target,
-                        desc.colorLoad == LoadOp::Load ? target.layout : VK_IMAGE_LAYOUT_UNDEFINED,
-                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-            transitionDepth(commands);
+            transition(commands, target,
+                    desc.colorLoad == LoadOp::Load ? target.layout : VK_IMAGE_LAYOUT_UNDEFINED,
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            transitionDepth(commands,
+                    desc.depthLoad == LoadOp::Load || desc.stencilLoad == LoadOp::Load);
 
             colors[0].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
             colors[0].imageView = target.view;
@@ -2456,6 +2490,7 @@ public:
             return;
         }
         computeActive_ = true;
+        writeBarrier(frames_[frameIndex_].commands, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
         pipeline_ = PipelineHandle();
         boundPipeline_ = VK_NULL_HANDLE;
         for (std::uint32_t i = 0; i < kMaxUniformSlots; ++i) uniformBindings_[i] = UniformBinding();
@@ -2588,7 +2623,7 @@ public:
         VkPipelineStageFlags stages[kMaxWindows];
         VkSemaphore signals[kMaxWindows];
         std::uint32_t signalCount = 0;
-        std::uint32_t waitCount = pendingWaits(waits, stages);
+        std::uint32_t waitCount = pendingWaits(waits, stages, true);
         SwapchainImage& target = mainWindow_.images[mainWindow_.imageIndex];
         transition(frame.commands, target, target.layout,
                 offscreen_ ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
@@ -2791,11 +2826,14 @@ public:
         delete window;
     }
 
-    std::uint32_t pendingWaits(VkSemaphore* waits, VkPipelineStageFlags* stages)
+    std::uint32_t pendingWaits(VkSemaphore* waits, VkPipelineStageFlags* stages, bool final)
     {
         std::uint32_t count = 0;
-        if (!frameSubmitted_ && !offscreen_)
+        const bool mainUsed = final || mainWindow_.images[mainWindow_.imageIndex].layout ==
+                                               VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        if (!frameSubmitted_ && !offscreen_ && mainUsed)
         {
+            frameSubmitted_ = true;
             waits[count] = frames_[frameIndex_].imageAvailable;
             stages[count++] = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         }
@@ -3447,6 +3485,19 @@ private:
         return staging.versions[0].buffer;
     }
 
+    static void writeBarrier(VkCommandBuffer commands, VkPipelineStageFlags2 stage)
+    {
+        VkMemoryBarrier2 barrier = {};
+        barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+        barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        barrier.dstStageMask = stage;
+        VkDependencyInfo info = {};
+        info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        info.memoryBarrierCount = 1;
+        info.pMemoryBarriers = &barrier;
+        vkCmdPipelineBarrier2(commands, &info);
+    }
+
     static void transferBarrier(VkCommandBuffer commands)
     {
         VkMemoryBarrier2 barrier = {};
@@ -3515,7 +3566,7 @@ private:
         VkPipelineStageFlags stages[kMaxWindows];
         VkSubmitInfo submit = {};
         submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        submit.waitSemaphoreCount = frameReady_ ? pendingWaits(waits, stages) : 0;
+        submit.waitSemaphoreCount = frameReady_ ? pendingWaits(waits, stages, false) : 0;
         submit.pWaitSemaphores = waits;
         submit.pWaitDstStageMask = stages;
         submit.commandBufferCount = count;
@@ -3532,7 +3583,6 @@ private:
         }
         if (frameReady_)
         {
-            frameSubmitted_ = true;
             vkResetCommandBuffer(frames_[frameIndex_].commands, 0);
             beginCommands(frames_[frameIndex_].commands);
             boundPipeline_ = VK_NULL_HANDLE;
@@ -3640,6 +3690,21 @@ private:
 
     void recordMipmaps(const VulkanTexture& texture)
     {
+        VkFormatProperties properties = {};
+        vkGetPhysicalDeviceFormatProperties(physicalDevice_, textureFormat(texture.format),
+                &properties);
+        const VkFormatFeatureFlags blit = VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+                                          VK_FORMAT_FEATURE_BLIT_DST_BIT;
+        if ((properties.optimalTilingFeatures & blit) != blit)
+        {
+            log("generateMipmaps: the device cannot blit this format");
+            return;
+        }
+        const VkFilter filter =
+                (properties.optimalTilingFeatures &
+                        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)
+                        ? VK_FILTER_LINEAR
+                        : VK_FILTER_NEAREST;
         const bool volume = texture.type == TextureType::Texture3D;
         const std::uint32_t layers = imageLayers(texture);
         VkCommandBuffer commands = transferCommands();
@@ -3667,7 +3732,7 @@ private:
                     volume ? static_cast<std::int32_t>(mipSize(texture.depth, mip)) : 1;
             vkCmdBlitImage(commands, texture.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                     texture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
-                    VK_FILTER_LINEAR);
+                    filter);
 
             imageBarrier(commands, texture.image, VK_IMAGE_ASPECT_COLOR_BIT, mip - 1, 1, 0, layers,
                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -4388,6 +4453,9 @@ private:
                 bestScore = score;
                 physicalDevice_ = devices[d];
                 queueFamily_ = family;
+                timestampMask_ = families[family].timestampValidBits >= 64
+                                         ? ~0ull
+                                         : (1ull << families[family].timestampValidBits) - 1;
                 caps_.versionMajor = VK_API_VERSION_MAJOR(properties.apiVersion);
                 caps_.versionMinor = VK_API_VERSION_MINOR(properties.apiVersion);
                 caps_.maxTextureSize = properties.limits.maxImageDimension2D;
@@ -4638,18 +4706,17 @@ private:
         return vkCreateImageView(device_, &view, nullptr, &window_->depthView) == VK_SUCCESS;
     }
 
-    void transitionDepth(VkCommandBuffer commands)
+    void transitionDepth(VkCommandBuffer commands, bool keep)
     {
-        if (window_->depthLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) return;
-
         VkImageMemoryBarrier2 barrier = {};
         barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
         barrier.srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
                                VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+        barrier.srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
         barrier.dstStageMask = barrier.srcStageMask;
         barrier.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
                                 VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-        barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        barrier.oldLayout = keep ? window_->depthLayout : VK_IMAGE_LAYOUT_UNDEFINED;
         barrier.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -4865,6 +4932,8 @@ private:
         {
             SwapchainImage image;
             image.image = images[i];
+            setName(VK_OBJECT_TYPE_IMAGE, (std::uint64_t) images[i],
+                    window_ == &mainWindow_ ? "main window" : "extra window");
 
             VkImageViewCreateInfo view = {};
             view.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
@@ -4896,21 +4965,31 @@ private:
         return true;
     }
 
+    static void windowUse(VkImageLayout layout, VkPipelineStageFlags2& stage,
+            VkAccessFlags2& access)
+    {
+        if (layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+        {
+            stage = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+            access = VK_ACCESS_2_TRANSFER_READ_BIT;
+            return;
+        }
+        stage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        access = layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                         ? VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                                   VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+                         : 0;
+    }
+
     static void transition(VkCommandBuffer commands, SwapchainImage& target, VkImageLayout from,
             VkImageLayout to)
     {
-        if (from == to) return;
+        if (from == to && to != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) return;
 
         VkImageMemoryBarrier2 barrier = {};
         barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-        barrier.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-        barrier.srcAccessMask = from == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
-                                        ? VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
-                                        : 0;
-        barrier.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-        barrier.dstAccessMask = to == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
-                                        ? VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
-                                        : 0;
+        windowUse(target.layout, barrier.srcStageMask, barrier.srcAccessMask);
+        windowUse(to, barrier.dstStageMask, barrier.dstAccessMask);
         barrier.oldLayout = from;
         barrier.newLayout = to;
         barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -5024,6 +5103,7 @@ private:
     std::uint32_t timeTop_ = 0;
     std::uint64_t querySequence_ = 0;
     float timestampPeriod_ = 1.0f;
+    std::uint64_t timestampMask_ = ~0ull;
     bool occlusionActive_ = false;
     QueryHandle openOcclusion_;
 

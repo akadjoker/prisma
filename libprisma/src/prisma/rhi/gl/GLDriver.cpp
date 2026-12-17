@@ -1127,7 +1127,8 @@ public:
             const std::size_t imageBytes = levelBytes(desc.format, desc.width, desc.height);
             for (std::uint32_t i = 0; i < images; ++i)
                 uploadLevel(texture, 0, i, static_cast<const char*>(desc.data) + i * imageBytes);
-            if (desc.generateMipmaps && texture.mipLevels > 1 && !isCompressedFormat(desc.format))
+            if (desc.generateMipmaps && texture.mipLevels > 1 &&
+                    canGenerateMipmaps(desc.format, caps_.floatLinearFiltering))
                 glGenerateMipmap(texture.target);
         }
         label(GL_TEXTURE, texture.id, desc.debugName);
@@ -1169,10 +1170,11 @@ public:
     void generateMipmaps(TextureHandle handle) override
     {
         const GLTexture* texture = textures_.get(handleCast<TextureSlot>(handle));
-        if (passActive_ || !texture || isDepthFormat(texture->format) || texture->samples > 1 ||
-                isCompressedFormat(texture->format))
+        if (passActive_ || !texture || texture->samples > 1 ||
+                !canGenerateMipmaps(texture->format, caps_.floatLinearFiltering))
         {
-            log("generateMipmaps: invalid handle or format, or called inside a render pass");
+            log("generateMipmaps: invalid handle, a format that cannot be filtered, or called "
+                "inside a render pass");
             return;
         }
         if (texture->mipLevels < 2) return;
