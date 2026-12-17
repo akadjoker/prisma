@@ -521,6 +521,7 @@ void checkPitchedUploads(Driver* driver)
         messages = 0;
         driver->updateTextureRegion(texture, region, data);
         CHECK(messages == 0);
+        if (messages) printf("unexpected: %s\n", lastMessage);
 
         bool same = true;
         for (std::uint32_t layer = 0; layer < layers; ++layer)
@@ -554,6 +555,7 @@ void checkPitchedUploads(Driver* driver)
         narrow.rowLength = 1;
         driver->updateTextureRegion(texture, narrow, data);
         CHECK(messages == 2);
+        if (messages != 2) printf("unexpected: %s\n", lastMessage);
         messages = 0;
         driver->destroy(texture);
     }

@@ -170,6 +170,7 @@ struct ReadSource
     std::uint32_t height = 0;
     std::uint32_t mip = 0;
     std::uint32_t layer = 0;
+    std::uint32_t layers = 1;
     std::int32_t slice = 0;
     bool fromTexture = false;
     bool swapRedBlue = false;
@@ -314,6 +315,7 @@ struct PassTarget
     VkImageAspectFlags aspect = 0;
     std::uint32_t mip = 0;
     std::uint32_t layer = 0;
+    std::uint32_t layers = 1;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
     bool transient = false;
 };
@@ -465,6 +467,14 @@ std::uint32_t imageLayers(const VulkanTexture& texture)
     if (texture.type == TextureType::TextureCubeArray) return texture.depth * 6;
     if (texture.type == TextureType::Texture2DArray) return texture.depth;
     return 1;
+}
+
+// A barrier on a 3D image covers every depth slice; with maintenance9 a count of 1 would mean
+// one slice, so the whole volume is asked for by name.
+std::uint32_t barrierLayers(const VulkanTexture& texture)
+{
+    return texture.type == TextureType::Texture3D ? VK_REMAINING_ARRAY_LAYERS
+                                                  : imageLayers(texture);
 }
 
 std::uint32_t layerCount(const VulkanTexture& texture, std::uint32_t mip)
@@ -1973,7 +1983,8 @@ public:
         setName(VK_OBJECT_TYPE_IMAGE, (std::uint64_t) texture.image, desc.debugName);
 
         imageBarrier(transferCommands(), texture.image, aspectOf(texture.format), 0,
-                texture.mipLevels, 0, layers, VK_IMAGE_LAYOUT_UNDEFINED, restLayout(texture));
+                texture.mipLevels, 0, barrierLayers(texture), VK_IMAGE_LAYOUT_UNDEFINED,
+                restLayout(texture));
         if (desc.data && !depth)
         {
             const std::uint32_t images = volume ? 1 : layers;
@@ -2044,7 +2055,7 @@ public:
         group->active = texture.image;
         fullBarrier(commands);
         imageBarrier(commands, texture.image, aspectOf(texture.format), 0, texture.mipLevels, 0,
-                imageLayers(texture), VK_IMAGE_LAYOUT_UNDEFINED, restLayout(texture));
+                barrierLayers(texture), VK_IMAGE_LAYOUT_UNDEFINED, restLayout(texture));
     }
 
     void copyTexture(const TextureCopy& copy) override
@@ -2066,6 +2077,8 @@ public:
         const bool destinationVolume = destination->type == TextureType::Texture3D;
         const std::uint32_t sourceLayer = sourceVolume ? 0 : copy.sourceLayer;
         const std::uint32_t destinationLayer = destinationVolume ? 0 : copy.destinationLayer;
+        const std::uint32_t sourceLayers = sourceVolume ? VK_REMAINING_ARRAY_LAYERS : 1;
+        const std::uint32_t destinationLayers = destinationVolume ? VK_REMAINING_ARRAY_LAYERS : 1;
         const VkImageAspectFlags aspect = aspectOf(source->format);
 
         VkImageCopy region = {};
@@ -2090,16 +2103,18 @@ public:
 
         VkCommandBuffer commands = transferCommands();
         takeMemory(*destination, commands);
-        imageBarrier(commands, source->image, aspect, copy.sourceMip, 1, sourceLayer, 1,
+        imageBarrier(commands, source->image, aspect, copy.sourceMip, 1, sourceLayer, sourceLayers,
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         imageBarrier(commands, destination->image, aspect, copy.destinationMip, 1, destinationLayer,
-                1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                destinationLayers, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         vkCmdCopyImage(commands, source->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 destination->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-        imageBarrier(commands, source->image, aspect, copy.sourceMip, 1, sourceLayer, 1,
+        imageBarrier(commands, source->image, aspect, copy.sourceMip, 1, sourceLayer, sourceLayers,
                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         imageBarrier(commands, destination->image, aspect, copy.destinationMip, 1, destinationLayer,
-                1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                destinationLayers, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
 
     void copyBuffer(BufferHandle sourceHandle, std::uint32_t sourceOffset,
@@ -2722,6 +2737,8 @@ public:
                 pass.aspect = aspectOf(texture->format);
                 pass.mip = target.mip;
                 pass.layer = texture->type == TextureType::Texture3D ? 0 : target.layer;
+                pass.layers =
+                        texture->type == TextureType::Texture3D ? VK_REMAINING_ARRAY_LAYERS : 1;
                 pass.layout = isDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
                                       : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
                 pass.transient = (texture->usage & kTextureTransient) != 0;
@@ -2760,12 +2777,15 @@ public:
                 pass.aspect = aspectOf(texture->format);
                 pass.mip = target.mip;
                 pass.layer = texture->type == TextureType::Texture3D ? 0 : target.layer;
+                pass.layers =
+                        texture->type == TextureType::Texture3D ? VK_REMAINING_ARRAY_LAYERS : 1;
                 pass.layout = isDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
                                       : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
             }
             for (std::uint32_t i = 0; i < rec.passTargetCount_; ++i)
                 imageBarrier(commands, rec.passTargets_[i].image, rec.passTargets_[i].aspect,
-                        rec.passTargets_[i].mip, 1, rec.passTargets_[i].layer, 1,
+                        rec.passTargets_[i].mip, 1, rec.passTargets_[i].layer,
+                        rec.passTargets_[i].layers,
                         rec.passTargets_[i].transient ? rec.passTargets_[i].layout
                                                       : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                         rec.passTargets_[i].layout);
@@ -3396,8 +3416,9 @@ public:
         for (std::uint32_t i = 0; i < rec.passTargetCount_; ++i)
             if (!rec.passTargets_[i].transient)
                 imageBarrier(commands, rec.passTargets_[i].image, rec.passTargets_[i].aspect,
-                        rec.passTargets_[i].mip, 1, rec.passTargets_[i].layer, 1,
-                        rec.passTargets_[i].layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                        rec.passTargets_[i].mip, 1, rec.passTargets_[i].layer,
+                        rec.passTargets_[i].layers, rec.passTargets_[i].layout,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         rec.passTargetCount_ = 0;
     }
 
@@ -3930,7 +3951,10 @@ public:
             read.width = mipSize(texture->width, read.mip);
             read.height = mipSize(texture->height, read.mip);
             if (texture->type == TextureType::Texture3D)
+            {
                 read.slice = static_cast<std::int32_t>(source.layer);
+                read.layers = VK_REMAINING_ARRAY_LAYERS;
+            }
             else
                 read.layer = source.layer;
         }
@@ -3946,8 +3970,8 @@ public:
     void recordRead(VkCommandBuffer commands, const ReadSource& read, const Rect& rect,
             VkBuffer buffer)
     {
-        imageBarrier(commands, read.image, VK_IMAGE_ASPECT_COLOR_BIT, read.mip, 1, read.layer, 1,
-                read.layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        imageBarrier(commands, read.image, VK_IMAGE_ASPECT_COLOR_BIT, read.mip, 1, read.layer,
+                read.layers, read.layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         VkBufferImageCopy copy = {};
         copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         copy.imageSubresource.mipLevel = read.mip;
@@ -3961,8 +3985,8 @@ public:
         copy.imageExtent.depth = 1;
         vkCmdCopyImageToBuffer(commands, read.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer,
                 1, &copy);
-        imageBarrier(commands, read.image, VK_IMAGE_ASPECT_COLOR_BIT, read.mip, 1, read.layer, 1,
-                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, read.layout);
+        imageBarrier(commands, read.image, VK_IMAGE_ASPECT_COLOR_BIT, read.mip, 1, read.layer,
+                read.layers, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, read.layout);
     }
 
     static void copyRows(const unsigned char* pixels, std::uint32_t width, std::uint32_t height,
@@ -5277,10 +5301,11 @@ private:
         const bool volume = texture.type == TextureType::Texture3D;
         const std::uint32_t firstLayer = volume ? 0 : region.layer;
         const std::uint32_t layers = volume ? 1 : region.depth;
+        const std::uint32_t barrierCount = volume ? VK_REMAINING_ARRAY_LAYERS : layers;
         VkCommandBuffer commands = transferCommands();
         takeMemory(texture, commands);
         imageBarrier(commands, texture.image, VK_IMAGE_ASPECT_COLOR_BIT, region.mip, 1, firstLayer,
-                layers, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                barrierCount, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         VkBufferImageCopy copy = {};
         copy.bufferRowLength = region.rowLength;
@@ -5298,7 +5323,7 @@ private:
         vkCmdCopyBufferToImage(commands, staging.versions[0].buffer, texture.image,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
         imageBarrier(commands, texture.image, VK_IMAGE_ASPECT_COLOR_BIT, region.mip, 1, firstLayer,
-                layers, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                barrierCount, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         stagingUsed(layout.size);
     }
@@ -5330,13 +5355,16 @@ private:
                         : VK_FILTER_NEAREST;
         const bool volume = texture.type == TextureType::Texture3D;
         const std::uint32_t layers = imageLayers(texture);
+        const std::uint32_t barrierCount = barrierLayers(texture);
         VkCommandBuffer commands = transferCommands();
         for (std::uint32_t mip = 1; mip < texture.mipLevels; ++mip)
         {
-            imageBarrier(commands, texture.image, VK_IMAGE_ASPECT_COLOR_BIT, mip - 1, 1, 0, layers,
-                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-            imageBarrier(commands, texture.image, VK_IMAGE_ASPECT_COLOR_BIT, mip, 1, 0, layers,
-                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            imageBarrier(commands, texture.image, VK_IMAGE_ASPECT_COLOR_BIT, mip - 1, 1, 0,
+                    barrierCount, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            imageBarrier(commands, texture.image, VK_IMAGE_ASPECT_COLOR_BIT, mip, 1, 0,
+                    barrierCount, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 
             VkImageBlit blit = {};
             blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -5357,10 +5385,12 @@ private:
                     texture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
                     filter);
 
-            imageBarrier(commands, texture.image, VK_IMAGE_ASPECT_COLOR_BIT, mip - 1, 1, 0, layers,
-                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            imageBarrier(commands, texture.image, VK_IMAGE_ASPECT_COLOR_BIT, mip, 1, 0, layers,
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            imageBarrier(commands, texture.image, VK_IMAGE_ASPECT_COLOR_BIT, mip - 1, 1, 0,
+                    barrierCount, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            imageBarrier(commands, texture.image, VK_IMAGE_ASPECT_COLOR_BIT, mip, 1, 0,
+                    barrierCount, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         }
     }
 
@@ -6002,7 +6032,7 @@ private:
         const VulkanTexture* texture = textures_.get(handleCast<TextureSlotHandle>(entry.texture));
         if (!texture) return;
         imageBarrier(commands, texture->image, VK_IMAGE_ASPECT_COLOR_BIT, entry.mip, 1, 0,
-                imageLayers(*texture), VK_IMAGE_LAYOUT_GENERAL,
+                barrierLayers(*texture), VK_IMAGE_LAYOUT_GENERAL,
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
 
@@ -6033,7 +6063,7 @@ private:
             if (general) continue;
             takeMemory(*texture, commands);
             imageBarrier(commands, texture->image, VK_IMAGE_ASPECT_COLOR_BIT, binding.mip, 1, 0,
-                    imageLayers(*texture), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    barrierLayers(*texture), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                     VK_IMAGE_LAYOUT_GENERAL);
             rec.generalImages_.push_back(binding);
         }
