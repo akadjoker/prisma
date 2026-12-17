@@ -819,6 +819,31 @@ void checkCommandLists(Driver* driver, PlatformWindow* window, BufferHandle quad
     CHECK(wrongCells(driver, cells, 2) == 0);
     messages = 0;
 
+    pump(window);
+    driver->beginFrame();
+    const CommandListHandle held = driver->createCommandList();
+    const CommandListHandle forgotten = driver->createCommandList();
+    driver->setCommandList(held);
+    {
+        CommandListHandle fromWorker;
+        ct::Thread worker(
+                [&]()
+                {
+                    fromWorker = driver->createCommandList();
+                    driver->setCommandList(held);
+                    driver->setCommandList(forgotten);
+                });
+        worker.join();
+        CHECK(!fromWorker.valid());
+    }
+    driver->setCommandList(CommandListHandle());
+    recordCells(driver, held, pipeline, quad, quadIndices, cells, 0, 2);
+    driver->endFrame();
+    driver->present();
+    CHECK(messages == 3);
+    CHECK(wrongCells(driver, cells, 2) == 0);
+    messages = 0;
+
     driver->destroy(pipeline);
     driver->destroy(vertex);
     driver->destroy(fragment);
@@ -939,6 +964,7 @@ int main(int argc, char** argv)
     desc.vulkan = &vulkan;
     desc.log = captureLog;
     desc.debug = true;
+    desc.asyncQueues = true;
     desc.webProfile = hasArgument(argc, argv, "web");
 
     DriverError error = DriverError::None;

@@ -899,6 +899,8 @@ struct Recording : RecordingState
     FramePools ownPools;
     FramePools* pools = nullptr;
     std::uint32_t segment = 0;
+    std::uint32_t epoch = 0;
+    ct::Atomic<int> users;
 };
 
 // One command buffer in the frame's submission order.
@@ -914,6 +916,20 @@ struct Segment
 };
 
 thread_local Recording* tlsRecording = nullptr;
+thread_local std::uint32_t tlsEpoch = 0;
+// Its address tells the threads apart.
+thread_local char tlsThreadMark = 0;
+
+// Lists record on several threads at once and every draw marks the buffers it uses: the
+// same value, written without a lock.
+inline void markUsed(std::uint64_t& frame, std::uint64_t value)
+{
+#if defined(_MSC_VER)
+    frame = value;
+#else
+    __atomic_store_n(&frame, value, __ATOMIC_RELAXED);
+#endif
+}
 
 // Locks only while other threads may record: the frame has command lists.
 class SharedLock
@@ -1017,8 +1033,9 @@ public:
         if (instance_) vkDestroyInstance(instance_, nullptr);
     }
 
-    DriverError init(bool debug)
+    DriverError init(bool debug, bool asyncQueues)
     {
+        asyncQueues_ = asyncQueues;
         if (!createInstance(debug)) return DriverError::ContextFailed;
         mainWindow_.platform = platform_;
 
@@ -1376,7 +1393,7 @@ public:
             VkBuffer staging)
     {
         BufferVersion& version = buffer.versions[buffer.current];
-        version.lastUsedFrame = frameNumber_;
+        markUsed(version.lastUsedFrame, frameNumber_);
         VkCommandBuffer commands = transferCommands();
         VkBufferCopy region = {};
         region.dstOffset = offset;
@@ -2010,8 +2027,8 @@ public:
         }
         BufferVersion& from = source->versions[source->current];
         BufferVersion& to = destination->versions[destination->current];
-        from.lastUsedFrame = frameNumber_;
-        to.lastUsedFrame = frameNumber_;
+        markUsed(from.lastUsedFrame, frameNumber_);
+        markUsed(to.lastUsedFrame, frameNumber_);
         destination->gpuWritten = true;
 
         VkCommandBuffer commands = transferCommands();
@@ -2036,7 +2053,7 @@ public:
             return;
         }
         BufferVersion& version = buffer->versions[buffer->current];
-        version.lastUsedFrame = frameNumber_;
+        markUsed(version.lastUsedFrame, frameNumber_);
         buffer->gpuWritten = true;
 
         VkCommandBuffer commands = transferCommands();
@@ -2315,7 +2332,7 @@ public:
         query->used[slot] = true;
         query->usedFrame[slot] = frameNumber_;
 
-        VkCommandBuffer commands = cmd();
+        VkCommandBuffer commands = cmd(rec);
         const std::uint32_t index = query->slots[slot];
         if (query->type == QueryType::Occlusion)
         {
@@ -2345,7 +2362,7 @@ public:
         query->active = -1;
         query->sequence[slot] = ++querySequence_;
 
-        VkCommandBuffer commands = cmd();
+        VkCommandBuffer commands = cmd(rec);
         const std::uint32_t index = query->slots[slot];
         if (query->type == QueryType::Occlusion)
         {
@@ -2485,6 +2502,7 @@ public:
         lastMainSegment_ = kMaxSegments;
         ++listEpoch_;
         tlsRecording = nullptr;
+        frameThread_ = &tlsThreadMark;
 
         if (windowReady && offscreen_)
         {
@@ -2537,7 +2555,7 @@ public:
             return;
         }
 
-        VkCommandBuffer commands = cmd();
+        VkCommandBuffer commands = cmd(rec);
         VkRenderingAttachmentInfo colors[RenderPassDesc::kMaxColorTargets] = {};
         VkRenderingAttachmentInfo depth = {};
         VkRenderingInfo rendering = {};
@@ -2802,7 +2820,7 @@ public:
             converted.y = viewport.y + viewport.height;
             converted.height = -viewport.height;
         }
-        vkCmdSetViewport(cmd(), 0, 1, &converted);
+        vkCmdSetViewport(cmd(rec), 0, 1, &converted);
     }
 
     void setScissor(const Rect& rect) override
@@ -2824,7 +2842,7 @@ public:
                 static_cast<std::int32_t>(rec.passOffscreen_ ? rec.passHeight_ - bottom : top);
         scissor.extent.width = static_cast<std::uint32_t>(right - left);
         scissor.extent.height = static_cast<std::uint32_t>(bottom - top);
-        vkCmdSetScissor(cmd(), 0, 1, &scissor);
+        vkCmdSetScissor(cmd(rec), 0, 1, &scissor);
     }
 
     void setStencilReference(std::uint32_t reference) override
@@ -2966,9 +2984,9 @@ public:
         }
         if (!prepareDraw(0, instanceCount, firstInstance)) return;
 
-        VkCommandBuffer commands = cmd();
+        VkCommandBuffer commands = cmd(rec);
         BufferVersion& version = indices->versions[indices->current];
-        version.lastUsedFrame = frameNumber_;
+        markUsed(version.lastUsedFrame, frameNumber_);
         if (rec.indexDirty_)
         {
             vkCmdBindIndexBuffer(commands, version.buffer, 0,
@@ -2988,7 +3006,7 @@ public:
 
         const std::uint32_t step = stride ? stride : sizeof(DrawIndirectCommand);
         BufferVersion& version = arguments->versions[arguments->current];
-        version.lastUsedFrame = frameNumber_;
+        markUsed(version.lastUsedFrame, frameNumber_);
         VkCommandBuffer commands = cmd();
         if (multiDrawIndirect_ || drawCount == 1)
             vkCmdDrawIndirect(commands, version.buffer, offset, drawCount, step);
@@ -3012,9 +3030,9 @@ public:
         }
         if (!prepareDraw(0, 1)) return;
 
-        VkCommandBuffer commands = cmd();
+        VkCommandBuffer commands = cmd(rec);
         BufferVersion& indexVersion = indices->versions[indices->current];
-        indexVersion.lastUsedFrame = frameNumber_;
+        markUsed(indexVersion.lastUsedFrame, frameNumber_);
         if (rec.indexDirty_)
         {
             vkCmdBindIndexBuffer(commands, indexVersion.buffer, 0,
@@ -3024,7 +3042,7 @@ public:
         }
         const std::uint32_t step = stride ? stride : sizeof(DrawIndexedIndirectCommand);
         BufferVersion& version = arguments->versions[arguments->current];
-        version.lastUsedFrame = frameNumber_;
+        markUsed(version.lastUsedFrame, frameNumber_);
         if (multiDrawIndirect_ || drawCount == 1)
             vkCmdDrawIndexedIndirect(commands, version.buffer, offset, drawCount, step);
         else
@@ -3042,8 +3060,8 @@ public:
         if (!arguments || !prepareDraw(0, 1)) return;
         BufferVersion& version = arguments->versions[arguments->current];
         BufferVersion& countVersion = counts->versions[counts->current];
-        version.lastUsedFrame = frameNumber_;
-        countVersion.lastUsedFrame = frameNumber_;
+        markUsed(version.lastUsedFrame, frameNumber_);
+        markUsed(countVersion.lastUsedFrame, frameNumber_);
         vkCmdDrawIndirectCount(cmd(), version.buffer, offset, countVersion.buffer, countOffset,
                 maxDrawCount, stride ? stride : sizeof(DrawIndirectCommand));
     }
@@ -3058,8 +3076,8 @@ public:
         if (!arguments || !bindIndices() || !prepareDraw(0, 1)) return;
         BufferVersion& version = arguments->versions[arguments->current];
         BufferVersion& countVersion = counts->versions[counts->current];
-        version.lastUsedFrame = frameNumber_;
-        countVersion.lastUsedFrame = frameNumber_;
+        markUsed(version.lastUsedFrame, frameNumber_);
+        markUsed(countVersion.lastUsedFrame, frameNumber_);
         vkCmdDrawIndexedIndirectCount(cmd(), version.buffer, offset, countVersion.buffer,
                 countOffset, maxDrawCount, stride ? stride : sizeof(DrawIndexedIndirectCommand));
     }
@@ -3074,10 +3092,10 @@ public:
             return false;
         }
         BufferVersion& indexVersion = indices->versions[indices->current];
-        indexVersion.lastUsedFrame = frameNumber_;
+        markUsed(indexVersion.lastUsedFrame, frameNumber_);
         if (rec.indexDirty_)
         {
-            vkCmdBindIndexBuffer(cmd(), indexVersion.buffer, 0,
+            vkCmdBindIndexBuffer(cmd(rec), indexVersion.buffer, 0,
                     indices->indexFormat == IndexFormat::UInt32 ? VK_INDEX_TYPE_UINT32
                                                                 : VK_INDEX_TYPE_UINT16);
             rec.indexDirty_ = false;
@@ -3117,7 +3135,7 @@ public:
             return;
         }
         rec.computeActive_ = true;
-        writeBarrier(cmd(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+        writeBarrier(cmd(rec), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
         rec.pipeline_ = PipelineHandle();
         rec.boundPipeline_ = VK_NULL_HANDLE;
         rec.boundLayout_ = VK_NULL_HANDLE;
@@ -3196,7 +3214,7 @@ public:
         const VulkanPipeline* pipeline = prepareDispatch(commands);
         if (!pipeline) return;
         BufferVersion& version = arguments->versions[arguments->current];
-        version.lastUsedFrame = frameNumber_;
+        markUsed(version.lastUsedFrame, frameNumber_);
         trackDispatch(*pipeline, commands, version.buffer);
         vkCmdDispatchIndirect(commands, version.buffer, offset);
     }
@@ -3205,7 +3223,7 @@ public:
     {
         Recording& rec = r();
         if (!rec.computeActive_) return;
-        settleImages(cmd());
+        settleImages(cmd(rec));
         rec.computeActive_ = false;
     }
 
@@ -3219,7 +3237,7 @@ public:
             endQuery(rec.openOcclusion_);
         }
         rec.passActive_ = false;
-        VkCommandBuffer commands = cmd();
+        VkCommandBuffer commands = cmd(rec);
         vkCmdEndRendering(commands);
         if (rec.storageUsedInPass_)
         {
@@ -3259,14 +3277,14 @@ public:
     {
         Recording& rec = r();
         if (!rec.openLabels_ || !frameReady_) return;
-        endLabel_(cmd());
+        endLabel_(cmd(rec));
         --rec.openLabels_;
     }
 
     void endFrame() override
     {
         if (!frameReady_) return;
-        tlsRecording = nullptr;
+        releaseList();
         VkCommandBuffer commands = cmd();
         settleImages(commands);
         for (; main_.openLabels_ > 0; --main_.openLabels_) endLabel_(commands);
@@ -3666,7 +3684,7 @@ public:
             return ReadbackHandle();
         }
         BufferVersion& version = source->versions[source->current];
-        version.lastUsedFrame = frameNumber_;
+        markUsed(version.lastUsedFrame, frameNumber_);
         VkBufferCopy region = {};
         region.srcOffset = offset;
         region.size = size;
@@ -4429,9 +4447,10 @@ private:
         return families_[queueIndex(queue)] == families_[0] ? Queue::Graphics : queue;
     }
 
-    VkCommandBuffer cmd()
+    VkCommandBuffer cmd() { return cmd(r()); }
+
+    VkCommandBuffer cmd(Recording& rec)
     {
-        Recording& rec = r();
         if (rec.commands_ || !rec.implicit) return rec.commands_;
         return openMainSegment();
     }
@@ -4465,7 +4484,13 @@ private:
     }
 
     // The frame's own list goes on in a new command buffer, placed after every list so far.
-    VkCommandBuffer openMainSegment()
+#if defined(_MSC_VER)
+    __declspec(noinline)
+#else
+    __attribute__((noinline))
+#endif
+    VkCommandBuffer
+            openMainSegment()
     {
         if (!frameReady_) return VK_NULL_HANDLE;
         Frame& frame = frames_[frameIndex_];
@@ -4580,6 +4605,8 @@ private:
             list.ownPools.current = 0;
             static_cast<RecordingState&>(list) = RecordingState();
             list.commands_ = VK_NULL_HANDLE;
+            list.users.store(0);
+            list.epoch = 0;
         }
         frame.usedLists = 0;
     }
@@ -4599,10 +4626,11 @@ private:
 
     CommandListHandle createCommandList(Queue queue) override
     {
-        if (!caps_.commandLists || !frameReady_ || main_.passActive_ || main_.computeActive_)
+        if (!caps_.commandLists || !frameReady_ || main_.passActive_ || main_.computeActive_ ||
+                !onFrameThread())
         {
-            log("createCommandList: not supported, no frame in progress, or a pass of the frame's "
-                "list is open");
+            log("createCommandList: not supported, no frame in progress, not the thread of "
+                "beginFrame, or a pass of the frame's list is open");
             return CommandListHandle();
         }
         if (segmentCount_ + 2 > kMaxSegments)
@@ -4621,6 +4649,7 @@ private:
         if (segment->queue != Queue::Graphics && lastMainSegment_ < segmentCount_ - 1)
             segment->waits[segment->waitCount++] = lastMainSegment_;
         list->segment = segmentCount_ - 1;
+        list->epoch = listEpoch_;
         list->commands_ = list->buffer;
         beginCommands(list->buffer);
         CommandListHandle handle;
@@ -4639,19 +4668,34 @@ private:
 
     void setCommandList(CommandListHandle handle) override
     {
-        if (!handle.valid())
-        {
-            tlsRecording = nullptr;
-            return;
-        }
-        Recording* list = listOf(handle);
-        if (!list)
+        Recording* list = handle.valid() ? listOf(handle) : nullptr;
+        if (handle.valid() && !list)
         {
             log("setCommandList: not a list of this frame");
             return;
         }
+        if (list == tlsRecording && list) return;
+        releaseList();
+        if (!list) return;
+        if (list->users.fetch_add(1) != 0)
+        {
+            list->users.fetch_sub(1);
+            log("setCommandList: another thread is recording into this list");
+            return;
+        }
         tlsRecording = list;
+        tlsEpoch = list->epoch;
     }
+
+    // The calling thread lets go of its list.
+    void releaseList()
+    {
+        Recording* const list = tlsRecording;
+        tlsRecording = nullptr;
+        if (list && list->owner == this && list->epoch == tlsEpoch) list->users.fetch_sub(1);
+    }
+
+    bool onFrameThread() const { return frameThread_ == &tlsThreadMark; }
 
     void waitCommandList(CommandListHandle other) override
     {
@@ -4664,6 +4708,11 @@ private:
         {
             log("waitCommandList: not a list created before this one, too many waits, or a pass "
                 "is open");
+            return;
+        }
+        if (rec.implicit && !onFrameThread())
+        {
+            log("waitCommandList: a thread without a list must be the thread of beginFrame");
             return;
         }
         if (rec.implicit)
@@ -4763,6 +4812,9 @@ private:
             Segment& segment = segments_[i];
             if (segment.list)
             {
+                if (segment.list->users.load() != 0)
+                    log("endFrame: a thread still records into a command list; call "
+                        "setCommandList(CommandListHandle()) when it is done");
                 tlsRecording = segment.list;
                 if (segment.list->passActive_ || segment.list->computeActive_)
                 {
@@ -5252,7 +5304,7 @@ private:
                 return false;
             }
             BufferVersion& version = buffer->versions[buffer->current];
-            version.lastUsedFrame = frameNumber_;
+            markUsed(version.lastUsedFrame, frameNumber_);
             buffers[i] = version.buffer;
             ranges[i] = binding.size;
             offsets[i] = binding.offset;
@@ -5330,12 +5382,12 @@ private:
                 return nullptr;
             }
             BufferVersion& version = buffer->versions[buffer->current];
-            version.lastUsedFrame = frameNumber_;
+            markUsed(version.lastUsedFrame, frameNumber_);
             buffers[i] = version.buffer;
             offsets[i] = rec.vertexOffsets_[i];
         }
 
-        VkCommandBuffer commands = cmd();
+        VkCommandBuffer commands = cmd(rec);
         if (rec.boundPipeline_ != pipeline->pipeline)
         {
             vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->pipeline);
@@ -5558,7 +5610,7 @@ private:
                 return false;
             }
             BufferVersion& version = buffer->versions[buffer->current];
-            version.lastUsedFrame = frameNumber_;
+            markUsed(version.lastUsedFrame, frameNumber_);
             buffer->gpuWritten = true;
             infos[i].buffer = version.buffer;
             infos[i].offset = binding.offset;
@@ -6174,7 +6226,7 @@ private:
     void pickQueues(const ct::Vector<VkQueueFamilyProperties>& families, std::uint32_t graphics)
     {
         families_[0] = families_[1] = families_[2] = graphics;
-        for (std::uint32_t f = 0; f < families.size(); ++f)
+        for (std::uint32_t f = 0; asyncQueues_ && f < families.size(); ++f)
         {
             const VkQueueFlags flags = families[f].queueFlags;
             const VkExtent3D grain = families[f].minImageTransferGranularity;
@@ -6960,6 +7012,8 @@ private:
     std::uint32_t sharedFamilies_[3] = {};
     std::uint32_t sharedCount_ = 0;
     bool listsOpen_ = false;
+    const char* frameThread_ = nullptr;
+    bool asyncQueues_ = false;
     Recording main_;
     Segment segments_[kMaxSegments];
     std::uint32_t segmentCount_ = 0;
@@ -6985,7 +7039,7 @@ Driver* createVulkanDriver(const DriverDesc& desc, DriverError* error)
     }
 
     VulkanDriver* driver = new VulkanDriver(*vulkan, desc.log, desc.blobCache);
-    *error = driver->init(desc.debug);
+    *error = driver->init(desc.debug, desc.asyncQueues);
     if (*error != DriverError::None)
     {
         delete driver;

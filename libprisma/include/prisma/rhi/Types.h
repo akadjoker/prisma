@@ -69,6 +69,11 @@ struct DriverDesc
     // Limits the capabilities to what WebGL 2 (OpenGL ES 3.0) offers, so a desktop build
     // exercises the same paths as the web.
     bool webProfile = false;
+    // Vulkan: also opens the device's compute and transfer queues, when it has them, for
+    // Compute and Transfer command lists (Caps::asyncCompute, asyncTransfer). Off, those
+    // lists run on the graphics queue: one queue, and resources owned by it alone, which
+    // records a little faster.
+    bool asyncQueues = false;
     BlobCache blobCache;
 };
 
