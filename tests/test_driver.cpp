@@ -551,6 +551,34 @@ int main(int argc, char** argv)
         CHECK(flatDepth.valid());
         CHECK(flatBlend.valid());
 
+        {
+            PipelineDesc twinDesc = flatPipelineDesc;
+            twinDesc.blend = false;
+            const PipelineHandle first = driver->createPipeline(twinDesc);
+            twinDesc.cullMode = CullMode::Back;
+            const PipelineHandle second = driver->createPipeline(twinDesc);
+            CHECK(first.valid() && second.valid());
+            driver->destroy(first);
+            for (int round = 0; round < 2; ++round)
+            {
+                messages = 0;
+                pump(window);
+                driver->beginFrame();
+                driver->beginRenderPass(RenderPassDesc());
+                driver->bindUniformBuffer(2, params, kParamGreen * stride, sizeof(Params));
+                driver->bindPipeline(round == 0 ? second : flat);
+                driver->bindVertexBuffer(0, buffer, 0);
+                driver->draw(3, 0);
+                driver->endRenderPass();
+                CHECK(pixelIs(160, 120, 0, 255, 0));
+                driver->endFrame();
+                driver->present();
+                CHECK(messages == 0);
+                if (messages) printf("unexpected: %s\n", lastMessage);
+                driver->destroy(second);
+            }
+        }
+
         RenderPassDesc black;
         messages = 0;
         pump(window);

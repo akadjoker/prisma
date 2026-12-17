@@ -4,6 +4,7 @@
 #include "prisma/rhi/gl/GL.h"
 #include "prisma/rhi/gl/GLState.h"
 
+#include <ct/hashmap.hpp>
 #include <ct/vector.hpp>
 
 #include <ct/thread.hpp>
@@ -419,6 +420,47 @@ struct GLPendingLink
         glFinish();
         if (link->state.exchange(kDone, std::memory_order_acq_rel) == kAbandoned) delete link;
     }
+};
+
+// What a linked program depends on: its shaders, the captured outputs and the slots of the
+// named bindings. Pipelines that only differ in fixed-function state share one program.
+struct GLProgramKey
+{
+    ct::Vector<char> bytes;
+    std::uint64_t hashed = 0;
+
+    void add(const void* data, std::size_t size)
+    {
+        const char* text = static_cast<const char*>(data);
+        for (std::size_t i = 0; i < size; ++i) bytes.push_back(text[i]);
+    }
+
+    void addName(const char* name)
+    {
+        if (name) add(name, strlen(name));
+        bytes.push_back('\0');
+    }
+
+    void finish()
+    {
+        hashed = 1469598103934665603ull;
+        for (std::size_t i = 0; i < bytes.size(); ++i)
+            hashed = (hashed ^ static_cast<unsigned char>(bytes[i])) * 1099511628211ull;
+    }
+
+    bool operator==(const GLProgramKey& other) const
+    {
+        if (hashed != other.hashed || bytes.size() != other.bytes.size()) return false;
+        return bytes.empty() || memcmp(bytes.data(), other.bytes.data(), bytes.size()) == 0;
+    }
+
+    std::uint64_t hash() const { return hashed; }
+};
+
+struct GLProgramUse
+{
+    GLProgramKey key;
+    std::uint32_t pipelines = 0;
 };
 
 struct GLPipeline
@@ -880,7 +922,8 @@ public:
         for (GLPipeline& pipeline: pipelines_)
         {
             waitForLink(pipeline);
-            glDeleteProgram(pipeline.program);
+            if (pipeline.compute) glDeleteProgram(pipeline.program);
+            else releaseProgram(pipeline.program);
             glDeleteVertexArrays(1, &pipeline.vertexArray);
         }
         for (GLShader& shader: shaders_) glDeleteShader(shader.id);
@@ -1442,7 +1485,7 @@ public:
     }
 
     // Validates desc and attaches its shaders to a new program, which is left to be linked.
-    bool beginPipeline(const PipelineDesc& desc, GLPipeline& pipeline)
+    bool beginPipeline(const PipelineDesc& desc, GLPipeline& pipeline, GLuint shared = 0)
     {
         const GLShader* vertex = shaders_.get(handleCast<ShaderSlot>(desc.vertexShader));
         const GLShader* fragment = shaders_.get(handleCast<ShaderSlot>(desc.fragmentShader));
@@ -1509,6 +1552,12 @@ public:
             return false;
         }
 
+        if (shared)
+        {
+            pipeline.program = shared;
+            pipeline.feedback = desc.feedbackVaryingCount > 0;
+            return true;
+        }
         pipeline.program = glCreateProgram();
         const bool extraStages = geometry || control;
         const GLuint vertexId = extraStages && vertex->innerId ? vertex->innerId : vertex->id;
@@ -1532,7 +1581,7 @@ public:
     }
 
     // Everything after the link: checks it and sets up the bindings and the vertex array.
-    bool finishPipeline(const PipelineDesc& desc, GLPipeline& pipeline)
+    bool finishPipeline(const PipelineDesc& desc, GLPipeline& pipeline, bool shared = false)
     {
         const GLShader* vertex = shaders_.get(handleCast<ShaderSlot>(desc.vertexShader));
         const GLShader* fragment = shaders_.get(handleCast<ShaderSlot>(desc.fragmentShader));
@@ -1554,7 +1603,7 @@ public:
                 (desc.tessEvalShader.valid() && !evaluation))
         {
             log("createPipeline: a shader was destroyed before the pipeline was linked");
-            glDeleteProgram(pipeline.program);
+            if (!shared) glDeleteProgram(pipeline.program);
             return false;
         }
         const bool patches = desc.topology == Topology::Patches;
@@ -1564,11 +1613,14 @@ public:
                                             ? evaluation->innerId
                                     : evaluation ? evaluation->id
                                                  : 0;
-        glDetachShader(pipeline.program, vertexId);
-        glDetachShader(pipeline.program, fragment ? fragment->id : emptyFragmentShader());
-        if (geometry) glDetachShader(pipeline.program, geometry->id);
-        if (control) glDetachShader(pipeline.program, control->id);
-        if (evaluation) glDetachShader(pipeline.program, evaluationId);
+        if (!shared)
+        {
+            glDetachShader(pipeline.program, vertexId);
+            glDetachShader(pipeline.program, fragment ? fragment->id : emptyFragmentShader());
+            if (geometry) glDetachShader(pipeline.program, geometry->id);
+            if (control) glDetachShader(pipeline.program, control->id);
+            if (evaluation) glDetachShader(pipeline.program, evaluationId);
+        }
 
         GLint linked = GL_FALSE;
         glGetProgramiv(pipeline.program, GL_LINK_STATUS, &linked);
@@ -1577,7 +1629,7 @@ public:
             char message[1024];
             glGetProgramInfoLog(pipeline.program, sizeof(message), nullptr, message);
             log(message);
-            glDeleteProgram(pipeline.program);
+            if (!shared) glDeleteProgram(pipeline.program);
             return false;
         }
 
@@ -1698,8 +1750,11 @@ public:
                 (control && !applyBindings(pipeline.program, *control)) ||
                 (evaluation && !applyBindings(pipeline.program, *evaluation)))
         {
-            state_.programDeleted(pipeline.program);
-            glDeleteProgram(pipeline.program);
+            if (!shared)
+            {
+                state_.programDeleted(pipeline.program);
+                glDeleteProgram(pipeline.program);
+            }
             return false;
         }
         glGenVertexArrays(1, &pipeline.vertexArray);
@@ -1735,16 +1790,84 @@ public:
 
     PipelineHandle createPipeline(const PipelineDesc& desc) override
     {
+        GLProgramKey key = programKey(desc);
+        const GLuint* cached = programs_.find(key);
+        const GLuint shared = cached ? *cached : 0;
         GLPipeline pipeline;
-        if (!beginPipeline(desc, pipeline)) return PipelineHandle();
-        glLinkProgram(pipeline.program);
-        if (!finishPipeline(desc, pipeline)) return PipelineHandle();
+        if (!beginPipeline(desc, pipeline, shared)) return PipelineHandle();
+        if (!shared) glLinkProgram(pipeline.program);
+        if (!finishPipeline(desc, pipeline, shared != 0)) return PipelineHandle();
+        keepProgram(key, pipeline.program);
         return handleCast<PipelineHandle>(pipelines_.insert(pipeline));
+    }
+
+    GLProgramKey programKey(const PipelineDesc& desc) const
+    {
+        GLProgramKey key;
+        const ShaderHandle stages[5] = { desc.vertexShader, desc.fragmentShader,
+            desc.geometryShader, desc.tessControlShader, desc.tessEvalShader };
+        for (const ShaderHandle& stage: stages) key.add(&stage, sizeof stage);
+        key.add(&desc.feedbackVaryingCount, sizeof desc.feedbackVaryingCount);
+        for (std::uint32_t i = 0; desc.feedbackVaryings && i < desc.feedbackVaryingCount; ++i)
+            key.addName(desc.feedbackVaryings[i]);
+        key.add(&desc.uniformBlockCount, sizeof desc.uniformBlockCount);
+        for (std::uint32_t i = 0; i < desc.uniformBlockCount && i < PipelineDesc::kMaxUniformBlocks;
+                ++i)
+        {
+            key.add(&desc.uniformBlocks[i].slot, sizeof desc.uniformBlocks[i].slot);
+            key.addName(desc.uniformBlocks[i].name);
+        }
+        key.add(&desc.textureCount, sizeof desc.textureCount);
+        for (std::uint32_t i = 0; i < desc.textureCount && i < PipelineDesc::kMaxTextures; ++i)
+        {
+            key.add(&desc.textures[i].slot, sizeof desc.textures[i].slot);
+            key.addName(desc.textures[i].name);
+        }
+        key.add(&desc.storageBufferCount, sizeof desc.storageBufferCount);
+        for (std::uint32_t i = 0;
+                i < desc.storageBufferCount && i < PipelineDesc::kMaxStorageBuffers; ++i)
+        {
+            key.add(&desc.storageBuffers[i].slot, sizeof desc.storageBuffers[i].slot);
+            key.addName(desc.storageBuffers[i].name);
+        }
+        key.finish();
+        return key;
+    }
+
+    void keepProgram(const GLProgramKey& key, GLuint program)
+    {
+        GLProgramUse* use = programUses_.find(program);
+        if (use)
+        {
+            ++use->pipelines;
+            return;
+        }
+        if (programs_.contains(key)) return;
+        programs_.put(key, program);
+        GLProgramUse added;
+        added.key = key;
+        added.pipelines = 1;
+        programUses_.put(program, added);
+    }
+
+    void releaseProgram(GLuint program)
+    {
+        if (!program) return;
+        GLProgramUse* use = programUses_.find(program);
+        if (use && --use->pipelines > 0) return;
+        if (use)
+        {
+            programs_.erase(use->key);
+            programUses_.erase(program);
+        }
+        state_.programDeleted(program);
+        glDeleteProgram(program);
     }
 
     PipelineHandle createPipelineDeferred(const PipelineDesc& desc) override
     {
-        if (!platform_.runShared) return createPipeline(desc);
+        if (!platform_.runShared || programs_.contains(programKey(desc)))
+            return createPipeline(desc);
         GLPipeline pipeline;
         if (!beginPipeline(desc, pipeline)) return PipelineHandle();
         GLPendingLink* link = new GLPendingLink();
@@ -1772,6 +1895,7 @@ public:
         if (!link->done()) return PipelineStatus::Pending;
         pipeline->pending = nullptr;
         const bool finished = finishPipeline(link->desc, *pipeline);
+        if (finished) keepProgram(programKey(link->desc), pipeline->program);
         delete link;
         if (finished) return PipelineStatus::Ready;
         pipeline->program = 0;
@@ -1841,9 +1965,14 @@ public:
         GLPipeline* pipeline = pipelines_.get(slot);
         if (!pipeline) return;
         waitForLink(*pipeline);
-        glDeleteProgram(pipeline->program);
+        if (pipeline->compute)
+        {
+            glDeleteProgram(pipeline->program);
+            state_.programDeleted(pipeline->program);
+        }
+        else
+            releaseProgram(pipeline->program);
         glDeleteVertexArrays(1, &pipeline->vertexArray);
-        state_.programDeleted(pipeline->program);
         state_.vertexArrayDeleted(pipeline->vertexArray);
         pipelines_.erase(slot);
     }
@@ -3624,6 +3753,8 @@ private:
     ct::Vector<GLFramebuffer> framebuffers_;
     ct::Vector<TextureHandle> restrictedTextures_;
     GLbitfield pendingBarriers_ = 0;
+    ct::HashMap<GLProgramKey, GLuint> programs_;
+    ct::HashMap<GLuint, GLProgramUse> programUses_;
     GLuint colorResolves_[RenderPassDesc::kMaxColorTargets] = {};
     GLuint copyFramebuffers_[2] = { 0, 0 };
     GLuint clearFramebuffer_ = 0;
