@@ -664,6 +664,29 @@ void checkBufferAddresses(Driver* driver, PlatformWindow* window)
     driver->destroy(shader);
 }
 
+void checkMemoryUsage(Driver* driver)
+{
+    messages = 0;
+    const MemoryUsage before = driver->memoryUsage();
+    const std::uint32_t size = 64u * 1024u * 1024u;
+    BufferDesc desc;
+    desc.usage = BufferUsage::Vertex;
+    desc.size = size;
+    const BufferHandle buffer = driver->createBuffer(desc);
+    CHECK(buffer.valid());
+    const MemoryUsage during = driver->memoryUsage();
+    driver->destroy(buffer);
+    const MemoryUsage after = driver->memoryUsage();
+    printf("memory: budget %llu MB, used %llu MB, %llu MB with a 64 MB buffer, system budget %d\n",
+            static_cast<unsigned long long>(during.budget >> 20),
+            static_cast<unsigned long long>(before.usage >> 20),
+            static_cast<unsigned long long>(during.usage >> 20), driver->caps().memoryBudget);
+    CHECK(during.usage >= before.usage + size);
+    CHECK(driver->type() != DriverType::Vulkan || during.budget > during.usage);
+    if (driver->type() != DriverType::Vulkan) CHECK(after.usage == before.usage);
+    CHECK(messages == 0);
+}
+
 struct CellPush
 {
     float red;
@@ -1268,6 +1291,7 @@ int main(int argc, char** argv)
         checkBindless(driver, window, quad, quadIndices);
         if (driver->caps().compute) checkBufferAddresses(driver, window);
         checkCommandLists(driver, window, quad, quadIndices);
+        checkMemoryUsage(driver);
 
         if (driver->caps().compute)
         {

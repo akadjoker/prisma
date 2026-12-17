@@ -109,6 +109,13 @@ enum class Queue : std::uint8_t
     Transfer
 };
 
+// Device memory, in bytes: what the application may use and what it uses now.
+struct MemoryUsage
+{
+    std::uint64_t budget = 0;
+    std::uint64_t usage = 0;
+};
+
 struct CommandListHandle
 {
     std::uint32_t id = 0;

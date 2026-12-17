@@ -53,6 +53,9 @@ struct Caps
     // transfer lists. asyncCompute and asyncTransfer: those lists run on queues of their own,
     // beside the graphics work; without them they run on the graphics queue, in order.
     bool commandLists = false;
+    // Driver::memoryUsage gives the budget the system grants the application; without it the
+    // budget is an estimate from the size of the memory, or 0 when unknown.
+    bool memoryBudget = false;
     bool asyncCompute = false;
     bool asyncTransfer = false;
     std::uint32_t maxTextureSize = 0;

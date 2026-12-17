@@ -58,6 +58,7 @@ bool VulkanMemory::createBlock(VkDeviceSize size, std::uint32_t type, VulkanMemo
     flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
     if (deviceAddress_ && kind == VulkanMemoryKind::Buffer) info.pNext = &flags;
     if (vkAllocateMemory(device_, &info, nullptr, &block->memory) != VK_SUCCESS) return false;
+    heapBytes_[properties_.memoryTypes[type].heapIndex].fetch_add(size);
 
     const bool visible = (properties_.memoryTypes[type].propertyFlags &
                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
@@ -65,6 +66,7 @@ bool VulkanMemory::createBlock(VkDeviceSize size, std::uint32_t type, VulkanMemo
             vkMapMemory(device_, block->memory, 0, VK_WHOLE_SIZE, 0, &block->mapped) != VK_SUCCESS)
     {
         vkFreeMemory(device_, block->memory, nullptr);
+        heapBytes_[properties_.memoryTypes[type].heapIndex].fetch_sub(size);
         return false;
     }
     return true;
@@ -74,6 +76,7 @@ void VulkanMemory::releaseBlock(const Block& block) const
 {
     if (block.mapped) vkUnmapMemory(device_, block.memory);
     vkFreeMemory(device_, block.memory, nullptr);
+    heapBytes_[properties_.memoryTypes[block.type].heapIndex].fetch_sub(block.size);
 }
 
 void VulkanMemory::fill(const Block& block, std::uint64_t offset, VkDeviceSize size,

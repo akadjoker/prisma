@@ -38,6 +38,14 @@ public:
             VulkanMemoryKind kind, VulkanAllocation* allocation);
     void free(const VulkanAllocation& allocation);
 
+    // Bytes of device memory this allocator holds in a heap.
+    std::uint64_t heapBytes(std::uint32_t heap) const
+    {
+        return heap < VK_MAX_MEMORY_HEAPS ? heapBytes_[heap].load() : 0;
+    }
+
+    const VkPhysicalDeviceMemoryProperties& properties() const { return properties_; }
+
     std::uint32_t blockCount() const
     {
         ct::LockGuard guard(mutex_);
@@ -74,6 +82,7 @@ private:
     FreeRanges ranges_;
     std::uint32_t nextId_ = 1;
     bool deviceAddress_ = false;
+    mutable ct::Atomic<std::uint64_t> heapBytes_[VK_MAX_MEMORY_HEAPS];
 };
 
 } // namespace prisma

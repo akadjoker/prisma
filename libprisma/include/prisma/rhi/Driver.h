@@ -132,6 +132,11 @@ public:
     // does it after a while without new pipelines and when it is destroyed.
     virtual void savePipelineCache() {}
 
+    // Video memory: the budget for this application and what it uses (Caps::memoryBudget). On
+    // a GPU sharing system memory the numbers are of that memory. Cheap enough to call every
+    // frame, to decide what to stream in or drop.
+    virtual MemoryUsage memoryUsage() const { return MemoryUsage(); }
+
     // Command lists (Caps::commandLists). Inside a frame, on the thread that called beginFrame:
     // reserves the next place in the order the frame's commands reach the GPU, after everything
     // recorded so far; what that thread records later without a list goes after it. A Compute

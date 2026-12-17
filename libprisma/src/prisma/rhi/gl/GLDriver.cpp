@@ -106,6 +106,7 @@ struct GLTexture
     mutable bool mipRestricted = false;
     std::uint64_t viewFormats = 0;
     std::uint32_t requestedUsage = 0;
+    std::uint64_t bytes = 0;
 };
 
 struct GLAttachment
@@ -1063,6 +1064,7 @@ public:
         buffer.indexFormat = desc.indexFormat;
         glGenBuffers(1, &buffer.id);
         buffer.versions[0] = buffer.id;
+        usedBytes_ += buffer.size;
         buffer.stream = desc.update == BufferUpdate::Stream && desc.usage != BufferUsage::Storage &&
                         desc.usage != BufferUsage::Indirect;
 #ifdef __EMSCRIPTEN__
@@ -1406,6 +1408,7 @@ public:
                     format.internal, static_cast<GLsizei>(desc.width),
                     static_cast<GLsizei>(desc.height));
             label(GL_RENDERBUFFER, texture.id, desc.debugName);
+            countTexture(texture);
             return handleCast<TextureHandle>(textures_.insert(texture));
         }
         glGenTextures(1, &texture.id);
@@ -1432,7 +1435,26 @@ public:
                 glGenerateMipmap(texture.target);
         }
         label(GL_TEXTURE, texture.id, desc.debugName);
+        countTexture(texture);
         return handleCast<TextureHandle>(textures_.insert(texture));
+    }
+
+    // The memory the driver created, as Godot's GLES3 backend counts it: GL tells no budget.
+    MemoryUsage memoryUsage() const override
+    {
+        MemoryUsage usage;
+        usage.usage = usedBytes_;
+        return usage;
+    }
+
+    void countTexture(GLTexture& texture)
+    {
+        texture.bytes = 0;
+        for (std::uint32_t mip = 0; mip < texture.mipLevels; ++mip)
+            texture.bytes += static_cast<std::uint64_t>(levelBytes(texture.format,
+                                     mipSize(texture.width, mip), mipSize(texture.height, mip))) *
+                             layerCount(texture, mip) * texture.samples;
+        usedBytes_ += texture.bytes;
     }
 
     std::uint32_t usageFor(const GLTexture& texture, TextureFormat format) const
@@ -1459,6 +1481,7 @@ public:
 #else
         settleWrites(GL_ALL_BARRIER_BITS);
         GLTexture view = *source;
+        view.bytes = 0;
         for (GLuint& mip: view.mipViews) mip = 0;
         view.mipRestricted = false;
         view.format = format;
@@ -2253,6 +2276,7 @@ public:
         for (GLuint id: buffer->versions)
         {
             if (!id) continue;
+            usedBytes_ -= buffer->size;
             glDeleteBuffers(1, &id);
             state_.bufferDeleted(id);
         }
@@ -2304,6 +2328,7 @@ public:
             state_.framebufferDeleted(framebuffers_[i - 1].id);
             framebuffers_.erase(framebuffers_.begin() + (i - 1));
         }
+        usedBytes_ -= texture->bytes;
         if (texture->samples > 1) glDeleteRenderbuffers(1, &texture->id);
         else
         {
@@ -4099,7 +4124,11 @@ private:
         const std::uint32_t end = offset + size;
         const bool whole = offset == 0 && size == buffer->size;
         const bool created = buffer->versions[next] == 0;
-        if (created) glGenBuffers(1, &buffer->versions[next]);
+        if (created)
+        {
+            glGenBuffers(1, &buffer->versions[next]);
+            usedBytes_ += buffer->size;
+        }
         if (created || whole)
         {
             GLenum target = GL_COPY_WRITE_BUFFER;
@@ -4470,6 +4499,7 @@ private:
     mutable bool contextLost_ = false;
     static constexpr std::uint64_t kLinkWaitMs = 10000;
     std::uint64_t frameNumber_ = 0;
+    std::uint64_t usedBytes_ = 0;
     bool mainSwapped_ = false;
     std::uint64_t querySequence_ = 0;
     bool occlusionActive_ = false;

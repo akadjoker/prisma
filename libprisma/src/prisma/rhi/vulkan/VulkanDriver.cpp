@@ -4624,6 +4624,38 @@ private:
         frame.usedLists = 0;
     }
 
+    // Over the device-local heaps. With VK_EXT_memory_budget the system's numbers; without it
+    // 80 % of the heap and the memory this driver holds, as VMA's vmaGetHeapBudgets does.
+    MemoryUsage memoryUsage() const override
+    {
+        const VkPhysicalDeviceMemoryProperties& memory = memory_.properties();
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {};
+        budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+        if (caps_.memoryBudget)
+        {
+            VkPhysicalDeviceMemoryProperties2 properties = {};
+            properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+            properties.pNext = &budget;
+            vkGetPhysicalDeviceMemoryProperties2(physicalDevice_, &properties);
+        }
+        MemoryUsage usage;
+        for (std::uint32_t heap = 0; heap < memory.memoryHeapCount; ++heap)
+        {
+            if (!(memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
+            if (caps_.memoryBudget)
+            {
+                usage.budget += budget.heapBudget[heap];
+                usage.usage += budget.heapUsage[heap];
+            }
+            else
+            {
+                usage.budget += memory.memoryHeaps[heap].size * 8 / 10;
+                usage.usage += memory_.heapBytes(heap);
+            }
+        }
+        return usage;
+    }
+
     CommandListHandle createCommandList(Queue queue) override
     {
         if (!caps_.commandLists || !frameReady_ || main_.passActive_ || main_.computeActive_ ||
@@ -6092,6 +6124,8 @@ private:
                 physicalDevice_ = devices[d];
                 queueFamily_ = family;
                 pickQueues(families, family);
+                caps_.memoryBudget =
+                        hasDeviceExtension(devices[d], VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
                 timestampMask_ = families[family].timestampValidBits >= 64
                                          ? ~0ull
                                          : (1ull << families[family].timestampValidBits) - 1;
@@ -6221,6 +6255,18 @@ private:
         caps_.maxBindlessSamplers = caps_.bindless ? samplers : 0;
     }
 
+    static bool hasDeviceExtension(VkPhysicalDevice device, const char* name)
+    {
+        std::uint32_t count = 0;
+        vkEnumerateDeviceExtensionProperties(device, nullptr, &count, nullptr);
+        ct::Vector<VkExtensionProperties> extensions;
+        extensions.resize(count);
+        vkEnumerateDeviceExtensionProperties(device, nullptr, &count, extensions.data());
+        for (const VkExtensionProperties& extension: extensions)
+            if (strcmp(extension.extensionName, name) == 0) return true;
+        return false;
+    }
+
     // A compute family without graphics and a transfer family with neither, when the device
     // has them; otherwise those lists run on the graphics queue.
     void pickQueues(const ct::Vector<VkQueueFamilyProperties>& families, std::uint32_t graphics)
@@ -6290,15 +6336,18 @@ private:
         enabled.fragmentStoresAndAtomics = fragmentStores_;
         enabled.vertexPipelineStoresAndAtomics = vertexStores_;
 
-        const char* const extension = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+        const char* extensions[2];
+        std::uint32_t extensionCount = 0;
+        if (!offscreen_) extensions[extensionCount++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+        if (caps_.memoryBudget) extensions[extensionCount++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
         VkDeviceCreateInfo info = {};
         info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         info.pNext = &features13;
         info.pEnabledFeatures = &enabled;
         info.queueCreateInfoCount = queueCount;
         info.pQueueCreateInfos = queues;
-        info.enabledExtensionCount = offscreen_ ? 0 : 1;
-        info.ppEnabledExtensionNames = offscreen_ ? nullptr : &extension;
+        info.enabledExtensionCount = extensionCount;
+        info.ppEnabledExtensionNames = extensionCount ? extensions : nullptr;
         if (vkCreateDevice(physicalDevice_, &info, nullptr, &device_) != VK_SUCCESS)
         {
             log("Vulkan: could not create the device");
