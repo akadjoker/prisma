@@ -736,8 +736,8 @@ public:
                 if (frames_[i].inFlight) vkDestroyFence(device_, frames_[i].inFlight, nullptr);
             }
             for (std::uint32_t i = 0; i < kFramesInFlight; ++i)
-                if (descriptorPools_[i])
-                    vkDestroyDescriptorPool(device_, descriptorPools_[i], nullptr);
+                for (std::size_t p = 0; p < descriptorPools_[i].pools.size(); ++p)
+                    vkDestroyDescriptorPool(device_, descriptorPools_[i].pools[p], nullptr);
             if (textureSetPool_) vkDestroyDescriptorPool(device_, textureSetPool_, nullptr);
             if (occlusionPool_) vkDestroyQueryPool(device_, occlusionPool_, nullptr);
             if (timePool_) vkDestroyQueryPool(device_, timePool_, nullptr);
@@ -1989,7 +1989,10 @@ public:
             return;
         waitedFrame_ = frameNumber_;
         collectGarbage(false);
-        vkResetDescriptorPool(device_, descriptorPools_[frameIndex_], 0);
+        FramePools& pools = descriptorPools_[frameIndex_];
+        for (std::size_t p = 0; p < pools.pools.size() && p <= pools.current; ++p)
+            vkResetDescriptorPool(device_, pools.pools[p], 0);
+        pools.current = 0;
         lastSet_ = VK_NULL_HANDLE;
         lastTextureSet_ = VK_NULL_HANDLE;
 
@@ -3415,7 +3418,8 @@ private:
             if (item.imageSetLayout)
                 vkDestroyDescriptorSetLayout(device_, item.imageSetLayout, nullptr);
             if (item.buffer) vkDestroyBuffer(device_, item.buffer, nullptr);
-            if (item.view || item.sampler) textureSetsStale_ = true;
+            if (item.view) deadViews_.push_back(item.view);
+            if (item.sampler) deadSamplers_.push_back(item.sampler);
             if (item.descriptorPool) vkDestroyDescriptorPool(device_, item.descriptorPool, nullptr);
             if (item.view) vkDestroyImageView(device_, item.view, nullptr);
             if (item.image) vkDestroyImage(device_, item.image, nullptr);
@@ -3426,6 +3430,36 @@ private:
             if (item.queryKind == 2) freeTime_.push_back(item.querySlot);
         }
         garbage_.resize(kept);
+        forgetTextureSets();
+    }
+
+    void forgetTextureSets()
+    {
+        if (deadViews_.empty() && deadSamplers_.empty()) return;
+        ct::Vector<TextureSetKey> dead;
+        ct::Vector<VkDescriptorSet> sets;
+        for (auto entry = textureSets_.begin(); entry != textureSets_.end(); ++entry)
+        {
+            const TextureSetKey& key = entry->key;
+            bool uses = false;
+            for (std::uint32_t i = 0; !uses && i < key.count; ++i)
+            {
+                for (std::size_t v = 0; !uses && v < deadViews_.size(); ++v)
+                    uses = key.views[i] == deadViews_[v];
+                for (std::size_t v = 0; !uses && v < deadSamplers_.size(); ++v)
+                    uses = key.samplers[i] == deadSamplers_[v];
+            }
+            if (!uses) continue;
+            dead.push_back(key);
+            sets.push_back(entry->value);
+            if (entry->value == lastTextureSet_) lastTextureSet_ = VK_NULL_HANDLE;
+        }
+        for (std::size_t i = 0; i < dead.size(); ++i) textureSets_.erase(dead[i]);
+        if (!sets.empty() && textureSetPool_)
+            vkFreeDescriptorSets(device_, textureSetPool_, static_cast<std::uint32_t>(sets.size()),
+                    sets.data());
+        deadViews_.clear();
+        deadSamplers_.clear();
     }
 
     VkFormat textureFormat(TextureFormat format) const
@@ -3799,7 +3833,6 @@ private:
                 lastSamplers_[i] = samplers[i];
             }
             lastTextureSetLayout_ = pipeline.textureSetLayout;
-            if (textureSetsStale_) retireTextureSets();
             const VkDescriptorSet* cached = textureSets_.find(key);
             if (cached) lastTextureSet_ = *cached;
             else
@@ -3834,12 +3867,11 @@ private:
     }
 
     // The texture sets outlive the frame: a set is written once and found again by what
-    // it holds. They live in a pool of their own, dropped whole when a view or a sampler
-    // dies (its handle may come back for another texture) or when the pool fills up; the
-    // old pool waits for the frames in flight like any other garbage.
+    // it holds. They live in a pool of their own; a set is freed once a view or sampler it
+    // holds is gone, and the whole pool is dropped when it fills up, waiting for the frames
+    // in flight like any other garbage.
     void retireTextureSets()
     {
-        textureSetsStale_ = false;
         textureSets_.clear();
         lastTextureSet_ = VK_NULL_HANDLE;
         if (!textureSetPool_) return;
@@ -3860,6 +3892,7 @@ private:
                     kTextureSetPoolSets * 16 };
                 VkDescriptorPoolCreateInfo info = {};
                 info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+                info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
                 info.maxSets = kTextureSetPoolSets;
                 info.poolSizeCount = 1;
                 info.pPoolSizes = &size;
@@ -3908,17 +3941,8 @@ private:
 
         if (!sameSet)
         {
-            VkDescriptorSetAllocateInfo allocate = {};
-            allocate.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-            allocate.descriptorPool = descriptorPools_[frameIndex_];
-            allocate.descriptorSetCount = 1;
-            allocate.pSetLayouts = &pipeline.setLayout;
-            if (vkAllocateDescriptorSets(device_, &allocate, &lastSet_) != VK_SUCCESS)
-            {
-                lastSet_ = VK_NULL_HANDLE;
-                log("draw: out of descriptor sets for this frame");
-                return false;
-            }
+            lastSet_ = allocateSet(pipeline.setLayout);
+            if (!lastSet_) return false;
 
             VkDescriptorBufferInfo infos[PipelineDesc::kMaxUniformBlocks] = {};
             VkWriteDescriptorSet writes[PipelineDesc::kMaxUniformBlocks] = {};
@@ -4097,20 +4121,38 @@ private:
             vkDestroyDescriptorSetLayout(device_, pipeline.imageSetLayout, nullptr);
     }
 
+    // Each frame owns a list of pools: a full pool moves the frame on to the next one,
+    // made when first needed, and the frame resets all it used once its fence is waited.
     VkDescriptorSet allocateSet(VkDescriptorSetLayout layout)
     {
-        VkDescriptorSetAllocateInfo allocate = {};
-        allocate.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-        allocate.descriptorPool = descriptorPools_[frameIndex_];
-        allocate.descriptorSetCount = 1;
-        allocate.pSetLayouts = &layout;
-        VkDescriptorSet set = VK_NULL_HANDLE;
-        if (vkAllocateDescriptorSets(device_, &allocate, &set) != VK_SUCCESS)
+        FramePools& pools = descriptorPools_[frameIndex_];
+        for (;;)
         {
-            log("draw: out of descriptor sets for this frame");
-            return VK_NULL_HANDLE;
+            if (pools.current == pools.pools.size())
+            {
+                VkDescriptorPool pool = VK_NULL_HANDLE;
+                if (pools.pools.size() >= kMaxFramePools || !createDescriptorPool(&pool))
+                {
+                    log("draw: out of descriptor sets for this frame");
+                    return VK_NULL_HANDLE;
+                }
+                pools.pools.push_back(pool);
+            }
+            VkDescriptorSetAllocateInfo allocate = {};
+            allocate.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+            allocate.descriptorPool = pools.pools[pools.current];
+            allocate.descriptorSetCount = 1;
+            allocate.pSetLayouts = &layout;
+            VkDescriptorSet set = VK_NULL_HANDLE;
+            const VkResult result = vkAllocateDescriptorSets(device_, &allocate, &set);
+            if (result == VK_SUCCESS) return set;
+            if (result != VK_ERROR_OUT_OF_POOL_MEMORY && result != VK_ERROR_FRAGMENTED_POOL)
+            {
+                log("draw: could not allocate a descriptor set");
+                return VK_NULL_HANDLE;
+            }
+            ++pools.current;
         }
-        return set;
     }
 
     bool bindStorageBuffers(const VulkanPipeline& pipeline, VkCommandBuffer commands)
@@ -4673,22 +4715,32 @@ private:
         return true;
     }
 
-    bool createDescriptorPools()
+    bool createDescriptorPool(VkDescriptorPool* pool)
     {
         const VkDescriptorPoolSize sizes[4] = {
-            { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 32768 },
-            { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32768 },
-            { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4096 },
-            { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2048 },
+            { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, kFramePoolSets * 2 },
+            { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kFramePoolSets * 2 },
+            { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kFramePoolSets },
+            { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kFramePoolSets / 2 },
         };
         VkDescriptorPoolCreateInfo info = {};
         info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-        info.maxSets = 16384;
+        info.maxSets = kFramePoolSets;
         info.poolSizeCount = 4;
         info.pPoolSizes = sizes;
+        if (vkCreateDescriptorPool(device_, &info, nullptr, pool) == VK_SUCCESS) return true;
+        *pool = VK_NULL_HANDLE;
+        return false;
+    }
+
+    bool createDescriptorPools()
+    {
         for (std::uint32_t i = 0; i < kFramesInFlight; ++i)
-            if (vkCreateDescriptorPool(device_, &info, nullptr, &descriptorPools_[i]) != VK_SUCCESS)
-                return false;
+        {
+            VkDescriptorPool pool = VK_NULL_HANDLE;
+            if (!createDescriptorPool(&pool)) return false;
+            descriptorPools_[i].pools.push_back(pool);
+        }
         return true;
     }
 
@@ -5105,7 +5157,14 @@ private:
     };
     UniformBinding uniformBindings_[kMaxUniformSlots];
 
-    VkDescriptorPool descriptorPools_[kFramesInFlight] = {};
+    struct FramePools
+    {
+        ct::Vector<VkDescriptorPool> pools;
+        std::size_t current = 0;
+    };
+    static constexpr std::uint32_t kFramePoolSets = 4096;
+    static constexpr std::size_t kMaxFramePools = 64;
+    FramePools descriptorPools_[kFramesInFlight];
     VkDescriptorSet lastSet_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout lastSetLayout_ = VK_NULL_HANDLE;
     VkBuffer lastSetBuffers_[PipelineDesc::kMaxUniformBlocks] = {};
@@ -5124,7 +5183,8 @@ private:
     static constexpr std::uint32_t kTextureSetPoolSets = 4096;
     VkDescriptorPool textureSetPool_ = VK_NULL_HANDLE;
     ct::HashMap<TextureSetKey, VkDescriptorSet> textureSets_;
-    bool textureSetsStale_ = false;
+    ct::Vector<VkImageView> deadViews_;
+    ct::Vector<VkSampler> deadSamplers_;
     using QuerySlotHandle = ct::Handle32<VulkanQuery>;
     ct::SlotMap32<VulkanQuery> queries_;
     using ReadbackSlotHandle = ct::Handle32<VulkanReadback>;

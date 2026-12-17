@@ -902,6 +902,41 @@ int main(int argc, char** argv)
         }
 
         {
+            const TextureHandle kept = driver->createTexture(textureDesc);
+            TextureHandle reused = driver->createTexture(textureDesc);
+            CHECK(kept.valid() && reused.valid());
+            messages = 0;
+            for (std::uint32_t round = 0; round < 2; ++round)
+            {
+                for (std::uint32_t frame = 0; frame < 4; ++frame)
+                {
+                    pump(window);
+                    driver->beginFrame();
+                    driver->beginRenderPass(black);
+                    driver->bindPipeline(textured);
+                    driver->bindVertexBuffer(0, buffer, 0);
+                    driver->bindTexture(3, kept, nearest);
+                    driver->draw(3, 0);
+                    driver->bindTexture(3, reused, nearest);
+                    driver->draw(3, 0);
+                    driver->endRenderPass();
+                    if (frame == 3)
+                        CHECK(pixelIs(80, 60, round ? 0 : 255, 0, round ? 255 : 0));
+                    driver->endFrame();
+                    driver->present();
+                }
+                driver->destroy(reused);
+                reused = driver->createTexture(textureDesc);
+                CHECK(reused.valid());
+                driver->updateTexture(reused, 0, 0, kBlueTexels);
+            }
+            CHECK(messages == 0);
+            if (messages) printf("unexpected: %s\n", lastMessage);
+            driver->destroy(reused);
+            driver->destroy(kept);
+        }
+
+        {
             TextureDesc chainDesc;
             chainDesc.width = 8;
             chainDesc.height = 8;
@@ -2915,6 +2950,20 @@ int main(int argc, char** argv)
                 driver->draw(3, 0);
                 driver->endRenderPass();
                 CHECK(pixelIs(160, 120, 0, 0, 255));
+
+                driver->beginRenderPass(black);
+                driver->bindUniformBuffer(2, params, kParamGreen * stride, sizeof(Params));
+                driver->bindPipeline(storagePipeline);
+                driver->bindVertexBuffer(0, buffer, 0);
+                for (std::uint32_t i = 0; i < 17000; ++i)
+                {
+                    driver->bindStorageBuffer(1, colors, 0, sizeof(kTwoColors));
+                    driver->draw(3, 0);
+                }
+                driver->endRenderPass();
+                CHECK(pixelIs(160, 120, 0, 0, 255));
+                CHECK(messages == 0);
+                if (messages) printf("unexpected: %s\n", lastMessage);
             }
 
             if (driver->caps().storageBuffersInGraphics)
