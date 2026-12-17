@@ -827,6 +827,22 @@ int main(int argc, char** argv)
         CHECK(messages == 0);
         if (messages) printf("unexpected: %s\n", lastMessage);
 
+        pump(window);
+        driver->beginFrame();
+        driver->bindTexture(3, texture, nearest);
+        driver->beginRenderPass(black);
+        driver->endRenderPass();
+        driver->beginRenderPass(black);
+        driver->bindPipeline(textured);
+        driver->bindVertexBuffer(0, buffer, 0);
+        driver->draw(3, 0);
+        driver->endRenderPass();
+        CHECK(pixelIs(80, 60, 255, 0, 0));
+        driver->endFrame();
+        driver->present();
+        CHECK(messages == 0);
+        if (messages) printf("unexpected: %s\n", lastMessage);
+
         {
             const ShaderHandle unitZeroFragment = makeShader(driver, unit_zero_frag);
             PipelineDesc unitZeroDesc = texturedPipelineDesc;

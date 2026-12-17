@@ -2263,10 +2263,6 @@ public:
             vertexBuffers_[i] = BufferHandle();
             vertexOffsets_[i] = 0;
         }
-        for (std::uint32_t i = 0; i < kMaxUniformSlots; ++i) uniformBindings_[i] = UniformBinding();
-        for (std::uint32_t i = 0; i < kMaxTextureSlots; ++i) textureBindings_[i] = TextureSlot();
-        for (std::uint32_t i = 0; i < PipelineDesc::kMaxStorageBuffers; ++i)
-            storageBindings_[i] = UniformBinding();
         storageDirty_ = true;
         vertexDirty_ = true;
         indexDirty_ = true;
@@ -2512,12 +2508,6 @@ public:
         writeBarrier(frames_[frameIndex_].commands, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
         pipeline_ = PipelineHandle();
         boundPipeline_ = VK_NULL_HANDLE;
-        for (std::uint32_t i = 0; i < kMaxUniformSlots; ++i) uniformBindings_[i] = UniformBinding();
-        for (std::uint32_t i = 0; i < kMaxTextureSlots; ++i) textureBindings_[i] = TextureSlot();
-        for (std::uint32_t i = 0; i < PipelineDesc::kMaxStorageBuffers; ++i)
-            storageBindings_[i] = UniformBinding();
-        for (std::uint32_t i = 0; i < ComputePipelineDesc::kMaxStorageTextures; ++i)
-            imageBindings_[i] = ImageSlot();
         uniformDirty_ = true;
         textureDirty_ = true;
         storageDirty_ = true;

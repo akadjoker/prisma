@@ -94,6 +94,8 @@ public:
     virtual void releaseSurface() {}
 
     virtual void beginFrame() = 0;
+    // A pass starts with no pipeline, vertex or index buffer bound; uniform buffers, textures,
+    // storage buffers and storage textures stay bound from earlier passes.
     virtual void beginRenderPass(const RenderPassDesc& desc) = 0;
     virtual void setViewport(const Viewport& viewport) = 0;
     virtual void setScissor(const Rect& rect) = 0;
