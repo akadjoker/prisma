@@ -463,6 +463,8 @@ struct GLProgramUse
     std::uint32_t pipelines = 0;
 };
 
+const std::uint32_t kMaxGLPushConstants = 64;
+
 struct GLPipeline
 {
     GLuint program = 0;
@@ -501,6 +503,10 @@ struct GLPipeline
     char blockNames[PipelineDesc::kMaxUniformBlocks][48] = {};
     mutable std::uint8_t blockWarned[PipelineDesc::kMaxUniformBlocks] = {};
     TargetFormats targets;
+    std::uint32_t pushCount = 0;
+    GLint pushLocations[kMaxGLPushConstants] = {};
+    std::uint8_t pushSlots[kMaxGLPushConstants] = {};
+    BindingKind pushKinds[kMaxGLPushConstants] = {};
 };
 
 struct GLVertexFormat
@@ -1058,7 +1064,7 @@ public:
         for (std::uint32_t i = 0; mapped && i < desc.storageTextureCount; ++i)
             mapped = mapStorageTexture(pipeline.program, desc.storageTextures[i].name,
                     desc.storageTextures[i].slot, true);
-        mapped = mapped && applyBindings(pipeline.program, *shader);
+        mapped = mapped && applyBindings(pipeline, *shader);
         if (!mapped)
         {
             state_.programDeleted(pipeline.program);
@@ -1140,6 +1146,14 @@ public:
             if (!desc.bindings[i].name || strlen(desc.bindings[i].name) >= sizeof(binding.name))
             {
                 log("createShader: a binding has no name, or its name is too long");
+                glDeleteShader(shader.id);
+                if (shader.innerId) glDeleteShader(shader.innerId);
+                return ShaderHandle();
+            }
+            if (desc.bindings[i].kind >= BindingKind::PushFloat &&
+                    desc.bindings[i].slot >= kMaxPushConstantSize / 4)
+            {
+                log("createShader: a push constant is past kMaxPushConstantSize");
                 glDeleteShader(shader.id);
                 if (shader.innerId) glDeleteShader(shader.innerId);
                 return ShaderHandle();
@@ -1756,11 +1770,11 @@ public:
         }
         if (!mapStorageBuffers(pipeline.program, desc.storageBuffers, desc.storageBufferCount,
                     true) ||
-                !applyBindings(pipeline.program, *vertex) ||
-                (fragment && !applyBindings(pipeline.program, *fragment)) ||
-                (geometry && !applyBindings(pipeline.program, *geometry)) ||
-                (control && !applyBindings(pipeline.program, *control)) ||
-                (evaluation && !applyBindings(pipeline.program, *evaluation)))
+                !applyBindings(pipeline, *vertex) ||
+                (fragment && !applyBindings(pipeline, *fragment)) ||
+                (geometry && !applyBindings(pipeline, *geometry)) ||
+                (control && !applyBindings(pipeline, *control)) ||
+                (evaluation && !applyBindings(pipeline, *evaluation)))
         {
             if (!shared)
             {
@@ -2338,6 +2352,45 @@ public:
         uniformBindings_[slot] = { handle, offset, size };
     }
 
+    void setPushConstants(std::uint32_t offset, const void* data, std::uint32_t size) override
+    {
+        if (!data || offset % 4 != 0 || size % 4 != 0 || size == 0 ||
+                static_cast<std::uint64_t>(offset) + size > kMaxPushConstantSize)
+        {
+            log("setPushConstants: offset and size must be multiples of 4 inside "
+                "kMaxPushConstantSize");
+            return;
+        }
+        memcpy(reinterpret_cast<std::uint8_t*>(pushData_) + offset, data, size);
+        pushProgram_ = 0;
+    }
+
+    void uploadPushConstants(const GLPipeline& pipeline)
+    {
+        if (pipeline.pushCount == 0 || pushProgram_ == pipeline.program) return;
+        for (std::uint32_t i = 0; i < pipeline.pushCount; ++i)
+        {
+            const std::uint32_t word = pushData_[pipeline.pushSlots[i]];
+            switch (pipeline.pushKinds[i])
+            {
+                case BindingKind::PushFloat:
+                {
+                    float value;
+                    memcpy(&value, &word, sizeof(value));
+                    glUniform1f(pipeline.pushLocations[i], value);
+                    break;
+                }
+                case BindingKind::PushInt:
+                    glUniform1i(pipeline.pushLocations[i], static_cast<GLint>(word));
+                    break;
+                default:
+                    glUniform1ui(pipeline.pushLocations[i], word);
+                    break;
+            }
+        }
+        pushProgram_ = pipeline.program;
+    }
+
     void bindTexture(std::uint32_t slot, TextureHandle textureHandle,
             SamplerHandle samplerHandle) override
     {
@@ -2561,6 +2614,7 @@ public:
             }
         }
         state_.useProgram(pipeline->program);
+        uploadPushConstants(*pipeline);
         applyVertexInput(*pipeline, buffers);
         state_.bindArrayBuffer(0);
         glBindBuffer(GL_COPY_READ_BUFFER, 0);
@@ -3084,8 +3138,10 @@ private:
         return true;
     }
 
-    bool applyBindings(GLuint program, const GLShader& shader)
+    bool applyBindings(GLPipeline& pipeline, const GLShader& shader)
     {
+        const GLuint program = pipeline.program;
+        pushProgram_ = 0;
         if (shader.bindingCount == 0) return true;
         state_.useProgram(program);
         for (std::uint32_t i = 0; i < shader.bindingCount; ++i)
@@ -3120,6 +3176,22 @@ private:
                             !mapStorageTexture(program, binding.name, binding.slot, false))
                         return false;
                     break;
+                case BindingKind::PushFloat:
+                case BindingKind::PushInt:
+                case BindingKind::PushUInt:
+                {
+                    const GLint location = glGetUniformLocation(program, binding.name);
+                    bool known = location < 0;
+                    for (std::uint32_t j = 0; j < pipeline.pushCount && !known; ++j)
+                        known = pipeline.pushLocations[j] == location;
+                    if (known || pipeline.pushCount >= kMaxGLPushConstants) break;
+                    pipeline.pushLocations[pipeline.pushCount] = location;
+                    pipeline.pushSlots[pipeline.pushCount] =
+                            static_cast<std::uint8_t>(binding.slot);
+                    pipeline.pushKinds[pipeline.pushCount] = binding.kind;
+                    ++pipeline.pushCount;
+                    break;
+                }
             }
         }
         return true;
@@ -3182,6 +3254,7 @@ private:
             return nullptr;
         }
         state_.useProgram(pipeline->program);
+        uploadPushConstants(*pipeline);
         return pipeline;
     }
 
@@ -3696,6 +3769,7 @@ private:
         }
 
         state_.useProgram(pipeline->program);
+        uploadPushConstants(*pipeline);
         for (std::uint32_t i = 0; i < pipeline->blockCount; ++i)
         {
             if (pipeline->blockWarned[i] || pipeline->blockSlots[i] >= GLState::kMaxUniformSlots)
@@ -3794,6 +3868,8 @@ private:
         return emptyFragment_;
     }
     GLState state_;
+    std::uint32_t pushData_[kMaxPushConstantSize / 4] = {};
+    GLuint pushProgram_ = 0;
     Caps caps_;
     GLuint scratchVertexArray_ = 0;
 

@@ -1,0 +1,23 @@
+#version 450
+
+layout(local_size_x = 1) in;
+
+layout(set = 2, binding = 0, std430) buffer Results
+{
+    uint uResults[4];
+};
+
+layout(push_constant) uniform ComputePush
+{
+    uint uFirst;
+    int uSecond;
+    float uThird;
+} computePush;
+
+void main()
+{
+    uResults[0] = computePush.uFirst;
+    uResults[1] = uint(computePush.uSecond + 100);
+    uResults[2] = uint(computePush.uThird * 4.0);
+    uResults[3] = 7u;
+}

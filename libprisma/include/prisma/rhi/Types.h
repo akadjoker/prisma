@@ -287,8 +287,13 @@ enum class BindingKind : std::uint8_t
     UniformBlock,
     Texture,
     StorageBuffer,
-    StorageTexture
+    StorageTexture,
+    PushFloat,
+    PushInt,
+    PushUInt
 };
+
+const std::uint32_t kMaxPushConstantSize = 128;
 
 struct ShaderBinding
 {

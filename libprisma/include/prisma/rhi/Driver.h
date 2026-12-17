@@ -107,6 +107,12 @@ public:
     virtual void bindUniformBuffer(std::uint32_t slot, BufferHandle handle, std::uint32_t offset,
             std::uint32_t size) = 0;
     virtual void bindTexture(std::uint32_t slot, TextureHandle texture, SamplerHandle sampler) = 0;
+    // Push constants are float, int, uint or bool scalars of the shaders' push_constant blocks,
+    // one range shared by every stage. Stages that declare different members give their blocks
+    // different names, as OpenGL links them as plain uniforms. offset and size are multiples of 4,
+    // at most kMaxPushConstantSize. The values stay until they are set again, across pipelines,
+    // passes and frames.
+    virtual void setPushConstants(std::uint32_t offset, const void* data, std::uint32_t size) = 0;
     // Binds one mip level of a texture as a texture of that single level: the shader reads it as
     // level 0, so a compute pass can write another level of the same texture.
     virtual void bindTextureMip(std::uint32_t slot, TextureHandle texture, std::uint32_t mip,

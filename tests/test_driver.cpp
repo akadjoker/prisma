@@ -37,6 +37,9 @@
 #include "two_targets.frag.h"
 #include "unit_zero.frag.h"
 #include "uint_check.frag.h"
+#include "push.vert.h"
+#include "push.frag.h"
+#include "push.comp.h"
 #include "vertices.comp.h"
 #include "volume.frag.h"
 
@@ -580,6 +583,115 @@ int main(int argc, char** argv)
             driver->present();
             messages = 0;
             driver->destroy(shiftedQuad);
+        }
+
+        {
+            const ShaderHandle pushVertex = makeShader(driver, push_vert);
+            const ShaderHandle pushFragment = makeShader(driver, push_frag);
+            PipelineDesc pushDesc;
+            pushDesc.vertexShader = pushVertex;
+            pushDesc.fragmentShader = pushFragment;
+            pushDesc.vertexBuffers[0].stride = sizeof(float) * 2;
+            pushDesc.vertexBufferCount = 1;
+            pushDesc.attributeCount = 1;
+            pushDesc.attributes[0].format = VertexFormat::Float2;
+            const PipelineHandle pushPipeline = driver->createPipeline(pushDesc);
+            CHECK(pushPipeline.valid());
+            struct FragmentPush
+            {
+                float red;
+                std::int32_t green;
+                std::uint32_t blue;
+                std::uint32_t on;
+            };
+            const float right = 1.0f;
+            const float left = 0.0f;
+            const FragmentPush pink = { 1.0f, 127, 255, 1 };
+            const FragmentPush red = { 1.0f, -1, 0, 1 };
+            messages = 0;
+            pump(window);
+            driver->beginFrame();
+            driver->beginRenderPass(RenderPassDesc());
+            driver->setPushConstants(0, &right, sizeof(right));
+            driver->setPushConstants(4, &pink, sizeof(pink));
+            driver->bindPipeline(pushPipeline);
+            driver->bindVertexBuffer(0, quad, 0);
+            driver->bindIndexBuffer(quadIndices);
+            driver->drawIndexed(6, 0);
+            driver->bindUniformBuffer(2, params, kParamGreen * stride, sizeof(Params));
+            driver->bindPipeline(flat);
+            driver->drawIndexed(6, 0);
+            driver->endRenderPass();
+            CHECK(pixelIs(240, 120, 255, 128, 255));
+            CHECK(pixelIs(80, 120, 0, 255, 0));
+            driver->endFrame();
+            driver->present();
+
+            pump(window);
+            driver->beginFrame();
+            driver->beginRenderPass(RenderPassDesc());
+            driver->bindPipeline(pushPipeline);
+            driver->bindVertexBuffer(0, quad, 0);
+            driver->bindIndexBuffer(quadIndices);
+            driver->drawIndexed(6, 0);
+            driver->setPushConstants(0, &left, sizeof(left));
+            driver->setPushConstants(4, &red, sizeof(red));
+            driver->drawIndexed(6, 0);
+            driver->endRenderPass();
+            CHECK(pixelIs(240, 120, 255, 128, 255));
+            CHECK(pixelIs(80, 120, 255, 0, 0));
+            CHECK(messages == 0);
+            if (messages) printf("unexpected: %s\n", lastMessage);
+            driver->setPushConstants(2, &left, sizeof(left));
+            driver->setPushConstants(kMaxPushConstantSize, &left, sizeof(left));
+            driver->setPushConstants(0, nullptr, 4);
+            CHECK(messages == 3);
+            messages = 0;
+            driver->endFrame();
+            driver->present();
+            driver->destroy(pushPipeline);
+            driver->destroy(pushFragment);
+            driver->destroy(pushVertex);
+        }
+
+        if (driver->caps().compute)
+        {
+            const ShaderHandle pushCompute = makeShader(driver, push_comp);
+            ComputePipelineDesc pushDesc;
+            pushDesc.shader = pushCompute;
+            pushDesc.storageBufferCount = 1;
+            pushDesc.storageBuffers[0].name = "Results";
+            pushDesc.storageBuffers[0].slot = 0;
+            const PipelineHandle pushPipeline = driver->createComputePipeline(pushDesc);
+            BufferDesc resultsDesc;
+            resultsDesc.usage = BufferUsage::Storage;
+            resultsDesc.size = sizeof(std::uint32_t) * 4;
+            const BufferHandle results = driver->createBuffer(resultsDesc);
+            CHECK(pushPipeline.valid() && results.valid());
+            const std::uint32_t first = 42;
+            const std::int32_t second = -58;
+            const float third = 2.5f;
+            messages = 0;
+            pump(window);
+            driver->beginFrame();
+            driver->setPushConstants(0, &first, 4);
+            driver->setPushConstants(4, &second, 4);
+            driver->setPushConstants(8, &third, 4);
+            driver->beginComputePass();
+            driver->bindPipeline(pushPipeline);
+            driver->bindStorageBuffer(0, results, 0, sizeof(std::uint32_t) * 4);
+            driver->dispatch(1, 1, 1);
+            driver->endComputePass();
+            driver->endFrame();
+            driver->present();
+            std::uint32_t values[4] = {};
+            CHECK(driver->readBuffer(results, 0, sizeof(values), values));
+            CHECK(values[0] == 42 && values[1] == 42 && values[2] == 10 && values[3] == 7);
+            CHECK(messages == 0);
+            if (messages) printf("unexpected: %s\n", lastMessage);
+            driver->destroy(results);
+            driver->destroy(pushPipeline);
+            driver->destroy(pushCompute);
         }
 
         {

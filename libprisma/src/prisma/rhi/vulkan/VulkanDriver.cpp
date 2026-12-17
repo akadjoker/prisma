@@ -74,6 +74,7 @@ struct VulkanShader
     ShaderStage stage = ShaderStage::Vertex;
     std::uint32_t slotCount[4] = {};
     std::uint32_t slots[4][PipelineDesc::kMaxTextures] = {};
+    std::uint32_t pushSize = 0;
 };
 
 struct VulkanPipeline
@@ -97,6 +98,8 @@ struct VulkanPipeline
     VkDescriptorSetLayout imageSetLayout = VK_NULL_HANDLE;
     std::uint32_t imageCount = 0;
     std::uint32_t imageSlots[ComputePipelineDesc::kMaxStorageTextures] = {};
+    std::uint32_t pushSize = 0;
+    VkShaderStageFlags pushStages = 0;
 };
 
 struct ReadSource
@@ -317,10 +320,14 @@ struct PipelineLayoutKey
 {
     std::uint32_t count = 0;
     VkDescriptorSetLayout sets[4] = {};
+    std::uint32_t pushSize = 0;
+    VkShaderStageFlags pushStages = 0;
 
     bool operator==(const PipelineLayoutKey& other) const
     {
-        if (count != other.count) return false;
+        if (count != other.count || pushSize != other.pushSize ||
+                pushStages != other.pushStages)
+            return false;
         for (std::uint32_t i = 0; i < count; ++i)
             if (sets[i] != other.sets[i]) return false;
         return true;
@@ -328,7 +335,7 @@ struct PipelineLayoutKey
 
     std::uint64_t hash() const
     {
-        std::uint64_t value = count;
+        std::uint64_t value = ct::hash_combine(count, (std::uint64_t(pushSize) << 32) | pushStages);
         for (std::uint32_t i = 0; i < count; ++i)
             value = ct::hash_combine(value, reinterpret_cast<std::uint64_t>(sets[i]));
         return value;
@@ -950,6 +957,11 @@ public:
             layout.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
             layout.setLayoutCount = 4;
             layout.pSetLayouts = setLayouts;
+            pipeline.pushSize = shader->pushSize;
+            pipeline.pushStages = VK_SHADER_STAGE_COMPUTE_BIT;
+            const VkPushConstantRange range = { pipeline.pushStages, 0, pipeline.pushSize };
+            layout.pushConstantRangeCount = pipeline.pushSize > 0 ? 1 : 0;
+            layout.pPushConstantRanges = &range;
             created = createPipelineLayout(layout, &pipeline.layout);
         }
         if (created)
@@ -1058,6 +1070,17 @@ public:
         for (std::uint32_t i = 0; i < desc.bindingCount; ++i)
         {
             const std::uint32_t kind = static_cast<std::uint32_t>(desc.bindings[i].kind);
+            if (desc.bindings[i].kind >= BindingKind::PushFloat)
+            {
+                const std::uint32_t end = (desc.bindings[i].slot + 1) * 4;
+                if (end > kMaxPushConstantSize)
+                {
+                    log("createShader: a push constant is past kMaxPushConstantSize");
+                    return ShaderHandle();
+                }
+                if (end > shader.pushSize) shader.pushSize = end;
+                continue;
+            }
             if (shader.slotCount[kind] >= PipelineDesc::kMaxTextures)
             {
                 log("createShader: too many bindings");
@@ -1410,6 +1433,14 @@ public:
         layout.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
         layout.setLayoutCount = 3;
         layout.pSetLayouts = setLayouts;
+        const VulkanShader* pushShaders[5] = { vertex, fragment, geometry, control, evaluation };
+        for (std::uint32_t i = 0; i < 5; ++i)
+            if (pushShaders[i] && pushShaders[i]->pushSize > pipeline.pushSize)
+                pipeline.pushSize = pushShaders[i]->pushSize;
+        pipeline.pushStages = graphicsStages();
+        const VkPushConstantRange range = { pipeline.pushStages, 0, pipeline.pushSize };
+        layout.pushConstantRangeCount = pipeline.pushSize > 0 ? 1 : 0;
+        layout.pPushConstantRanges = &range;
         if (!createPipelineLayout(layout, &pipeline.layout))
         {
             log("createPipeline: could not create the pipeline layout");
@@ -2264,6 +2295,7 @@ public:
         pipeline_ = PipelineHandle();
         boundPipeline_ = VK_NULL_HANDLE;
         boundLayout_ = VK_NULL_HANDLE;
+        pushLayout_ = VK_NULL_HANDLE;
         indexBuffer_ = BufferHandle();
         for (std::uint32_t i = 0; i < PipelineDesc::kMaxVertexBuffers; ++i)
         {
@@ -2389,6 +2421,27 @@ public:
         textureBindings_[slot].sampler = sampler;
         textureBindings_[slot].mip = kAllMips;
         textureDirty_ = true;
+    }
+
+    void setPushConstants(std::uint32_t offset, const void* data, std::uint32_t size) override
+    {
+        if (!data || offset % 4 != 0 || size % 4 != 0 || size == 0 ||
+                static_cast<std::uint64_t>(offset) + size > kMaxPushConstantSize)
+        {
+            log("setPushConstants: offset and size must be multiples of 4 inside "
+                "kMaxPushConstantSize");
+            return;
+        }
+        memcpy(reinterpret_cast<std::uint8_t*>(pushData_) + offset, data, size);
+        pushLayout_ = VK_NULL_HANDLE;
+    }
+
+    void pushConstants(const VulkanPipeline& pipeline, VkCommandBuffer commands)
+    {
+        if (pipeline.pushSize == 0 || pushLayout_ == pipeline.layout) return;
+        vkCmdPushConstants(commands, pipeline.layout, pipeline.pushStages, 0, pipeline.pushSize,
+                pushData_);
+        pushLayout_ = pipeline.layout;
     }
 
     void bindTextureMip(std::uint32_t slot, TextureHandle texture, std::uint32_t mip,
@@ -2520,6 +2573,7 @@ public:
         pipeline_ = PipelineHandle();
         boundPipeline_ = VK_NULL_HANDLE;
         boundLayout_ = VK_NULL_HANDLE;
+        pushLayout_ = VK_NULL_HANDLE;
         uniformDirty_ = true;
         textureDirty_ = true;
         storageDirty_ = true;
@@ -3667,6 +3721,7 @@ private:
             beginCommands(frames_[frameIndex_].commands);
             boundPipeline_ = VK_NULL_HANDLE;
             boundLayout_ = VK_NULL_HANDLE;
+            pushLayout_ = VK_NULL_HANDLE;
             vertexDirty_ = true;
             indexDirty_ = true;
             uniformDirty_ = true;
@@ -4081,6 +4136,7 @@ private:
             if (!bindStorageBuffers(*pipeline, commands)) return nullptr;
             storageDirty_ = false;
         }
+        pushConstants(*pipeline, commands);
         return pipeline;
     }
 
@@ -4170,6 +4226,11 @@ private:
         PipelineLayoutKey key;
         key.count = info.setLayoutCount;
         for (std::uint32_t i = 0; i < info.setLayoutCount; ++i) key.sets[i] = info.pSetLayouts[i];
+        if (info.pushConstantRangeCount > 0)
+        {
+            key.pushSize = info.pPushConstantRanges[0].size;
+            key.pushStages = info.pPushConstantRanges[0].stageFlags;
+        }
         const VkPipelineLayout* cached = pipelineLayouts_.find(key);
         if (cached)
         {
@@ -4399,6 +4460,7 @@ private:
             imageDirty_ = false;
         }
         prepareStorageImages(*pipeline, commands);
+        pushConstants(*pipeline, commands);
         return pipeline;
     }
 
@@ -5265,6 +5327,8 @@ private:
     PipelineHandle pipeline_;
     VkPipeline boundPipeline_ = VK_NULL_HANDLE;
     VkPipelineLayout boundLayout_ = VK_NULL_HANDLE;
+    VkPipelineLayout pushLayout_ = VK_NULL_HANDLE;
+    std::uint32_t pushData_[kMaxPushConstantSize / 4] = {};
     BufferHandle vertexBuffers_[PipelineDesc::kMaxVertexBuffers];
     std::uint32_t vertexOffsets_[PipelineDesc::kMaxVertexBuffers] = {};
     BufferHandle indexBuffer_;
