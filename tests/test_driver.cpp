@@ -552,6 +552,37 @@ int main(int argc, char** argv)
         CHECK(flatBlend.valid());
 
         {
+            const float shifted[16] = { 9.0f, 9.0f, 9.0f, 9.0f, 9.0f, 9.0f, 9.0f, 9.0f, -1.0f, -1.0f,
+                0.0f, -1.0f, 0.0f, 1.0f, -1.0f, 1.0f };
+            BufferDesc shiftedDesc;
+            shiftedDesc.size = sizeof(shifted);
+            shiftedDesc.data = shifted;
+            const BufferHandle shiftedQuad = driver->createBuffer(shiftedDesc);
+            messages = 0;
+            pump(window);
+            driver->beginFrame();
+            driver->beginRenderPass(RenderPassDesc());
+            driver->bindUniformBuffer(2, params, kParamGreen * stride, sizeof(Params));
+            driver->bindPipeline(flat);
+            driver->bindVertexBuffer(0, shiftedQuad, 0);
+            driver->bindIndexBuffer(quadIndices);
+            driver->drawIndexed(6, 0, 1, 4);
+            driver->endRenderPass();
+            if (driver->caps().baseVertex)
+            {
+                CHECK(messages == 0);
+                CHECK(pixelIs(80, 120, 0, 255, 0));
+                CHECK(pixelIs(240, 120, 0, 0, 0));
+            }
+            else
+                CHECK(messages == 1);
+            driver->endFrame();
+            driver->present();
+            messages = 0;
+            driver->destroy(shiftedQuad);
+        }
+
+        {
             PipelineDesc twinDesc = flatPipelineDesc;
             twinDesc.blend = false;
             const PipelineHandle first = driver->createPipeline(twinDesc);
@@ -738,6 +769,25 @@ int main(int argc, char** argv)
         CHECK(pixelIs(224, 108, 0, 0, 255));
         CHECK(pixelIs(64, 108, 0, 0, 0));
         CHECK(messages == 0);
+
+        driver->beginRenderPass(black);
+        driver->bindPipeline(instanced);
+        driver->bindVertexBuffer(0, buffer, 0);
+        driver->bindVertexBuffer(1, instanceBuffer, 0);
+        driver->draw(3, 0, 1, 1);
+        if (driver->caps().baseInstance)
+        {
+            CHECK(messages == 0);
+            driver->draw(3, 0, 2, 1);
+        }
+        CHECK(messages == 1);
+        messages = 0;
+        driver->endRenderPass();
+        if (driver->caps().baseInstance)
+        {
+            CHECK(pixelIs(224, 108, 0, 0, 255));
+            CHECK(pixelIs(64, 108, 0, 0, 0));
+        }
 
         driver->beginRenderPass(keep(black));
         driver->bindPipeline(instanced);

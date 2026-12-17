@@ -111,10 +111,12 @@ public:
     // level 0, so a compute pass can write another level of the same texture.
     virtual void bindTextureMip(std::uint32_t slot, TextureHandle texture, std::uint32_t mip,
             SamplerHandle sampler) = 0;
+    // A nonzero baseVertex needs Caps::baseVertex and a nonzero firstInstance Caps::baseInstance.
     virtual void draw(std::uint32_t vertexCount, std::uint32_t firstVertex,
-            std::uint32_t instanceCount = 1) = 0;
+            std::uint32_t instanceCount = 1, std::uint32_t firstInstance = 0) = 0;
     virtual void drawIndexed(std::uint32_t indexCount, std::uint32_t firstIndex,
-            std::uint32_t instanceCount = 1) = 0;
+            std::uint32_t instanceCount = 1, std::int32_t baseVertex = 0,
+            std::uint32_t firstInstance = 0) = 0;
     virtual void drawIndirect(BufferHandle arguments, std::uint32_t offset, std::uint32_t drawCount,
             std::uint32_t stride = 0) = 0;
     virtual void drawIndexedIndirect(BufferHandle arguments, std::uint32_t offset,

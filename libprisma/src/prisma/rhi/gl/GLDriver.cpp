@@ -810,6 +810,16 @@ public:
         caps_.compressedTextureCopy = copyImage_;
         caps_.indirectDraw = caps_.compute;
 #ifdef PRISMA_GLES
+#ifndef __EMSCRIPTEN__
+        caps_.baseVertex = (major > 3 || (major == 3 && minor >= 2)) &&
+                           glDrawElementsBaseVertex != nullptr &&
+                           glDrawElementsInstancedBaseVertex != nullptr;
+#endif
+#else
+        caps_.baseVertex = true;
+        caps_.baseInstance = true;
+#endif
+#ifdef PRISMA_GLES
         caps_.independentBlend = glBlendFuncSeparatei != nullptr && glColorMaski != nullptr &&
                                  (major > 3 || (major == 3 && minor >= 2));
 #else
@@ -834,6 +844,8 @@ public:
         {
             caps_.compute = false;
             caps_.indirectDraw = false;
+            caps_.baseVertex = false;
+            caps_.baseInstance = false;
             caps_.storageBuffersInGraphics = false;
             caps_.storageWritesInGraphics = false;
             caps_.geometryShaders = false;
@@ -2369,12 +2381,24 @@ public:
         state_.bindSampler(slot, sampler->id);
     }
 
-    void draw(std::uint32_t vertexCount, std::uint32_t firstVertex,
-            std::uint32_t instanceCount) override
+    void draw(std::uint32_t vertexCount, std::uint32_t firstVertex, std::uint32_t instanceCount,
+            std::uint32_t firstInstance) override
     {
-        const GLPipeline* pipeline =
-                prepareDraw(static_cast<std::uint64_t>(firstVertex) + vertexCount, instanceCount);
+        if (firstInstance && !caps_.baseInstance)
+        {
+            log("draw: a first instance other than 0 is not supported on this device");
+            return;
+        }
+        const GLPipeline* pipeline = prepareDraw(
+                static_cast<std::uint64_t>(firstVertex) + vertexCount, instanceCount, firstInstance);
         if (!pipeline) return;
+#ifndef PRISMA_GLES
+        if (firstInstance)
+            glDrawArraysInstancedBaseInstance(pipeline->topology, static_cast<GLint>(firstVertex),
+                    static_cast<GLsizei>(vertexCount), static_cast<GLsizei>(instanceCount),
+                    firstInstance);
+        else
+#endif
         if (instanceCount == 1)
             glDrawArrays(pipeline->topology, static_cast<GLint>(firstVertex),
                     static_cast<GLsizei>(vertexCount));
@@ -2384,9 +2408,16 @@ public:
     }
 
     void drawIndexed(std::uint32_t indexCount, std::uint32_t firstIndex,
-            std::uint32_t instanceCount) override
+            std::uint32_t instanceCount, std::int32_t baseVertex,
+            std::uint32_t firstInstance) override
     {
-        const GLPipeline* pipeline = prepareDraw(0, instanceCount);
+        if ((baseVertex && !caps_.baseVertex) || (firstInstance && !caps_.baseInstance))
+        {
+            log("drawIndexed: a base vertex or first instance other than 0 is not supported on "
+                "this device");
+            return;
+        }
+        const GLPipeline* pipeline = prepareDraw(0, instanceCount, firstInstance);
         if (!pipeline) return;
 
         const GLBuffer* indices = buffers_.get(handleCast<BufferSlot>(indexBuffer_));
@@ -2410,6 +2441,29 @@ public:
             return;
         }
         const GLenum type = wide ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
+        const void* start = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(offset));
+#ifndef PRISMA_GLES
+        if (firstInstance)
+        {
+            glDrawElementsInstancedBaseVertexBaseInstance(pipeline->topology,
+                    static_cast<GLsizei>(indexCount), type, start,
+                    static_cast<GLsizei>(instanceCount), baseVertex, firstInstance);
+            return;
+        }
+#endif
+#ifndef __EMSCRIPTEN__
+        if (baseVertex)
+        {
+            if (instanceCount == 1)
+                glDrawElementsBaseVertex(pipeline->topology, static_cast<GLsizei>(indexCount),
+                        type, start, baseVertex);
+            else
+                glDrawElementsInstancedBaseVertex(pipeline->topology,
+                        static_cast<GLsizei>(indexCount), type, start,
+                        static_cast<GLsizei>(instanceCount), baseVertex);
+            return;
+        }
+#endif
         if (instanceCount == 1)
             glDrawElements(pipeline->topology, static_cast<GLsizei>(indexCount), type,
                     reinterpret_cast<const void*>(static_cast<std::uintptr_t>(offset)));
@@ -3586,7 +3640,8 @@ private:
         }
     }
 
-    const GLPipeline* prepareDraw(std::uint64_t vertexEnd, std::uint32_t instanceCount)
+    const GLPipeline* prepareDraw(std::uint64_t vertexEnd, std::uint32_t instanceCount,
+            std::uint32_t firstInstance = 0)
     {
         settleWrites(kShaderReadBarriers);
         const GLPipeline* pipeline = pipelines_.get(handleCast<PipelineSlot>(pipeline_));
@@ -3613,8 +3668,10 @@ private:
                 return nullptr;
             }
             const VertexBufferLayout& layout = pipeline->vertexBuffers[i];
-            const std::uint64_t count =
-                    layout.step == VertexStep::Instance ? instanceCount : vertexEnd;
+            const std::uint64_t count = layout.step == VertexStep::Instance
+                                                ? static_cast<std::uint64_t>(firstInstance) +
+                                                          instanceCount
+                                                : vertexEnd;
             if (vertexOffsets_[i] + count * layout.stride > buffers[i]->size)
             {
                 log("draw: vertex or instance range is outside the vertex buffer");

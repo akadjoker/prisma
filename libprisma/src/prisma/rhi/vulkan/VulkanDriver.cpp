@@ -2409,16 +2409,19 @@ public:
         textureDirty_ = true;
     }
 
-    void draw(std::uint32_t vertexCount, std::uint32_t firstVertex,
-            std::uint32_t instanceCount) override
+    void draw(std::uint32_t vertexCount, std::uint32_t firstVertex, std::uint32_t instanceCount,
+            std::uint32_t firstInstance) override
     {
-        if (!prepareDraw(static_cast<std::uint64_t>(firstVertex) + vertexCount, instanceCount))
+        if (!prepareDraw(static_cast<std::uint64_t>(firstVertex) + vertexCount, instanceCount,
+                    firstInstance))
             return;
-        vkCmdDraw(frames_[frameIndex_].commands, vertexCount, instanceCount, firstVertex, 0);
+        vkCmdDraw(frames_[frameIndex_].commands, vertexCount, instanceCount, firstVertex,
+                firstInstance);
     }
 
     void drawIndexed(std::uint32_t indexCount, std::uint32_t firstIndex,
-            std::uint32_t instanceCount) override
+            std::uint32_t instanceCount, std::int32_t baseVertex,
+            std::uint32_t firstInstance) override
     {
         VulkanBuffer* indices = buffers_.get(handleCast<BufferSlot>(indexBuffer_));
         if (!indices || indices->usage != BufferUsage::Index)
@@ -2433,7 +2436,7 @@ public:
             log("drawIndexed: index range is outside the index buffer");
             return;
         }
-        if (!prepareDraw(0, instanceCount)) return;
+        if (!prepareDraw(0, instanceCount, firstInstance)) return;
 
         VkCommandBuffer commands = frames_[frameIndex_].commands;
         BufferVersion& version = indices->versions[indices->current];
@@ -2444,7 +2447,8 @@ public:
                     wide ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
             indexDirty_ = false;
         }
-        vkCmdDrawIndexed(commands, indexCount, instanceCount, firstIndex, 0, 0);
+        vkCmdDrawIndexed(commands, indexCount, instanceCount, firstIndex, baseVertex,
+                firstInstance);
     }
 
     void drawIndirect(BufferHandle handle, std::uint32_t offset, std::uint32_t drawCount,
@@ -3966,7 +3970,8 @@ private:
         return true;
     }
 
-    const VulkanPipeline* prepareDraw(std::uint64_t vertexEnd, std::uint32_t instanceCount)
+    const VulkanPipeline* prepareDraw(std::uint64_t vertexEnd, std::uint32_t instanceCount,
+            std::uint32_t firstInstance = 0)
     {
         const VulkanPipeline* pipeline = pipelines_.get(handleCast<PipelineSlot>(pipeline_));
         if (passSkipped_) return nullptr;
@@ -3993,8 +3998,10 @@ private:
                 return nullptr;
             }
             const VertexBufferLayout& layout = pipeline->vertexBuffers[i];
-            const std::uint64_t count =
-                    layout.step == VertexStep::Instance ? instanceCount : vertexEnd;
+            const std::uint64_t count = layout.step == VertexStep::Instance
+                                                ? static_cast<std::uint64_t>(firstInstance) +
+                                                          instanceCount
+                                                : vertexEnd;
             if (vertexOffsets_[i] + count * layout.stride > buffer->size)
             {
                 log("draw: vertex or instance range is outside the vertex buffer");
@@ -4620,6 +4627,8 @@ private:
         }
         caps_.compute = true;
         caps_.indirectDraw = true;
+        caps_.baseVertex = true;
+        caps_.baseInstance = true;
 #ifndef __ANDROID__
         caps_.multipleWindows = !offscreen_;
 #endif
