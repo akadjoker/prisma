@@ -2633,9 +2633,27 @@ public:
         passTargetCount_ = 0;
     }
 
+    void pushDebugGroup(const char* name) override
+    {
+        if (!beginLabel_ || !frameReady_ || !name) return;
+        VkDebugUtilsLabelEXT label = {};
+        label.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT;
+        label.pLabelName = name;
+        beginLabel_(frames_[frameIndex_].commands, &label);
+        ++openLabels_;
+    }
+
+    void popDebugGroup() override
+    {
+        if (!openLabels_ || !frameReady_) return;
+        endLabel_(frames_[frameIndex_].commands);
+        --openLabels_;
+    }
+
     void endFrame() override
     {
         if (!frameReady_) return;
+        for (; openLabels_ > 0; --openLabels_) endLabel_(frames_[frameIndex_].commands);
         frameReady_ = false;
         framePending_ = true;
 
@@ -4437,7 +4455,7 @@ private:
             extensions.push_back(platformExtensions[i]);
 
         bool validation = false;
-        bool utils = false;
+        bool utils = hasInstanceExtension(nullptr, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
         if (debug)
         {
             std::uint32_t layerCount = 0;
@@ -4447,11 +4465,11 @@ private:
             vkEnumerateInstanceLayerProperties(&layerCount, layers.data());
             for (std::uint32_t i = 0; i < layerCount; ++i)
                 if (strcmp(layers[i].layerName, kValidationLayer) == 0) validation = true;
-            utils = hasInstanceExtension(nullptr, VK_EXT_DEBUG_UTILS_EXTENSION_NAME) ||
-                    (validation && hasInstanceExtension(kValidationLayer,
-                                           VK_EXT_DEBUG_UTILS_EXTENSION_NAME));
-            if (utils) extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+            utils = utils || (validation && hasInstanceExtension(kValidationLayer,
+                                                    VK_EXT_DEBUG_UTILS_EXTENSION_NAME));
         }
+        if (utils) extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+        debugUtils_ = utils;
 
         VkApplicationInfo application = {};
         application.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
@@ -4475,6 +4493,14 @@ private:
         }
 
         if (utils)
+        {
+            beginLabel_ = reinterpret_cast<PFN_vkCmdBeginDebugUtilsLabelEXT>(
+                    vkGetInstanceProcAddr(instance_, "vkCmdBeginDebugUtilsLabelEXT"));
+            endLabel_ = reinterpret_cast<PFN_vkCmdEndDebugUtilsLabelEXT>(
+                    vkGetInstanceProcAddr(instance_, "vkCmdEndDebugUtilsLabelEXT"));
+            if (!beginLabel_ || !endLabel_) beginLabel_ = nullptr;
+        }
+        if (utils && debug)
         {
             VkDebugUtilsMessengerCreateInfoEXT messenger = {};
             messenger.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
@@ -4695,7 +4721,7 @@ private:
                                       ? VK_FORMAT_D24_UNORM_S8_UINT
                                       : VK_FORMAT_D32_SFLOAT_S8_UINT;
         depthFormat_ = depthStencilFormat_;
-        if (messenger_)
+        if (debugUtils_)
             setObjectName_ = reinterpret_cast<PFN_vkSetDebugUtilsObjectNameEXT>(
                     vkGetDeviceProcAddr(device_, "vkSetDebugUtilsObjectNameEXT"));
         return true;
@@ -5182,6 +5208,10 @@ private:
     std::uint64_t stagingBytes_ = 0;
 
     PFN_vkSetDebugUtilsObjectNameEXT setObjectName_ = nullptr;
+    PFN_vkCmdBeginDebugUtilsLabelEXT beginLabel_ = nullptr;
+    PFN_vkCmdEndDebugUtilsLabelEXT endLabel_ = nullptr;
+    bool debugUtils_ = false;
+    std::uint32_t openLabels_ = 0;
 
     ct::SlotMap32<VulkanBuffer> buffers_;
     ct::SlotMap32<VulkanShader> shaders_;

@@ -2687,6 +2687,22 @@ public:
         deferredTextures_.clear();
     }
 
+#ifndef __EMSCRIPTEN__
+    void pushDebugGroup(const char* name) override
+    {
+        if (!glPushDebugGroup || !glPopDebugGroup || !name) return;
+        glPushDebugGroup(GL_DEBUG_SOURCE_APPLICATION, 0, -1, name);
+        ++openGroups_;
+    }
+
+    void popDebugGroup() override
+    {
+        if (!openGroups_) return;
+        glPopDebugGroup();
+        --openGroups_;
+    }
+#endif
+
     void endFrame() override {}
 
     void present() override
@@ -3810,6 +3826,7 @@ private:
     ct::Vector<GLFramebuffer> framebuffers_;
     ct::Vector<TextureHandle> restrictedTextures_;
     GLbitfield pendingBarriers_ = 0;
+    std::uint32_t openGroups_ = 0;
     ct::HashMap<GLProgramKey, GLuint> programs_;
     ct::HashMap<GLuint, GLProgramUse> programUses_;
     GLuint colorResolves_[RenderPassDesc::kMaxColorTargets] = {};

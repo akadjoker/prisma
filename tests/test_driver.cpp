@@ -750,13 +750,17 @@ int main(int argc, char** argv)
 
         messages = 0;
         pump(window);
+        driver->popDebugGroup();
         driver->beginFrame();
+        driver->pushDebugGroup("instancing");
+        driver->pushDebugGroup("two instances");
         driver->beginRenderPass(black);
         driver->bindPipeline(instanced);
         driver->bindVertexBuffer(0, buffer, 0);
         driver->bindVertexBuffer(1, instanceBuffer, 0);
         driver->draw(3, 0, 2);
         driver->endRenderPass();
+        driver->popDebugGroup();
         CHECK(pixelIs(64, 108, 255, 0, 0));
         CHECK(pixelIs(224, 108, 0, 0, 255));
 

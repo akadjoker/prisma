@@ -135,6 +135,10 @@ public:
     virtual void dispatch(std::uint32_t x, std::uint32_t y, std::uint32_t z) = 0;
     virtual void dispatchIndirect(BufferHandle arguments, std::uint32_t offset) = 0;
     virtual void endComputePass() = 0;
+    // Names the commands up to the matching pop for GPU debuggers such as RenderDoc; groups nest,
+    // and outside a frame (or without a debugger) they cost nothing.
+    virtual void pushDebugGroup(const char*) {}
+    virtual void popDebugGroup() {}
     virtual void endFrame() = 0;
     virtual void present() = 0;
 
