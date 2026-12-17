@@ -136,6 +136,7 @@ struct VulkanWindow
     std::uint32_t requestedWidth = 0;
     std::uint32_t requestedHeight = 0;
     bool canRead = false;
+    VkFormat format = VK_FORMAT_UNDEFINED;
     VkImage depthImage = VK_NULL_HANDLE;
     VkImageView depthView = VK_NULL_HANDLE;
     VkImageLayout depthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -3079,8 +3080,8 @@ public:
             read.layout = window->images[window->imageIndex].layout;
             read.width = window->extent.width;
             read.height = window->extent.height;
-            read.swapRedBlue =
-                    format_ == VK_FORMAT_B8G8R8A8_UNORM || format_ == VK_FORMAT_B8G8R8A8_SRGB;
+            read.swapRedBlue = window->format == VK_FORMAT_B8G8R8A8_UNORM ||
+                               window->format == VK_FORMAT_B8G8R8A8_SRGB;
         }
         else
         {
@@ -4847,7 +4848,8 @@ private:
         if (extent.width == 0 || extent.height == 0) return false;
         window_->extent = extent;
         window_->canRead = true;
-        format_ = VK_FORMAT_R8G8B8A8_UNORM;
+        window_->format = VK_FORMAT_R8G8B8A8_UNORM;
+        format_ = window_->format;
 
         VkSemaphoreCreateInfo semaphore = {};
         semaphore.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
@@ -4857,7 +4859,7 @@ private:
             VkImageCreateInfo image = {};
             image.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
             image.imageType = VK_IMAGE_TYPE_2D;
-            image.format = format_;
+            image.format = window_->format;
             image.extent.width = extent.width;
             image.extent.height = extent.height;
             image.extent.depth = 1;
@@ -4886,7 +4888,7 @@ private:
             view.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
             view.image = target.image;
             view.viewType = VK_IMAGE_VIEW_TYPE_2D;
-            view.format = format_;
+            view.format = window_->format;
             view.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
             view.subresourceRange.levelCount = 1;
             view.subresourceRange.layerCount = 1;
@@ -4944,14 +4946,22 @@ private:
                 formats.data());
         if (formatCount == 0) return false;
         VkSurfaceFormatKHR chosen = formats[0];
-        for (std::uint32_t i = 0; i < formatCount; ++i)
+        bool found = false;
+        for (std::uint32_t i = 0; !found && format_ != VK_FORMAT_UNDEFINED && i < formatCount; ++i)
         {
-            if (formats[i].format == VK_FORMAT_B8G8R8A8_UNORM ||
-                    formats[i].format == VK_FORMAT_R8G8B8A8_UNORM)
-            {
-                chosen = formats[i];
-                break;
-            }
+            found = formats[i].format == format_;
+            if (found) chosen = formats[i];
+        }
+        for (std::uint32_t i = 0; !found && i < formatCount; ++i)
+        {
+            found = formats[i].format == VK_FORMAT_B8G8R8A8_UNORM ||
+                    formats[i].format == VK_FORMAT_R8G8B8A8_UNORM;
+            if (found) chosen = formats[i];
+        }
+        if (window_ != &mainWindow_ && format_ != VK_FORMAT_UNDEFINED && chosen.format != format_)
+        {
+            log("Vulkan: the window cannot use the colour format of the main window");
+            return false;
         }
 
         std::uint32_t imageCount = capabilities.minImageCount + 1;
@@ -5006,7 +5016,8 @@ private:
         }
         window_->swapchain = created;
         window_->extent = extent;
-        format_ = chosen.format;
+        window_->format = chosen.format;
+        if (window_ == &mainWindow_) format_ = chosen.format;
 
         vkGetSwapchainImagesKHR(device_, window_->swapchain, &imageCount, nullptr);
         ct::Vector<VkImage> images;
@@ -5026,7 +5037,7 @@ private:
             view.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
             view.image = images[i];
             view.viewType = VK_IMAGE_VIEW_TYPE_2D;
-            view.format = format_;
+            view.format = window_->format;
             view.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
             view.subresourceRange.levelCount = 1;
             view.subresourceRange.layerCount = 1;
