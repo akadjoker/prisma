@@ -47,6 +47,20 @@ public:
             const void* data) = 0;
     virtual void updateTextureRegion(TextureHandle handle, const TextureRegion& region,
             const void* data) = 0;
+    // Where a shader finds the texture or the sampler in the bindless set (Caps::bindless). The
+    // index stays the same until the texture or sampler is destroyed; 0 holds a black 2D texture
+    // and a linear sampler, and is what comes back without Caps::bindless. A texture is read
+    // this way only outside the passes that write it.
+    virtual std::uint32_t bindlessIndex(TextureHandle handle) const
+    {
+        (void) handle;
+        return 0;
+    }
+    virtual std::uint32_t bindlessIndex(SamplerHandle handle) const
+    {
+        (void) handle;
+        return 0;
+    }
     virtual void generateMipmaps(TextureHandle handle) = 0;
     virtual void copyTexture(const TextureCopy& copy) = 0;
     virtual void copyBuffer(BufferHandle source, std::uint32_t sourceOffset,

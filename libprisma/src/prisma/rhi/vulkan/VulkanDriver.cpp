@@ -18,6 +18,11 @@ namespace
 {
 
 const std::uint32_t kFramesInFlight = 2;
+const std::uint32_t kBindlessTextureCapacity = 500000;
+const std::uint32_t kBindlessSamplerCapacity = 256;
+const VkDescriptorBindingFlags kBindlessFlags = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+                                                VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+                                                VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
 // Frames without a new pipeline before the pipeline cache is handed to the application: the first
 // frames of a scene create pipelines frame after frame, and saving inside that burst would only
 // mean saving again.
@@ -87,6 +92,7 @@ struct VulkanShader
     std::uint32_t storageReadOnly = 0;
     std::uint32_t boolCount = 0;
     std::uint32_t boolIds[ShaderDesc::kMaxBindings] = {};
+    bool bindless = false;
 };
 
 struct VulkanSpecialization
@@ -143,6 +149,7 @@ struct VulkanPipeline
     std::uint32_t imageSlots[ComputePipelineDesc::kMaxStorageTextures] = {};
     std::uint32_t pushSize = 0;
     VkShaderStageFlags pushStages = 0;
+    bool bindless = false;
 };
 
 struct ReadSource
@@ -248,6 +255,7 @@ struct VulkanTexture
     std::uint32_t usage = 0;
     ct::Vector<AttachmentView> attachmentViews;
     VkImageView mipViews[kMaxMipViews] = {};
+    std::uint32_t bindlessIndex = 0;
 };
 
 struct PreparedTexture
@@ -269,6 +277,7 @@ struct PassTarget
 struct VulkanSampler
 {
     VkSampler sampler = VK_NULL_HANDLE;
+    std::uint32_t bindlessIndex = 0;
 };
 
 const std::uint32_t kAllMips = 0xFFFFFFFFu;
@@ -307,6 +316,8 @@ struct Garbage
     VkSampler sampler = VK_NULL_HANDLE;
     VkCommandBuffer commands = VK_NULL_HANDLE;
     VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
+    std::uint32_t bindlessTexture = 0;
+    std::uint32_t bindlessSampler = 0;
 };
 
 // What a texture set holds: the same bindings with the same views and samplers
@@ -375,7 +386,7 @@ struct SetLayoutKey
 struct PipelineLayoutKey
 {
     std::uint32_t count = 0;
-    VkDescriptorSetLayout sets[4] = {};
+    VkDescriptorSetLayout sets[5] = {};
     std::uint32_t pushSize = 0;
     VkShaderStageFlags pushStages = 0;
 
@@ -848,6 +859,8 @@ public:
                 for (std::size_t p = 0; p < descriptorPools_[i].pools.size(); ++p)
                     vkDestroyDescriptorPool(device_, descriptorPools_[i].pools[p], nullptr);
             if (textureSetPool_) vkDestroyDescriptorPool(device_, textureSetPool_, nullptr);
+            if (bindlessPool_) vkDestroyDescriptorPool(device_, bindlessPool_, nullptr);
+            if (bindlessLayout_) vkDestroyDescriptorSetLayout(device_, bindlessLayout_, nullptr);
             if (occlusionPool_) vkDestroyQueryPool(device_, occlusionPool_, nullptr);
             if (timePool_) vkDestroyQueryPool(device_, timePool_, nullptr);
             if (commandPool_) vkDestroyCommandPool(device_, commandPool_, nullptr);
@@ -880,7 +893,8 @@ public:
         if (!createDevice()) return DriverError::ContextFailed;
         createPipelineCache();
         caps_.pipelineCache = pipelineCache_ != VK_NULL_HANDLE;
-        if (!createFrames() || !createDescriptorPools() || !createQueryPools())
+        if (!createFrames() || !createDescriptorPools() || !createQueryPools() ||
+                !createBindlessSet())
             return DriverError::ContextFailed;
         rebuildSwapchain();
         return DriverError::None;
@@ -1080,11 +1094,13 @@ public:
                         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, stage, &pipeline.imageSetLayout);
         if (created)
         {
-            const VkDescriptorSetLayout setLayouts[4] = { pipeline.setLayout,
-                pipeline.textureSetLayout, pipeline.storageSetLayout, pipeline.imageSetLayout };
+            pipeline.bindless = shader->bindless;
+            const VkDescriptorSetLayout setLayouts[5] = { pipeline.setLayout,
+                pipeline.textureSetLayout, pipeline.storageSetLayout, pipeline.imageSetLayout,
+                bindlessLayout_ };
             VkPipelineLayoutCreateInfo layout = {};
             layout.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-            layout.setLayoutCount = 4;
+            layout.setLayoutCount = pipeline.bindless ? 5 : 4;
             layout.pSetLayouts = setLayouts;
             pipeline.pushSize = shader->pushSize;
             pipeline.pushStages = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -1286,6 +1302,17 @@ public:
         for (std::uint32_t i = 0; i < desc.bindingCount; ++i)
         {
             const std::uint32_t kind = static_cast<std::uint32_t>(desc.bindings[i].kind);
+            if (desc.bindings[i].kind == BindingKind::Bindless)
+            {
+                if (!caps_.bindless)
+                {
+                    log("createShader: the shader reads the bindless set, which needs "
+                        "Caps::bindless");
+                    return ShaderHandle();
+                }
+                shader.bindless = true;
+                continue;
+            }
             if (desc.bindings[i].kind == BindingKind::SpecBool)
                 shader.boolIds[shader.boolCount++] = desc.bindings[i].slot;
             if (desc.bindings[i].kind >= BindingKind::SpecFloat) continue;
@@ -1659,11 +1686,21 @@ public:
             return PipelineHandle();
         }
 
-        const VkDescriptorSetLayout setLayouts[3] = { pipeline.setLayout, pipeline.textureSetLayout,
-            pipeline.storageSetLayout };
+        for (std::uint32_t i = 0; i < 5; ++i)
+            if (stageShaders[i] && stageShaders[i]->bindless) pipeline.bindless = true;
+        VkDescriptorSetLayout emptyLayout = VK_NULL_HANDLE;
+        if (pipeline.bindless &&
+                !createSlotLayout(nullptr, 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, graphicsStages(),
+                        &emptyLayout))
+        {
+            log("createPipeline: could not create the empty set layout");
+            return PipelineHandle();
+        }
+        const VkDescriptorSetLayout setLayouts[5] = { pipeline.setLayout, pipeline.textureSetLayout,
+            pipeline.storageSetLayout, emptyLayout, bindlessLayout_ };
         VkPipelineLayoutCreateInfo layout = {};
         layout.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-        layout.setLayoutCount = 3;
+        layout.setLayoutCount = pipeline.bindless ? 5 : 3;
         layout.pSetLayouts = setLayouts;
         const VulkanShader* pushShaders[5] = { vertex, fragment, geometry, control, evaluation };
         for (std::uint32_t i = 0; i < 5; ++i)
@@ -1741,6 +1778,7 @@ public:
             if (desc.generateMipmaps && canGenerateMipmaps(desc.format, caps_.floatLinearFiltering))
                 recordMipmaps(texture);
         }
+        texture.bindlessIndex = addBindless(texture.view);
         return handleCast<TextureHandle>(textures_.insert(texture));
     }
 
@@ -1901,6 +1939,7 @@ public:
             return SamplerHandle();
         }
         setName(VK_OBJECT_TYPE_SAMPLER, (std::uint64_t) sampler.sampler, desc.debugName);
+        sampler.bindlessIndex = addBindless(sampler.sampler);
         return handleCast<SamplerHandle>(samplers_.insert(sampler));
     }
 
@@ -2012,6 +2051,7 @@ public:
         item.image = texture->image;
         item.view = texture->view;
         item.allocation = texture->allocation;
+        item.bindlessTexture = texture->bindlessIndex;
         garbage_.push_back(item);
         textures_.erase(slot);
     }
@@ -2024,6 +2064,7 @@ public:
         Garbage item;
         item.frame = frameNumber_;
         item.sampler = sampler->sampler;
+        item.bindlessSampler = sampler->bindlessIndex;
         garbage_.push_back(item);
         samplers_.erase(slot);
     }
@@ -3744,6 +3785,8 @@ private:
             if (item.commands) vkFreeCommandBuffers(device_, commandPool_, 1, &item.commands);
             if (item.queryKind == 1) freeOcclusion_.push_back(item.querySlot);
             if (item.queryKind == 2) freeTime_.push_back(item.querySlot);
+            if (item.bindlessTexture) freeBindlessTextures_.push_back(item.bindlessTexture);
+            if (item.bindlessSampler) freeBindlessSamplers_.push_back(item.bindlessSampler);
         }
         garbage_.resize(kept);
         forgetTextureSets();
@@ -4355,6 +4398,7 @@ private:
                 uniformDirty_ = true;
                 textureDirty_ = true;
                 storageDirty_ = true;
+                bindlessDirty_ = true;
             }
 
             VkFrontFace frontFace = pipeline->frontFace;
@@ -4377,6 +4421,12 @@ private:
         {
             if (!bindTextures(*pipeline, commands)) return nullptr;
             textureDirty_ = false;
+        }
+        if (bindlessDirty_ && pipeline->bindless)
+        {
+            vkCmdBindDescriptorSets(commands, bindPoint(*pipeline), pipeline->layout, kBindlessSet,
+                    1, &bindlessSet_, 0, nullptr);
+            bindlessDirty_ = false;
         }
         for (std::uint32_t i = 0; i < pipeline->storageCount; ++i)
             if (!(pipeline->storageReadOnly & (1u << pipeline->storageSlots[i])))
@@ -4781,6 +4831,7 @@ private:
                 textureDirty_ = true;
                 storageDirty_ = true;
                 imageDirty_ = true;
+                bindlessDirty_ = true;
             }
         }
         if (uniformDirty_ && pipeline->uniformCount > 0)
@@ -4792,6 +4843,12 @@ private:
         {
             if (!bindTextures(*pipeline, commands)) return nullptr;
             textureDirty_ = false;
+        }
+        if (bindlessDirty_ && pipeline->bindless)
+        {
+            vkCmdBindDescriptorSets(commands, bindPoint(*pipeline), pipeline->layout, kBindlessSet,
+                    1, &bindlessSet_, 0, nullptr);
+            bindlessDirty_ = false;
         }
         if (storageDirty_ && pipeline->storageCount > 0)
         {
@@ -5091,6 +5148,7 @@ private:
                                               : 1.0f;
                 caps_.uniformBufferOffsetAlignment = static_cast<std::uint32_t>(
                         properties.limits.minUniformBufferOffsetAlignment);
+                pickBindless(devices[d], properties, features12);
             }
         }
         if (bestScore < 0)
@@ -5112,6 +5170,37 @@ private:
         return true;
     }
 
+    void pickBindless(VkPhysicalDevice device, const VkPhysicalDeviceProperties& properties,
+            const VkPhysicalDeviceVulkan12Features& features)
+    {
+        VkPhysicalDeviceVulkan12Properties properties12 = {};
+        properties12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES;
+        VkPhysicalDeviceProperties2 properties2 = {};
+        properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        properties2.pNext = &properties12;
+        vkGetPhysicalDeviceProperties2(device, &properties2);
+        const std::uint32_t reserved = kMaxTextureSlots;
+        std::uint32_t textures = properties12.maxDescriptorSetUpdateAfterBindSampledImages / 2;
+        if (properties12.maxPerStageDescriptorUpdateAfterBindSampledImages < textures)
+            textures = properties12.maxPerStageDescriptorUpdateAfterBindSampledImages;
+        if (textures > kBindlessTextureCapacity) textures = kBindlessTextureCapacity;
+        textures = textures > reserved ? textures - reserved : 0;
+        std::uint32_t samplers = properties12.maxDescriptorSetUpdateAfterBindSamplers;
+        if (properties12.maxPerStageDescriptorUpdateAfterBindSamplers < samplers)
+            samplers = properties12.maxPerStageDescriptorUpdateAfterBindSamplers;
+        if (samplers > kBindlessSamplerCapacity) samplers = kBindlessSamplerCapacity;
+        samplers = samplers > reserved ? samplers - reserved : 0;
+        caps_.bindless = properties.limits.maxBoundDescriptorSets > kBindlessSet &&
+                         features.runtimeDescriptorArray &&
+                         features.descriptorBindingPartiallyBound &&
+                         features.descriptorBindingSampledImageUpdateAfterBind &&
+                         features.descriptorBindingUpdateUnusedWhilePending &&
+                         features.shaderSampledImageArrayNonUniformIndexing && textures >= 2 &&
+                         samplers >= 2;
+        caps_.maxBindlessTextures = caps_.bindless ? textures : 0;
+        caps_.maxBindlessSamplers = caps_.bindless ? samplers : 0;
+    }
+
     bool createDevice()
     {
         const float priority = 1.0f;
@@ -5127,6 +5216,14 @@ private:
         VkPhysicalDeviceVulkan12Features features12 = {};
         features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
         features12.hostQueryReset = caps_.occlusionQueries;
+        if (caps_.bindless)
+        {
+            features12.runtimeDescriptorArray = VK_TRUE;
+            features12.descriptorBindingPartiallyBound = VK_TRUE;
+            features12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+            features12.descriptorBindingUpdateUnusedWhilePending = VK_TRUE;
+            features12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+        }
         features13.pNext = &features12;
         features13.synchronization2 = VK_TRUE;
 
@@ -5241,6 +5338,120 @@ private:
         if (vkCreateDescriptorPool(device_, &info, nullptr, pool) == VK_SUCCESS) return true;
         *pool = VK_NULL_HANDLE;
         return false;
+    }
+
+    bool createBindlessSet()
+    {
+        if (!caps_.bindless) return true;
+        const VkDescriptorPoolSize sizes[2] = {
+            { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, caps_.maxBindlessTextures },
+            { VK_DESCRIPTOR_TYPE_SAMPLER, caps_.maxBindlessSamplers }
+        };
+        VkDescriptorPoolCreateInfo pool = {};
+        pool.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        pool.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
+        pool.maxSets = 1;
+        pool.poolSizeCount = 2;
+        pool.pPoolSizes = sizes;
+        if (vkCreateDescriptorPool(device_, &pool, nullptr, &bindlessPool_) != VK_SUCCESS)
+            return false;
+
+        VkDescriptorSetLayoutBinding bindings[2] = {};
+        bindings[0].binding = 0;
+        bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        bindings[0].descriptorCount = caps_.maxBindlessTextures;
+        bindings[0].stageFlags = VK_SHADER_STAGE_ALL;
+        bindings[1].binding = 1;
+        bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+        bindings[1].descriptorCount = caps_.maxBindlessSamplers;
+        bindings[1].stageFlags = VK_SHADER_STAGE_ALL;
+        const VkDescriptorBindingFlags flags[2] = { kBindlessFlags, kBindlessFlags };
+        VkDescriptorSetLayoutBindingFlagsCreateInfo bindingFlags = {};
+        bindingFlags.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
+        bindingFlags.bindingCount = 2;
+        bindingFlags.pBindingFlags = flags;
+        VkDescriptorSetLayoutCreateInfo layout = {};
+        layout.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        layout.pNext = &bindingFlags;
+        layout.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+        layout.bindingCount = 2;
+        layout.pBindings = bindings;
+        if (vkCreateDescriptorSetLayout(device_, &layout, nullptr, &bindlessLayout_) != VK_SUCCESS)
+            return false;
+
+        VkDescriptorSetAllocateInfo allocate = {};
+        allocate.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        allocate.descriptorPool = bindlessPool_;
+        allocate.descriptorSetCount = 1;
+        allocate.pSetLayouts = &bindlessLayout_;
+        if (vkAllocateDescriptorSets(device_, &allocate, &bindlessSet_) != VK_SUCCESS) return false;
+
+        freeBindlessTextures_.reserve(caps_.maxBindlessTextures);
+        for (std::uint32_t i = caps_.maxBindlessTextures; i > 0; --i)
+            freeBindlessTextures_.push_back(i - 1);
+        freeBindlessSamplers_.reserve(caps_.maxBindlessSamplers);
+        for (std::uint32_t i = caps_.maxBindlessSamplers; i > 0; --i)
+            freeBindlessSamplers_.push_back(i - 1);
+
+        const std::uint32_t black = 0;
+        TextureDesc texture;
+        texture.width = 1;
+        texture.height = 1;
+        texture.data = &black;
+        texture.debugName = "bindless null texture";
+        SamplerDesc sampler;
+        sampler.debugName = "bindless null sampler";
+        return createTexture(texture).valid() && createSampler(sampler).valid();
+    }
+
+    std::uint32_t addBindless(VkImageView view)
+    {
+        if (!caps_.bindless || freeBindlessTextures_.empty()) return 0;
+        const std::uint32_t index = freeBindlessTextures_.back();
+        freeBindlessTextures_.pop_back();
+        VkDescriptorImageInfo image = {};
+        image.imageView = view;
+        image.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        writeBindless(0, index, &image);
+        return index;
+    }
+
+    std::uint32_t addBindless(VkSampler sampler)
+    {
+        if (!caps_.bindless || freeBindlessSamplers_.empty()) return 0;
+        const std::uint32_t index = freeBindlessSamplers_.back();
+        freeBindlessSamplers_.pop_back();
+        VkDescriptorImageInfo image = {};
+        image.sampler = sampler;
+        writeBindless(1, index, &image);
+        return index;
+    }
+
+    void writeBindless(std::uint32_t binding, std::uint32_t index,
+            const VkDescriptorImageInfo* image)
+    {
+        VkWriteDescriptorSet write = {};
+        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        write.dstSet = bindlessSet_;
+        write.dstBinding = binding;
+        write.dstArrayElement = index;
+        write.descriptorCount = 1;
+        write.descriptorType =
+                binding == 0 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLER;
+        write.pImageInfo = image;
+        vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+    }
+
+    std::uint32_t bindlessIndex(TextureHandle handle) const override
+    {
+        const VulkanTexture* texture = textures_.get(handleCast<TextureSlotHandle>(handle));
+        return texture ? texture->bindlessIndex : 0;
+    }
+
+    std::uint32_t bindlessIndex(SamplerHandle handle) const override
+    {
+        const VulkanSampler* sampler = samplers_.get(handleCast<SamplerSlotHandle>(handle));
+        return sampler ? sampler->bindlessIndex : 0;
     }
 
     bool createDescriptorPools()
@@ -5653,6 +5864,12 @@ private:
     bool fragmentStores_ = false;
     bool vertexStores_ = false;
     bool multiDrawIndirect_ = false;
+    VkDescriptorSetLayout bindlessLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool bindlessPool_ = VK_NULL_HANDLE;
+    VkDescriptorSet bindlessSet_ = VK_NULL_HANDLE;
+    ct::Vector<std::uint32_t> freeBindlessTextures_;
+    ct::Vector<std::uint32_t> freeBindlessSamplers_;
+    bool bindlessDirty_ = true;
     bool storageDirty_ = true;
     bool imageDirty_ = true;
     UniformBinding storageBindings_[PipelineDesc::kMaxStorageBuffers];

@@ -43,6 +43,7 @@
 #include "spec.vert.h"
 #include "spec.frag.h"
 #include "spec.comp.h"
+#include "bindless.frag.h"
 #include "chain.comp.h"
 #include "vertices.comp.h"
 #include "volume.frag.h"
@@ -480,6 +481,119 @@ void checkPitchedUploads(Driver* driver)
     }
 }
 
+TextureHandle makeColor(Driver* driver, std::uint32_t rgba, std::uint32_t layers = 1)
+{
+    std::uint32_t texels[2] = { 0, rgba };
+    TextureDesc desc;
+    desc.type = layers > 1 ? TextureType::Texture2DArray : TextureType::Texture2D;
+    desc.width = 1;
+    desc.height = 1;
+    desc.depth = layers;
+    desc.data = layers > 1 ? texels : texels + 1;
+    return driver->createTexture(desc);
+}
+
+void drawBindless(Driver* driver, PlatformWindow* window, PipelineHandle pipeline,
+        BufferHandle quad, BufferHandle quadIndices, const std::uint32_t (&indices)[4])
+{
+    const float left = 0.0f;
+    const float right = 1.0f;
+    const std::uint32_t twoTextures[4] = { indices[0], indices[1], 0, indices[3] };
+    pump(window);
+    driver->beginFrame();
+    driver->beginRenderPass(RenderPassDesc());
+    driver->bindPipeline(pipeline);
+    driver->bindVertexBuffer(0, quad, 0);
+    driver->bindIndexBuffer(quadIndices);
+    driver->setPushConstants(0, &left, sizeof(left));
+    driver->setPushConstants(4, twoTextures, sizeof(twoTextures));
+    driver->drawIndexed(6, 0);
+    driver->setPushConstants(0, &right, sizeof(right));
+    driver->setPushConstants(4, indices, sizeof(indices));
+    driver->drawIndexed(6, 0);
+    driver->endRenderPass();
+}
+
+void checkBindless(Driver* driver, PlatformWindow* window, BufferHandle quad,
+        BufferHandle quadIndices)
+{
+    CHECK(driver->bindlessIndex(TextureHandle()) == 0);
+    CHECK(driver->bindlessIndex(SamplerHandle()) == 0);
+    messages = 0;
+    const ShaderHandle fragment = makeShader(driver, bindless_frag);
+    if (!driver->caps().bindless)
+    {
+        CHECK(!fragment.valid() && messages == 1);
+        messages = 0;
+        return;
+    }
+    CHECK(fragment.valid());
+    printf("bindless: %u textures, %u samplers\n", driver->caps().maxBindlessTextures,
+            driver->caps().maxBindlessSamplers);
+    CHECK(driver->caps().maxBindlessTextures >= 2 && driver->caps().maxBindlessSamplers >= 2);
+    const ShaderHandle vertex = makeShader(driver, push_vert);
+    PipelineDesc desc;
+    desc.vertexShader = vertex;
+    desc.fragmentShader = fragment;
+    desc.vertexBuffers[0].stride = sizeof(float) * 2;
+    desc.vertexBufferCount = 1;
+    desc.attributeCount = 1;
+    desc.attributes[0].format = VertexFormat::Float2;
+    const PipelineHandle pipeline = driver->createPipeline(desc);
+    CHECK(pipeline.valid());
+
+    const TextureHandle red = makeColor(driver, 0xFF0000FFu);
+    const TextureHandle green = makeColor(driver, 0xFF00FF00u);
+    const TextureHandle blue = makeColor(driver, 0xFFFF0000u, 2);
+    SamplerDesc samplerDesc;
+    samplerDesc.minFilter = Filter::Nearest;
+    samplerDesc.magFilter = Filter::Nearest;
+    const SamplerHandle sampler = driver->createSampler(samplerDesc);
+    const std::uint32_t redIndex = driver->bindlessIndex(red);
+    std::uint32_t indices[4] = { redIndex, driver->bindlessIndex(green),
+        driver->bindlessIndex(blue), driver->bindlessIndex(sampler) };
+    CHECK(indices[0] != 0 && indices[1] != 0 && indices[2] != 0 && indices[3] != 0);
+    CHECK(indices[0] != indices[1] && indices[1] != indices[2] && indices[0] != indices[2]);
+
+    drawBindless(driver, window, pipeline, quad, quadIndices, indices);
+    CHECK(pixelIs(20, 120, 255, 0, 0));
+    CHECK(pixelIs(100, 120, 0, 255, 0));
+    CHECK(pixelIs(240, 120, 0, 0, 255));
+    driver->endFrame();
+    driver->present();
+
+    driver->destroy(red);
+    const TextureHandle early = makeColor(driver, 0xFFFFFFFFu);
+    CHECK(driver->bindlessIndex(early) != redIndex);
+    for (int frame = 0; frame < 3; ++frame)
+    {
+        pump(window);
+        driver->beginFrame();
+        driver->endFrame();
+        driver->present();
+    }
+    const TextureHandle yellow = makeColor(driver, 0xFF00FFFFu);
+    CHECK(driver->bindlessIndex(yellow) == redIndex);
+    indices[0] = driver->bindlessIndex(yellow);
+    drawBindless(driver, window, pipeline, quad, quadIndices, indices);
+    CHECK(pixelIs(20, 120, 255, 255, 0));
+    CHECK(pixelIs(100, 120, 0, 255, 0));
+    driver->endFrame();
+    driver->present();
+    CHECK(messages == 0);
+    if (messages) printf("unexpected: %s\n", lastMessage);
+    messages = 0;
+
+    driver->destroy(pipeline);
+    driver->destroy(vertex);
+    driver->destroy(fragment);
+    driver->destroy(yellow);
+    driver->destroy(early);
+    driver->destroy(green);
+    driver->destroy(blue);
+    driver->destroy(sampler);
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -890,6 +1004,8 @@ int main(int argc, char** argv)
             driver->destroy(pushFragment);
             driver->destroy(pushVertex);
         }
+
+        checkBindless(driver, window, quad, quadIndices);
 
         if (driver->caps().compute)
         {

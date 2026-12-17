@@ -1230,6 +1230,12 @@ public:
 
     ShaderHandle createShader(const ShaderDesc& desc) override
     {
+        for (std::uint32_t i = 0; i < desc.bindingCount && desc.bindings; ++i)
+            if (desc.bindings[i].kind == BindingKind::Bindless)
+            {
+                log("createShader: the shader reads the bindless set, which needs Caps::bindless");
+                return ShaderHandle();
+            }
         if (!desc.source)
         {
             log("createShader: no source for this OpenGL version");
@@ -3587,6 +3593,7 @@ private:
                 case BindingKind::SpecInt:
                 case BindingKind::SpecUInt:
                 case BindingKind::SpecBool:
+                case BindingKind::Bindless:
                     break;
                 case BindingKind::PushFloat:
                 case BindingKind::PushInt:

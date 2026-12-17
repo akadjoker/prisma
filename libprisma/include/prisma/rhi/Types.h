@@ -314,8 +314,11 @@ enum class BindingKind : std::uint8_t
     SpecFloat,
     SpecInt,
     SpecUInt,
-    SpecBool
+    SpecBool,
+    Bindless
 };
+
+const std::uint32_t kBindlessSet = 4;
 
 const std::uint32_t kMaxPushConstantSize = 128;
 const std::uint32_t kMaxSpecializationConstants = 16;

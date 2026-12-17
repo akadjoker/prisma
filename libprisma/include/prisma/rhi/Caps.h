@@ -35,6 +35,11 @@ struct Caps
     bool timerQueries = false;
     // Compiled pipelines can be kept between runs through DriverDesc::blobCache.
     bool pipelineCache = false;
+    // Shaders may read textures and samplers by index (Driver::bindlessIndex) from descriptor
+    // set 4: binding 0 holds every texture, of any type, binding 1 every sampler. Vulkan only.
+    bool bindless = false;
+    std::uint32_t maxBindlessTextures = 0;
+    std::uint32_t maxBindlessSamplers = 0;
     std::uint32_t maxTextureSize = 0;
     std::uint32_t maxCubeTextureSize = 0;
     std::uint32_t max3DTextureSize = 0;
