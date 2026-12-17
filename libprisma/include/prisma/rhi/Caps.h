@@ -90,6 +90,9 @@ struct Caps
     std::uint32_t storageBufferOffsetAlignment = 1;
     std::uint32_t maxComputeStorageBuffers = 0;
     std::uint32_t maxComputeStorageTextures = 0;
+    std::uint32_t maxComputeInvocations = 0;
+    // storage buffers and storage textures one compute shader can use together
+    std::uint32_t maxComputeOutputResources = 0;
     float maxAnisotropy = 1.0f;
 };
 

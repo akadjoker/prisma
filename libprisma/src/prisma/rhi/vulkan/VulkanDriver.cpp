@@ -644,6 +644,8 @@ VkFormat toVkFormat(TextureFormat format)
             return VK_FORMAT_R32G32B32A32_SFLOAT;
         case TextureFormat::R32UInt:
             return VK_FORMAT_R32_UINT;
+        case TextureFormat::RGBA32UInt:
+            return VK_FORMAT_R32G32B32A32_UINT;
         case TextureFormat::Depth32F:
             return VK_FORMAT_D32_SFLOAT;
         case TextureFormat::Depth24Stencil8:
@@ -2853,7 +2855,7 @@ public:
                 }
                 for (int c = 0; c < 4; ++c)
                 {
-                    if (formats.colors[i] == TextureFormat::R32UInt)
+                    if (isUIntFormat(formats.colors[i]))
                         colors[i].clearValue.color.uint32[c] =
                                 static_cast<std::uint32_t>(desc.clearColor[c]);
                     else
@@ -6857,6 +6859,10 @@ private:
                                         ComputePipelineDesc::kMaxStorageTextures
                                 ? properties.limits.maxPerStageDescriptorStorageImages
                                 : ComputePipelineDesc::kMaxStorageTextures;
+                caps_.maxComputeInvocations = properties.limits.maxComputeWorkGroupInvocations;
+                caps_.maxComputeOutputResources =
+                        properties.limits.maxPerStageDescriptorStorageBuffers +
+                        properties.limits.maxPerStageDescriptorStorageImages;
                 caps_.compressedTextureCopy = true;
                 caps_.occlusionQueries = features12.hostQueryReset;
                 caps_.timerQueries =

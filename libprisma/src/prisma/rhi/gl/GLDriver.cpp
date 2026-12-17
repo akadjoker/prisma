@@ -131,6 +131,8 @@ struct GLFramebuffer
 const GLenum kStorageBufferOffsetAlignment = 0x90DF;
 const GLenum kMaxComputeShaderStorageBlocks = 0x90DB;
 const GLenum kMaxComputeImageUniforms = 0x91BD;
+const GLenum kMaxComputeInvocations = 0x90EB;
+const GLenum kMaxCombinedOutputResources = 0x8F39;
 const GLenum kShaderStorageBarrierBit = 0x2000;
 const GLbitfield kShaderReadBarriers = 0x1 | 0x2 | 0x4 | 0x8 | 0x20 | 0x40 | 0x1000 | 0x2000;
 const GLbitfield kFramebufferBarrier = 0x400;
@@ -262,6 +264,8 @@ GLFormat toGLFormat(TextureFormat format)
             return { GL_RGBA32F, GL_RGBA, GL_FLOAT };
         case TextureFormat::R32UInt:
             return { GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT };
+        case TextureFormat::RGBA32UInt:
+            return { GL_RGBA32UI, GL_RGBA_INTEGER, GL_UNSIGNED_INT };
         case TextureFormat::Depth32F:
             return { GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT, GL_FLOAT };
         case TextureFormat::Depth24Stencil8:
@@ -1011,6 +1015,10 @@ public:
                     computeImages < static_cast<GLint>(ComputePipelineDesc::kMaxStorageTextures)
                             ? static_cast<std::uint32_t>(computeImages)
                             : ComputePipelineDesc::kMaxStorageTextures;
+            glGetIntegerv(kMaxComputeInvocations, &value);
+            caps_.maxComputeInvocations = static_cast<std::uint32_t>(value);
+            glGetIntegerv(kMaxCombinedOutputResources, &value);
+            caps_.maxComputeOutputResources = static_cast<std::uint32_t>(value);
             glGetIntegerv(kStorageBufferOffsetAlignment, &value);
             caps_.storageBufferOffsetAlignment = static_cast<std::uint32_t>(value);
         }
@@ -2666,7 +2674,7 @@ public:
             writeAllColors();
             for (std::uint32_t i = 0; i < passFormats_.colorCount; ++i)
             {
-                if (passFormats_.colors[i] == TextureFormat::R32UInt)
+                if (isUIntFormat(passFormats_.colors[i]))
                 {
                     GLuint values[4];
                     for (int c = 0; c < 4; ++c)

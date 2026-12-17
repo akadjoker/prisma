@@ -5840,6 +5840,13 @@ int main(int argc, char** argv)
             const TextureHandle unsignedStorage = driver->createTexture(storageDesc);
             CHECK(unsignedStorage.valid() == driver->caps().compute);
             driver->destroy(unsignedStorage);
+            storageDesc.format = TextureFormat::RGBA32UInt;
+            const TextureHandle wideStorage = driver->createTexture(storageDesc);
+            CHECK(wideStorage.valid() == driver->caps().compute);
+            driver->destroy(wideStorage);
+            CHECK(!driver->caps().compute ||
+                    (driver->caps().maxComputeInvocations >= 128 &&
+                            driver->caps().maxComputeOutputResources >= 8));
             printf("float formats: colour targets %d, linear 32-bit filtering %d\n",
                     driver->caps().floatColorTargets, driver->caps().floatLinearFiltering);
         }
@@ -6197,40 +6204,45 @@ int main(int argc, char** argv)
             messages = 0;
             driver->destroy(integerTexture);
 
-            TextureDesc uintTargetDesc;
-            uintTargetDesc.format = TextureFormat::R32UInt;
-            uintTargetDesc.width = 4;
-            uintTargetDesc.height = 4;
-            uintTargetDesc.usage = kTextureSampled | kTextureRenderTarget;
-            const TextureHandle uintTarget = driver->createTexture(uintTargetDesc);
-            const ShaderHandle uintFragment = makeShader(driver, uint_check_frag);
-            PipelineDesc uintDesc = texturedPipelineDesc;
-            uintDesc.fragmentShader = uintFragment;
-            uintDesc.uniformBlockCount = 0;
-            uintDesc.textures[0].name = "uValues";
-            const PipelineHandle uintPipeline = driver->createPipeline(uintDesc);
-            CHECK(uintTarget.valid() && uintPipeline.valid());
-            RenderPassDesc uintPass;
-            uintPass.colors[0].texture = uintTarget;
-            uintPass.colorCount = 1;
-            uintPass.clearColor[0] = 7.0f;
-            driver->beginFrame();
-            driver->beginRenderPass(uintPass);
-            driver->endRenderPass();
-            driver->beginRenderPass(black);
-            driver->bindPipeline(uintPipeline);
-            driver->bindVertexBuffer(0, buffer, 0);
-            driver->bindTexture(3, uintTarget, nearest);
-            driver->draw(3, 0);
-            driver->endRenderPass();
-            CHECK(pixelIs(160, 120, 0, 255, 0));
-            driver->endFrame();
-            driver->present();
-            CHECK(messages == 0);
-            if (messages) printf("unexpected: %s\n", lastMessage);
-            driver->destroy(uintPipeline);
-            driver->destroy(uintFragment);
-            driver->destroy(uintTarget);
+            const TextureFormat uintFormats[2] = { TextureFormat::R32UInt,
+                TextureFormat::RGBA32UInt };
+            for (int f = 0; f < 2; ++f)
+            {
+                TextureDesc uintTargetDesc;
+                uintTargetDesc.format = uintFormats[f];
+                uintTargetDesc.width = 4;
+                uintTargetDesc.height = 4;
+                uintTargetDesc.usage = kTextureSampled | kTextureRenderTarget;
+                const TextureHandle uintTarget = driver->createTexture(uintTargetDesc);
+                const ShaderHandle uintFragment = makeShader(driver, uint_check_frag);
+                PipelineDesc uintDesc = texturedPipelineDesc;
+                uintDesc.fragmentShader = uintFragment;
+                uintDesc.uniformBlockCount = 0;
+                uintDesc.textures[0].name = "uValues";
+                const PipelineHandle uintPipeline = driver->createPipeline(uintDesc);
+                CHECK(uintTarget.valid() && uintPipeline.valid());
+                RenderPassDesc uintPass;
+                uintPass.colors[0].texture = uintTarget;
+                uintPass.colorCount = 1;
+                uintPass.clearColor[0] = 7.0f;
+                driver->beginFrame();
+                driver->beginRenderPass(uintPass);
+                driver->endRenderPass();
+                driver->beginRenderPass(black);
+                driver->bindPipeline(uintPipeline);
+                driver->bindVertexBuffer(0, buffer, 0);
+                driver->bindTexture(3, uintTarget, nearest);
+                driver->draw(3, 0);
+                driver->endRenderPass();
+                CHECK(pixelIs(160, 120, 0, 255, 0));
+                driver->endFrame();
+                driver->present();
+                CHECK(messages == 0);
+                if (messages) printf("unexpected: %s\n", lastMessage);
+                driver->destroy(uintPipeline);
+                driver->destroy(uintFragment);
+                driver->destroy(uintTarget);
+            }
 
             TextureDesc smallColorDesc;
             smallColorDesc.width = 8;

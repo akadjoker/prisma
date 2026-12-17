@@ -83,6 +83,7 @@ inline FormatBlock formatBlock(TextureFormat format)
         case TextureFormat::R16F:
             return { 1, 1, 2 };
         case TextureFormat::RGBA32F:
+        case TextureFormat::RGBA32UInt:
             return { 1, 1, 16 };
         case TextureFormat::BC1:
         case TextureFormat::BC1Srgb:
@@ -298,17 +299,22 @@ inline bool isFloat32Format(TextureFormat format)
            format == TextureFormat::RGBA32F;
 }
 
+inline bool isUIntFormat(TextureFormat format)
+{
+    return format == TextureFormat::R32UInt || format == TextureFormat::RGBA32UInt;
+}
+
 inline bool canGenerateMipmaps(TextureFormat format, bool floatLinearFiltering)
 {
-    return !isDepthFormat(format) && !isCompressedFormat(format) &&
-           format != TextureFormat::R32UInt && (floatLinearFiltering || !isFloat32Format(format));
+    return !isDepthFormat(format) && !isCompressedFormat(format) && !isUIntFormat(format) &&
+           (floatLinearFiltering || !isFloat32Format(format));
 }
 
 inline bool isStorageFormat(TextureFormat format, bool gles)
 {
     if (format == TextureFormat::RGBA8 || format == TextureFormat::RGBA16F ||
             format == TextureFormat::RGBA32F || format == TextureFormat::R32F ||
-            format == TextureFormat::R32UInt)
+            isUIntFormat(format))
         return true;
     if (gles) return false;
     return format == TextureFormat::R8 || format == TextureFormat::RG8 ||

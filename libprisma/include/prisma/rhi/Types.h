@@ -222,7 +222,8 @@ enum class TextureFormat : std::uint8_t
     ASTC6x6,
     ASTC6x6Srgb,
     ASTC8x8,
-    ASTC8x8Srgb
+    ASTC8x8Srgb,
+    RGBA32UInt
 };
 
 enum TextureUsage : std::uint32_t
