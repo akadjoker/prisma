@@ -24,6 +24,14 @@ layout(set = 1, binding = 20) uniform sampler2D uTexture20;
 layout(set = 1, binding = 21) uniform sampler2D uTexture21;
 layout(set = 1, binding = 22) uniform sampler2D uTexture22;
 layout(set = 1, binding = 23) uniform sampler2D uTexture23;
+layout(set = 1, binding = 24) uniform sampler2D uTexture24;
+layout(set = 1, binding = 25) uniform sampler2D uTexture25;
+layout(set = 1, binding = 26) uniform sampler2D uTexture26;
+layout(set = 1, binding = 27) uniform sampler2D uTexture27;
+layout(set = 1, binding = 28) uniform sampler2D uTexture28;
+layout(set = 1, binding = 29) uniform sampler2D uTexture29;
+layout(set = 1, binding = 30) uniform sampler2D uTexture30;
+layout(set = 1, binding = 31) uniform sampler2D uTexture31;
 
 layout(set = 2, binding = 0, std430) readonly buffer Buffer0
 {
@@ -109,6 +117,14 @@ void main()
     textureSum += texture(uTexture21, vec2(0.5)).r * 255.0 * 22.0;
     textureSum += texture(uTexture22, vec2(0.5)).r * 255.0 * 23.0;
     textureSum += texture(uTexture23, vec2(0.5)).r * 255.0 * 24.0;
+    textureSum += texture(uTexture24, vec2(0.5)).r * 255.0 * 25.0;
+    textureSum += texture(uTexture25, vec2(0.5)).r * 255.0 * 26.0;
+    textureSum += texture(uTexture26, vec2(0.5)).r * 255.0 * 27.0;
+    textureSum += texture(uTexture27, vec2(0.5)).r * 255.0 * 28.0;
+    textureSum += texture(uTexture28, vec2(0.5)).r * 255.0 * 29.0;
+    textureSum += texture(uTexture29, vec2(0.5)).r * 255.0 * 30.0;
+    textureSum += texture(uTexture30, vec2(0.5)).r * 255.0 * 31.0;
+    textureSum += texture(uTexture31, vec2(0.5)).r * 255.0 * 32.0;
     float bufferSum = 0.0;
     bufferSum += float(uValue0) * 1.0;
     bufferSum += float(uValue1) * 2.0;
@@ -121,5 +137,5 @@ void main()
     bufferSum += float(uValue8) * 9.0;
     bufferSum += float(uValue9) * 10.0;
     bufferSum += float(uValue10) * 11.0;
-    oColor = vec4(textureSum / 4900.0, bufferSum / 506.0, 0.0, 1.0);
+    oColor = vec4(textureSum / 11440.0, bufferSum / 506.0, 0.0, 1.0);
 }

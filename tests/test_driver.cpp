@@ -1495,6 +1495,14 @@ int main(int argc, char** argv)
             blocksDesc.vertexShader = blocksVertex;
             blocksDesc.fragmentShader = blocksFragment;
             blocksDesc.debugName = "six uniform blocks";
+            const char* blockNames[6] = { "A", "B", "C", "D", "E", "F" };
+            const std::uint32_t blockSlots[6] = { 0, 1, 2, 3, 5, 9 };
+            blocksDesc.uniformBlockCount = 6;
+            for (std::uint32_t i = 0; i < 6; ++i)
+            {
+                blocksDesc.uniformBlocks[i].name = blockNames[i];
+                blocksDesc.uniformBlocks[i].slot = blockSlots[i];
+            }
             messages = 0;
             const PipelineHandle blocksPipeline = driver->createPipeline(blocksDesc);
             CHECK(blocksPipeline.valid());
@@ -1526,9 +1534,8 @@ int main(int argc, char** argv)
 
             driver->beginRenderPass(black);
             driver->bindPipeline(blocksPipeline);
-            const std::uint32_t slots[6] = { 0, 1, 2, 3, 5, 9 };
             for (std::uint32_t i = 0; i < 6; ++i)
-                driver->bindUniformBuffer(slots[i], blocksBuffer, i * blockStride, 16);
+                driver->bindUniformBuffer(blockSlots[i], blocksBuffer, i * blockStride, 16);
             driver->draw(3, 0);
             driver->endRenderPass();
             CHECK(pixelIs(160, 120, 77, 77, 179, 2));
@@ -1557,7 +1564,7 @@ int main(int argc, char** argv)
         driver->beginFrame();
         messages = 0;
         driver->beginFrame();
-        CHECK(messages == 1);
+        CHECK(messages == 0);
         driver->endFrame();
         driver->present();
 
@@ -2744,7 +2751,7 @@ int main(int argc, char** argv)
                     limitsDesc.storageBuffers[i].name = bufferNames[i];
                     limitsDesc.storageBuffers[i].slot = i;
                 }
-                CHECK(PipelineDesc::kMaxTextures == 24 && PipelineDesc::kMaxStorageBuffers == 11);
+                CHECK(PipelineDesc::kMaxTextures == 32 && PipelineDesc::kMaxStorageBuffers == 11);
                 const PipelineHandle limitsPipeline = driver->createPipeline(limitsDesc);
                 CHECK(limitsPipeline.valid());
 

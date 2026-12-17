@@ -1926,10 +1926,7 @@ public:
 
     void beginFrame() override
     {
-        // A frame ended without a present (the window could not draw) still holds
-        // its acquired image: it is presented now, late, rather than left to block
-        // every frame after it.
-        if (frameReady_) present();
+        if (frameReady_ || framePending_) present();
         trimPrepared(false);
         frameSubmitted_ = false;
         for (VulkanWindow* extra: swapchains_) extra->acquired = false;
@@ -2570,6 +2567,8 @@ public:
     void endFrame() override
     {
         if (!frameReady_) return;
+        frameReady_ = false;
+        framePending_ = true;
 
         Frame& frame = frames_[frameIndex_];
         VkSemaphore waits[kMaxWindows];
@@ -2625,8 +2624,9 @@ public:
 
     void present() override
     {
-        if (!frameReady_) return;
-        frameReady_ = false;
+        if (frameReady_) endFrame();
+        if (!framePending_) return;
+        framePending_ = false;
 
         VulkanWindow* windows[kMaxWindows];
         VkSwapchainKHR chains[kMaxWindows];
@@ -3472,6 +3472,13 @@ private:
             frameSubmitted_ = true;
             vkResetCommandBuffer(frames_[frameIndex_].commands, 0);
             beginCommands(frames_[frameIndex_].commands);
+            boundPipeline_ = VK_NULL_HANDLE;
+            vertexDirty_ = true;
+            indexDirty_ = true;
+            uniformDirty_ = true;
+            textureDirty_ = true;
+            storageDirty_ = true;
+            imageDirty_ = true;
         }
     }
 
@@ -4849,6 +4856,7 @@ private:
     std::uint32_t frameIndex_ = 0;
     bool slotOverflow_ = false;
     bool frameReady_ = false;
+    bool framePending_ = false;
     bool vsync_ = true;
     bool mailbox_ = false;
     bool presentModeDirty_ = false;
