@@ -2572,7 +2572,7 @@ public:
         const VulkanPipeline* pipeline = prepareDispatch(commands);
         if (!pipeline) return;
         vkCmdDispatch(commands, x, y, z);
-        finishDispatch(*pipeline, commands);
+        finishDispatch(commands);
     }
 
     void dispatchIndirect(BufferHandle handle, std::uint32_t offset) override
@@ -2594,10 +2594,15 @@ public:
         BufferVersion& version = arguments->versions[arguments->current];
         version.lastUsedFrame = frameNumber_;
         vkCmdDispatchIndirect(commands, version.buffer, offset);
-        finishDispatch(*pipeline, commands);
+        finishDispatch(commands);
     }
 
-    void endComputePass() override { computeActive_ = false; }
+    void endComputePass() override
+    {
+        if (!computeActive_) return;
+        settleImages(frames_[frameIndex_].commands);
+        computeActive_ = false;
+    }
 
     void endRenderPass() override
     {
@@ -2653,6 +2658,7 @@ public:
     void endFrame() override
     {
         if (!frameReady_) return;
+        settleImages(frames_[frameIndex_].commands);
         for (; openLabels_ > 0; --openLabels_) endLabel_(frames_[frameIndex_].commands);
         frameReady_ = false;
         framePending_ = true;
@@ -3584,7 +3590,11 @@ private:
 
     VkCommandBuffer transferCommands()
     {
-        if (frameReady_ && !passActive_) return frames_[frameIndex_].commands;
+        if (frameReady_ && !passActive_)
+        {
+            settleImages(frames_[frameIndex_].commands);
+            return frames_[frameIndex_].commands;
+        }
         if (!pendingTransfer_)
         {
             pendingTransfer_ = allocateCommands();
@@ -3625,6 +3635,7 @@ private:
         }
         if (frameReady_)
         {
+            settleImages(frames_[frameIndex_].commands);
             vkEndCommandBuffer(frames_[frameIndex_].commands);
             buffers[count++] = frames_[frameIndex_].commands;
         }
@@ -4299,19 +4310,50 @@ private:
         return true;
     }
 
-    void transitionStorageImages(const VulkanPipeline& pipeline, VkCommandBuffer commands,
-            bool toGeneral)
+    void settleImages(VkCommandBuffer commands)
     {
+        for (size_t i = 0; i < generalImages_.size(); ++i)
+            restoreImage(commands, generalImages_[i]);
+        generalImages_.clear();
+    }
+
+    void restoreImage(VkCommandBuffer commands, const ImageSlot& entry)
+    {
+        const VulkanTexture* texture = textures_.get(handleCast<TextureSlotHandle>(entry.texture));
+        if (!texture) return;
+        imageBarrier(commands, texture->image, VK_IMAGE_ASPECT_COLOR_BIT, entry.mip, 1, 0,
+                imageLayers(*texture), VK_IMAGE_LAYOUT_GENERAL,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
+
+    void prepareStorageImages(const VulkanPipeline& pipeline, VkCommandBuffer commands)
+    {
+        for (std::uint32_t i = 0; i < pipeline.textureCount && !generalImages_.empty(); ++i)
+        {
+            const TextureHandle sampled = textureBindings_[pipeline.textureSlots[i]].texture;
+            for (size_t j = generalImages_.size(); j-- > 0;)
+            {
+                if (generalImages_[j].texture != sampled) continue;
+                restoreImage(commands, generalImages_[j]);
+                generalImages_[j] = generalImages_.back();
+                generalImages_.pop_back();
+            }
+        }
         for (std::uint32_t i = 0; i < pipeline.imageCount; ++i)
         {
             const ImageSlot& binding = imageBindings_[pipeline.imageSlots[i]];
             const VulkanTexture* texture =
                     textures_.get(handleCast<TextureSlotHandle>(binding.texture));
             if (!texture) continue;
+            bool general = false;
+            for (size_t j = 0; j < generalImages_.size() && !general; ++j)
+                general = generalImages_[j].texture == binding.texture &&
+                        generalImages_[j].mip == binding.mip;
+            if (general) continue;
             imageBarrier(commands, texture->image, VK_IMAGE_ASPECT_COLOR_BIT, binding.mip, 1, 0,
-                    imageLayers(*texture),
-                    toGeneral ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL,
-                    toGeneral ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                    imageLayers(*texture), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_IMAGE_LAYOUT_GENERAL);
+            generalImages_.push_back(binding);
         }
     }
 
@@ -4356,13 +4398,12 @@ private:
             if (!bindStorageImages(*pipeline, commands)) return nullptr;
             imageDirty_ = false;
         }
-        transitionStorageImages(*pipeline, commands, true);
+        prepareStorageImages(*pipeline, commands);
         return pipeline;
     }
 
-    void finishDispatch(const VulkanPipeline& pipeline, VkCommandBuffer commands)
+    void finishDispatch(VkCommandBuffer commands)
     {
-        transitionStorageImages(pipeline, commands, false);
         VkMemoryBarrier2 barrier = {};
         barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
         barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -5193,6 +5234,7 @@ private:
     bool passActive_ = false;
     bool passSkipped_ = false;
     bool computeActive_ = false;
+    ct::Vector<ImageSlot> generalImages_;
     bool storageUsedInPass_ = false;
     bool fragmentStores_ = false;
     bool vertexStores_ = false;
