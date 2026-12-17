@@ -397,4 +397,60 @@ inline bool transientLoad(const RenderPassDesc& desc, std::uint32_t usage, bool 
                  : desc.colorLoad == LoadOp::Load;
 }
 
+inline TextureFormat srgbTwin(TextureFormat format)
+{
+    switch (format)
+    {
+        case TextureFormat::RGBA8: return TextureFormat::RGBA8Srgb;
+        case TextureFormat::RGBA8Srgb: return TextureFormat::RGBA8;
+        case TextureFormat::BC1: return TextureFormat::BC1Srgb;
+        case TextureFormat::BC1Srgb: return TextureFormat::BC1;
+        case TextureFormat::BC2: return TextureFormat::BC2Srgb;
+        case TextureFormat::BC2Srgb: return TextureFormat::BC2;
+        case TextureFormat::BC3: return TextureFormat::BC3Srgb;
+        case TextureFormat::BC3Srgb: return TextureFormat::BC3;
+        case TextureFormat::BC7: return TextureFormat::BC7Srgb;
+        case TextureFormat::BC7Srgb: return TextureFormat::BC7;
+        case TextureFormat::ETC2RGB8: return TextureFormat::ETC2RGB8Srgb;
+        case TextureFormat::ETC2RGB8Srgb: return TextureFormat::ETC2RGB8;
+        case TextureFormat::ETC2RGBA8: return TextureFormat::ETC2RGBA8Srgb;
+        case TextureFormat::ETC2RGBA8Srgb: return TextureFormat::ETC2RGBA8;
+        case TextureFormat::ASTC4x4: return TextureFormat::ASTC4x4Srgb;
+        case TextureFormat::ASTC4x4Srgb: return TextureFormat::ASTC4x4;
+        case TextureFormat::ASTC6x6: return TextureFormat::ASTC6x6Srgb;
+        case TextureFormat::ASTC6x6Srgb: return TextureFormat::ASTC6x6;
+        case TextureFormat::ASTC8x8: return TextureFormat::ASTC8x8Srgb;
+        case TextureFormat::ASTC8x8Srgb: return TextureFormat::ASTC8x8;
+        default: return TextureFormat::None;
+    }
+}
+
+inline bool viewCompatible(TextureFormat format, TextureFormat view)
+{
+    if (format == view) return true;
+    if (format == TextureFormat::None || view == TextureFormat::None || isDepthFormat(format) ||
+            isDepthFormat(view))
+        return false;
+    if (isCompressedFormat(format) || isCompressedFormat(view)) return srgbTwin(format) == view;
+    return formatBlock(format).bytes == formatBlock(view).bytes;
+}
+
+inline std::uint64_t formatBit(TextureFormat format)
+{
+    return 1ull << static_cast<std::uint32_t>(format);
+}
+
+inline bool viewFormatMask(const TextureDesc& desc, std::uint64_t* mask)
+{
+    *mask = formatBit(desc.format);
+    if (desc.viewFormatCount > kMaxViewFormats || (desc.viewFormatCount && !desc.viewFormats))
+        return false;
+    for (std::uint32_t i = 0; i < desc.viewFormatCount; ++i)
+    {
+        if (!viewCompatible(desc.format, desc.viewFormats[i])) return false;
+        *mask |= formatBit(desc.viewFormats[i]);
+    }
+    return desc.viewFormatCount == 0 || desc.samples == 1;
+}
+
 } // namespace prisma

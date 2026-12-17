@@ -3850,6 +3850,94 @@ int main(int argc, char** argv)
             CHECK(!driver->createTexture(filledDesc).valid());
             CHECK(messages == 1);
 
+            if (driver->caps().textureViews)
+            {
+                const TextureFormat unorm = TextureFormat::RGBA8;
+                filledDesc.viewFormats = &unorm;
+                filledDesc.viewFormatCount = 1;
+                const TextureHandle srgb = driver->createTexture(filledDesc);
+                CHECK(srgb.valid());
+                const TextureHandle linear = driver->createTextureView(srgb, TextureFormat::RGBA8);
+                CHECK(linear.valid());
+                messages = 0;
+                driver->bindStorageTexture(0, srgb, 0, StorageAccess::Write);
+                CHECK(!driver->createTextureView(srgb, TextureFormat::R32F).valid());
+                const TextureFormat wrong = TextureFormat::RG16F;
+                TextureDesc wrongDesc = filledDesc;
+                wrongDesc.format = TextureFormat::RGBA16F;
+                wrongDesc.viewFormats = &wrong;
+                CHECK(!driver->createTexture(wrongDesc).valid());
+                CHECK(messages == 3);
+                messages = 0;
+                pump(window);
+                driver->beginFrame();
+                driver->beginComputePass();
+                driver->bindPipeline(fillPipeline);
+                driver->bindUniformBuffer(2, params, kParamBlueMid * stride, sizeof(Params));
+                driver->bindStorageTexture(0, linear, 0, StorageAccess::Write);
+                driver->dispatch(1, 1, 1);
+                driver->endComputePass();
+                unsigned char texel[4] = {};
+                RenderTarget srgbTarget;
+                srgbTarget.texture = srgb;
+                Rect one;
+                one.width = 1;
+                one.height = 1;
+                CHECK(driver->readPixels(srgbTarget, one, texel));
+                CHECK(texel[0] == 0 && texel[1] == 0 && texel[2] == 255 && texel[3] == 255);
+
+                const std::uint32_t grey = 0xFF808080u;
+                const TextureFormat srgbFormat = TextureFormat::RGBA8Srgb;
+                TextureDesc greyDesc;
+                greyDesc.width = 1;
+                greyDesc.height = 1;
+                greyDesc.data = &grey;
+                greyDesc.viewFormats = &srgbFormat;
+                greyDesc.viewFormatCount = 1;
+                const TextureHandle greyTexture = driver->createTexture(greyDesc);
+                const TextureHandle greySrgb =
+                        driver->createTextureView(greyTexture, TextureFormat::RGBA8Srgb);
+                CHECK(greySrgb.valid());
+                driver->beginRenderPass(black);
+                driver->bindPipeline(textured);
+                driver->bindVertexBuffer(0, buffer, 0);
+                driver->bindTexture(3, greyTexture, nearest);
+                driver->draw(3, 0);
+                driver->endRenderPass();
+                CHECK(pixelIs(160, 120, 128, 128, 128));
+                driver->beginRenderPass(black);
+                driver->bindPipeline(textured);
+                driver->bindVertexBuffer(0, buffer, 0);
+                driver->bindTexture(3, greySrgb, nearest);
+                driver->draw(3, 0);
+                driver->endRenderPass();
+                CHECK(pixelIs(160, 120, 55, 55, 55, 2));
+                driver->destroy(greyTexture);
+                driver->beginRenderPass(black);
+                driver->bindPipeline(textured);
+                driver->bindVertexBuffer(0, buffer, 0);
+                driver->bindTexture(3, greySrgb, nearest);
+                driver->draw(3, 0);
+                driver->endRenderPass();
+                CHECK(pixelIs(160, 120, 55, 55, 55, 2));
+                driver->endFrame();
+                driver->present();
+                CHECK(messages == 0);
+                if (messages) printf("unexpected: %s\n", lastMessage);
+                messages = 0;
+                driver->destroy(greySrgb);
+                driver->destroy(srgb);
+                driver->destroy(linear);
+                filledDesc.viewFormats = nullptr;
+                filledDesc.viewFormatCount = 0;
+            }
+            else
+            {
+                CHECK(!driver->createTextureView(filled, TextureFormat::RGBA8).valid());
+                CHECK(messages == 2);
+            }
+            messages = 0;
+
             BufferDesc gpuVerticesDesc;
             gpuVerticesDesc.usage = BufferUsage::Storage;
             gpuVerticesDesc.size = sizeof(float) * 12;

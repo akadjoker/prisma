@@ -79,6 +79,11 @@ public:
     }
 
     void destroy(PipelineHandle handle) override { pipelines_.erase(handleCast<Slot>(handle)); }
+    TextureHandle createTextureView(TextureHandle source, TextureFormat, const char*) override
+    {
+        if (!textures_.get(handleCast<Slot>(source))) return TextureHandle();
+        return handleCast<TextureHandle>(textures_.insert(0));
+    }
     void destroy(TextureHandle handle) override { textures_.erase(handleCast<Slot>(handle)); }
     void destroy(SamplerHandle handle) override { samplers_.erase(handleCast<Slot>(handle)); }
 

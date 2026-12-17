@@ -104,6 +104,8 @@ struct GLTexture
     std::uint32_t usage = 0;
     GLuint mipViews[kMaxMipViews] = {};
     mutable bool mipRestricted = false;
+    std::uint64_t viewFormats = 0;
+    std::uint32_t requestedUsage = 0;
 };
 
 struct GLAttachment
@@ -890,6 +892,7 @@ public:
         caps_.baseInstance = true;
         caps_.indirectCount = caps_.indirectDraw && glMultiDrawArraysIndirectCount != nullptr &&
                               glMultiDrawElementsIndirectCount != nullptr;
+        caps_.textureViews = glTextureView != nullptr;
 #endif
 #ifdef PRISMA_GLES
         caps_.independentBlend = glBlendFuncSeparatei != nullptr && glColorMaski != nullptr &&
@@ -917,6 +920,7 @@ public:
             caps_.compute = false;
             caps_.indirectDraw = false;
             caps_.indirectCount = false;
+            caps_.textureViews = false;
             caps_.baseVertex = false;
             caps_.baseInstance = false;
             caps_.storageBuffersInGraphics = false;
@@ -1347,14 +1351,28 @@ public:
             log("createTexture: floating point render targets are not supported");
             return TextureHandle();
         }
-        if ((desc.usage & kTextureStorage) &&
-                (!caps_.compute || desc.samples != 1 || !isStorageFormat(desc.format, caps_.gles)))
+        std::uint64_t viewFormats = 0;
+        if (!viewFormatMask(desc, &viewFormats) ||
+                (desc.viewFormatCount && (!caps_.textureViews || (desc.usage & kTextureTransient))))
+        {
+            log("createTexture: texture views are not supported, or too many view formats, or one "
+                "that cannot view this format");
+            return TextureHandle();
+        }
+        bool storable = false;
+        for (std::uint32_t f = 0; f < 64; ++f)
+            if ((viewFormats & (1ull << f)) &&
+                    isStorageFormat(static_cast<TextureFormat>(f), caps_.gles))
+                storable = true;
+        if ((desc.usage & kTextureStorage) && (!caps_.compute || desc.samples != 1 || !storable))
         {
             log("createTexture: this format cannot be used as a storage texture");
             return TextureHandle();
         }
 
         GLTexture texture;
+        texture.viewFormats = viewFormats;
+        texture.requestedUsage = desc.usage;
         texture.type = desc.type;
         texture.target = toGLTarget(desc.type);
         texture.width = desc.width;
@@ -1363,7 +1381,7 @@ public:
                                 ? 1
                                 : desc.depth;
         texture.format = desc.format;
-        texture.usage = desc.usage;
+        texture.usage = usageFor(texture, desc.format);
 
         const std::uint32_t volume = desc.type == TextureType::Texture3D ? texture.depth : 1;
         const std::uint32_t fullChain = fullMipCount(largest > volume ? largest : volume, 1);
@@ -1415,6 +1433,44 @@ public:
         }
         label(GL_TEXTURE, texture.id, desc.debugName);
         return handleCast<TextureHandle>(textures_.insert(texture));
+    }
+
+    std::uint32_t usageFor(const GLTexture& texture, TextureFormat format) const
+    {
+        std::uint32_t usage = texture.requestedUsage;
+        if (!isStorageFormat(format, caps_.gles)) usage &= ~kTextureStorage;
+        return usage;
+    }
+
+    TextureHandle createTextureView(TextureHandle handle, TextureFormat format,
+            const char* debugName) override
+    {
+        const GLTexture* source = textures_.get(handleCast<TextureSlot>(handle));
+        if (!caps_.textureViews || !source || source->samples > 1 ||
+                !(source->viewFormats & formatBit(format)))
+        {
+            log("createTextureView: not supported, invalid texture, or a format not in its "
+                "viewFormats");
+            return TextureHandle();
+        }
+#ifdef PRISMA_GLES
+        (void) debugName;
+        return TextureHandle();
+#else
+        settleWrites(GL_ALL_BARRIER_BITS);
+        GLTexture view = *source;
+        for (GLuint& mip: view.mipViews) mip = 0;
+        view.mipRestricted = false;
+        view.format = format;
+        view.usage = usageFor(view, format);
+        const std::uint32_t layers =
+                source->type == TextureType::Texture3D ? 1 : layerCount(*source, 0);
+        glGenTextures(1, &view.id);
+        glTextureView(view.id, source->target, source->id, toGLFormat(format).internal, 0,
+                source->mipLevels, 0, layers);
+        label(GL_TEXTURE, view.id, debugName);
+        return handleCast<TextureHandle>(textures_.insert(view));
+#endif
     }
 
     void updateTexture(TextureHandle handle, std::uint32_t mip, std::uint32_t layer,

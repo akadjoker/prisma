@@ -278,6 +278,10 @@ struct VulkanTexture
     ct::Vector<AttachmentView> attachmentViews;
     VkImageView mipViews[kMaxMipViews] = {};
     std::uint32_t bindlessIndex = 0;
+    std::uint64_t viewFormats = 0;
+    std::uint32_t requestedUsage = 0;
+    VkImageUsageFlags imageUsage = 0;
+    VkImageCreateFlags imageFlags = 0;
 };
 
 struct PreparedTexture
@@ -856,6 +860,7 @@ public:
                     if (texture.mipViews[i])
                         vkDestroyImageView(device_, texture.mipViews[i], nullptr);
                 vkDestroyImageView(device_, texture.view, nullptr);
+                if (!lastOwner(texture.image)) continue;
                 vkDestroyImage(device_, texture.image, nullptr);
                 memory_.free(texture.allocation);
             }
@@ -2083,9 +2088,12 @@ public:
         }
         Garbage item;
         item.frame = frameNumber_;
-        item.image = texture->image;
+        if (lastOwner(texture->image))
+        {
+            item.image = texture->image;
+            item.allocation = texture->allocation;
+        }
         item.view = texture->view;
-        item.allocation = texture->allocation;
         item.bindlessTexture = texture->bindlessIndex;
         garbage_.push_back(item);
         textures_.erase(slot);
@@ -3667,6 +3675,12 @@ private:
                 "data");
             return false;
         }
+        if (!viewFormatMask(desc, &texture.viewFormats) ||
+                (desc.viewFormatCount && (desc.usage & kTextureTransient)))
+        {
+            log("createTexture: too many view formats, or one that cannot view this format");
+            return false;
+        }
 
         const bool depth = isDepthFormat(desc.format);
         const bool transient = (desc.usage & kTextureTransient) != 0;
@@ -3722,8 +3736,7 @@ private:
         {
             VkFormatProperties properties = {};
             vkGetPhysicalDeviceFormatProperties(physicalDevice_, image.format, &properties);
-            if (!isStorageFormat(desc.format, false) || desc.samples != 1 ||
-                    !(properties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
+            if (desc.samples != 1 || !anyStorageFormat(texture.viewFormats))
             {
                 log("createTexture: this format cannot be used as a storage texture");
                 return false;
@@ -3732,6 +3745,26 @@ private:
         }
         image.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         image.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkFormat listed[kMaxViewFormats + 1];
+        VkImageFormatListCreateInfo formatList = {};
+        if (desc.viewFormatCount > 0)
+        {
+            image.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+            listed[0] = image.format;
+            for (std::uint32_t i = 0; i < desc.viewFormatCount; ++i)
+                listed[i + 1] = textureFormat(desc.viewFormats[i]);
+            formatList.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+            formatList.viewFormatCount = desc.viewFormatCount + 1;
+            formatList.pViewFormats = listed;
+            image.pNext = &formatList;
+            if ((image.usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+                    !(formatFeatures(desc.format) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
+                image.flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+        }
+        texture.imageUsage = image.usage;
+        texture.imageFlags = image.flags;
+        texture.requestedUsage = desc.usage;
+        texture.usage = usageFor(texture, desc.format);
         if (desc.samples > 1)
         {
             VkImageFormatProperties supported = {};
@@ -3753,21 +3786,6 @@ private:
         VkMemoryRequirements requirements;
         vkGetImageMemoryRequirements(device_, texture.image, &requirements);
 
-        VkImageViewCreateInfo view = {};
-        view.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        view.image = texture.image;
-        view.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        if (desc.type == TextureType::Texture2DArray) view.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-        if (desc.type == TextureType::TextureCube) view.viewType = VK_IMAGE_VIEW_TYPE_CUBE;
-        if (desc.type == TextureType::TextureCubeArray)
-            view.viewType = VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
-        if (volume) view.viewType = VK_IMAGE_VIEW_TYPE_3D;
-        view.format = image.format;
-        view.subresourceRange.aspectMask =
-                depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
-        view.subresourceRange.levelCount = texture.mipLevels;
-        view.subresourceRange.layerCount = layers;
-
         const bool lazy = transient &&
                           memory_.allocate(requirements,
                                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
@@ -3777,7 +3795,7 @@ private:
                               VulkanMemoryKind::Image, &texture.allocation)) ||
                 vkBindImageMemory(device_, texture.image, texture.allocation.memory,
                         texture.allocation.offset) != VK_SUCCESS ||
-                vkCreateImageView(device_, &view, nullptr, &texture.view) != VK_SUCCESS)
+                !createFullView(texture))
         {
             log("createTexture: could not allocate memory or create the view");
             vkDestroyImage(device_, texture.image, nullptr);
@@ -3792,6 +3810,117 @@ private:
         return a.type == b.type && a.format == b.format && a.width == b.width &&
                a.height == b.height && a.depth == b.depth && a.mipLevels == b.mipLevels &&
                a.samples == b.samples && a.usage == b.usage;
+    }
+
+    VkFormatFeatureFlags formatFeatures(TextureFormat format) const
+    {
+        VkFormatProperties properties = {};
+        vkGetPhysicalDeviceFormatProperties(physicalDevice_, textureFormat(format), &properties);
+        return properties.optimalTilingFeatures;
+    }
+
+    bool anyStorageFormat(std::uint64_t formats) const
+    {
+        for (std::uint32_t f = 0; f < 64; ++f)
+            if ((formats & (1ull << f)) && isStorageFormat(static_cast<TextureFormat>(f), false) &&
+                    (formatFeatures(static_cast<TextureFormat>(f)) &
+                            VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
+                return true;
+        return false;
+    }
+
+    // What a texture read as format may do: storage and render target only where the format can.
+    std::uint32_t usageFor(const VulkanTexture& texture, TextureFormat format) const
+    {
+        std::uint32_t usage = texture.requestedUsage;
+        const VkFormatFeatureFlags features = formatFeatures(format);
+        if (!isStorageFormat(format, false) || !(features & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
+            usage &= ~kTextureStorage;
+        if (!isDepthFormat(format) && !(features & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT))
+            usage &= ~kTextureRenderTarget;
+        return usage;
+    }
+
+    // Views of an image made for several formats carry the usage their own format allows.
+    const void* viewUsage(const VulkanTexture& texture, VkImageViewUsageCreateInfo& info) const
+    {
+        if (!(texture.imageFlags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) return nullptr;
+        info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
+        info.usage = texture.imageUsage;
+        if (!(texture.usage & kTextureStorage)) info.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
+        if (!(texture.usage & kTextureRenderTarget))
+            info.usage &= ~(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+        return &info;
+    }
+
+    bool createFullView(VulkanTexture& texture)
+    {
+        VkImageViewCreateInfo view = {};
+        view.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        view.image = texture.image;
+        view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        if (texture.type == TextureType::Texture2DArray)
+            view.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+        if (texture.type == TextureType::TextureCube) view.viewType = VK_IMAGE_VIEW_TYPE_CUBE;
+        if (texture.type == TextureType::TextureCubeArray)
+            view.viewType = VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+        if (texture.type == TextureType::Texture3D) view.viewType = VK_IMAGE_VIEW_TYPE_3D;
+        view.format = textureFormat(texture.format);
+        view.subresourceRange.aspectMask =
+                isDepthFormat(texture.format) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+        view.subresourceRange.levelCount = texture.mipLevels;
+        view.subresourceRange.layerCount = imageLayers(texture);
+        VkImageViewUsageCreateInfo usage = {};
+        view.pNext = viewUsage(texture, usage);
+        return vkCreateImageView(device_, &view, nullptr, &texture.view) == VK_SUCCESS;
+    }
+
+    TextureHandle createTextureView(TextureHandle handle, TextureFormat format,
+            const char* debugName) override
+    {
+        const VulkanTexture* source = textures_.get(handleCast<TextureSlotHandle>(handle));
+        if (!source || !(source->viewFormats & formatBit(format)))
+        {
+            log("createTextureView: invalid texture, or a format not in its viewFormats");
+            return TextureHandle();
+        }
+        VulkanTexture view;
+        view.image = source->image;
+        view.allocation = source->allocation;
+        view.type = source->type;
+        view.width = source->width;
+        view.height = source->height;
+        view.depth = source->depth;
+        view.mipLevels = source->mipLevels;
+        view.samples = source->samples;
+        view.copyDestination = source->copyDestination;
+        view.format = format;
+        view.viewFormats = source->viewFormats;
+        view.requestedUsage = source->requestedUsage;
+        view.imageUsage = source->imageUsage;
+        view.imageFlags = source->imageFlags;
+        view.usage = usageFor(view, format);
+        if (!createFullView(view))
+        {
+            log("createTextureView: could not create the view");
+            return TextureHandle();
+        }
+        setName(VK_OBJECT_TYPE_IMAGE_VIEW, (std::uint64_t) view.view, debugName);
+        std::uint32_t& owners = imageOwners_[(std::uint64_t) view.image];
+        owners = owners == 0 ? 2 : owners + 1;
+        view.bindlessIndex = addBindless(view.view);
+        return handleCast<TextureHandle>(textures_.insert(view));
+    }
+
+    // Whether the texture being destroyed is the last one over its image.
+    bool lastOwner(VkImage image)
+    {
+        std::uint32_t* owners = imageOwners_.find((std::uint64_t) image);
+        if (!owners) return true;
+        if (--*owners > 0) return false;
+        imageOwners_.erase((std::uint64_t) image);
+        return true;
     }
 
     static VkImageLayout restLayout(const VulkanTexture& texture)
@@ -4181,6 +4310,8 @@ private:
         info.subresourceRange.levelCount = 1;
         info.subresourceRange.baseArrayLayer = layer;
         info.subresourceRange.layerCount = 1;
+        VkImageViewUsageCreateInfo usage = {};
+        info.pNext = viewUsage(texture, usage);
 
         AttachmentView entry;
         if (vkCreateImageView(device_, &info, nullptr, &entry.view) != VK_SUCCESS)
@@ -4797,6 +4928,8 @@ private:
         info.subresourceRange.baseMipLevel = mip;
         info.subresourceRange.levelCount = 1;
         info.subresourceRange.layerCount = imageLayers(texture);
+        VkImageViewUsageCreateInfo usage = {};
+        info.pNext = viewUsage(texture, usage);
         if (vkCreateImageView(device_, &info, nullptr, &texture.mipViews[mip]) != VK_SUCCESS)
             texture.mipViews[mip] = VK_NULL_HANDLE;
         return texture.mipViews[mip];
@@ -5311,6 +5444,7 @@ private:
             return false;
         }
         caps_.compute = true;
+        caps_.textureViews = true;
         caps_.indirectDraw = true;
         caps_.baseVertex = true;
         caps_.baseInstance = true;
@@ -6037,6 +6171,7 @@ private:
     ct::Vector<std::uint32_t> freeBindlessTextures_;
     ct::Vector<std::uint32_t> freeBindlessSamplers_;
     bool bindlessDirty_ = true;
+    ct::HashMap<std::uint64_t, std::uint32_t> imageOwners_;
     bool storageDirty_ = true;
     bool imageDirty_ = true;
     UniformBinding storageBindings_[PipelineDesc::kMaxStorageBuffers];

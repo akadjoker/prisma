@@ -47,6 +47,8 @@ struct Caps
     bool bufferAddress = false;
     // kTextureTransient render targets take no memory.
     bool memorylessTargets = false;
+    // Driver::createTextureView.
+    bool textureViews = false;
     std::uint32_t maxTextureSize = 0;
     std::uint32_t maxCubeTextureSize = 0;
     std::uint32_t max3DTextureSize = 0;

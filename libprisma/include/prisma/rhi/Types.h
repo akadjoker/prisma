@@ -218,7 +218,13 @@ struct TextureDesc
     const void* data = nullptr;
     bool generateMipmaps = false;
     const char* debugName = nullptr;
+    // Other formats createTextureView may read and write this texture as (Caps::textureViews):
+    // plain colour formats with as many bytes per texel, or the sRGB twin of a compressed one.
+    const TextureFormat* viewFormats = nullptr;
+    std::uint32_t viewFormatCount = 0;
 };
+
+const std::uint32_t kMaxViewFormats = 8;
 
 // layer is the first layer, or the first slice of a 3D texture; depth is how many. rowLength
 // (texels) and imageHeight (rows) describe the data: 0 means as wide and as tall as the region.

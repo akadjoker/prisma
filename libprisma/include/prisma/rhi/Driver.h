@@ -29,6 +29,12 @@ public:
     }
     virtual PipelineHandle createComputePipeline(const ComputePipelineDesc& desc) = 0;
     virtual TextureHandle createTexture(const TextureDesc& desc) = 0;
+    // Another texture over the same contents, read and written as format, one of the source's
+    // TextureDesc::viewFormats (Caps::textureViews). It has the source's type, size, mips, layers
+    // and usage; usages its format cannot do (storage, render target) are refused on the view.
+    // The contents live until the source and every view of it are destroyed.
+    virtual TextureHandle createTextureView(TextureHandle source, TextureFormat format,
+            const char* debugName = nullptr) = 0;
     // May be called from any thread, before the createTexture that follows it with the same
     // type, format, size, mip levels, samples and usage: the image and its memory are allocated
     // here, so that createTexture only takes them. Does nothing where the backend has no such
