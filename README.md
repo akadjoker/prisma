@@ -74,6 +74,16 @@ Each file becomes a header with a `prisma::ShaderBlob` named after the file (`me
 prisma::ShaderHandle shader = driver->createShader(prisma::shaderDesc(mesh_vert, driver->caps()));
 ```
 
+A variant is one source compiled with defines. The defines go right after the `#version` line, or, for a source without one (an `.glsl` body), into a `#version 450` file that includes it; `#include` is resolved from the source's folder:
+
+```cmake
+prisma_shader_variant(my_target NAME lit_textured.frag SOURCE shaders/lit.glsl STAGE frag
+  DEFINES "#define USE_TEXTURE\n#define MAX_LIGHTS 8\n"
+  DEPENDS shaders/lighting_inc.glsl)
+```
+
+The blob is `lit_textured_frag`, in `lit_textured.frag.h`. `STAGE` (`vert`, `frag`, `comp`, ...) can be left out when the file extension is the stage; `DEPENDS` lists the included files.
+
 ## Demos
 
 The demos live in [prisma-samples](https://github.com/akadjoker/prisma-samples), which uses this repository as a submodule; it has the pictures and the instructions for each one.

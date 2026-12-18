@@ -61,3 +61,41 @@ function(prisma_shaders target)
   endforeach()
   target_include_directories(${target} PRIVATE ${directory})
 endfunction()
+
+function(prisma_shader_variant target)
+  cmake_parse_arguments(PARSE_ARGV 1 arg "" "NAME;SOURCE;STAGE;DEFINES" "DEPENDS")
+  set(directory ${CMAKE_CURRENT_BINARY_DIR}/shaders/${target})
+  get_filename_component(source ${arg_SOURCE} ABSOLUTE)
+  set(stage ${arg_STAGE})
+  if(NOT stage)
+    get_filename_component(stage ${source} LAST_EXT)
+    string(SUBSTRING ${stage} 1 -1 stage)
+  endif()
+  string(REPLACE "." "_" variable ${arg_NAME})
+  set(output ${directory}/${arg_NAME}.h)
+  set(defines ${directory}/${arg_NAME}.defines)
+  file(GENERATE OUTPUT ${defines} CONTENT "${arg_DEFINES}")
+  add_custom_command(
+    OUTPUT ${output}
+    COMMAND ${CMAKE_COMMAND}
+            -DGLSLANG=${PRISMA_GLSLANG}
+            -DSPIRV_CROSS=${PRISMA_SPIRV_CROSS_COMMAND}
+            -DSOURCE=${source}
+            -DSTAGE=${stage}
+            -DDEFINES=${defines}
+            -DWORK=${directory}/${arg_NAME}
+            -DNAME=${variable}
+            -DOUTPUT=${output}
+            -DESSL=${PRISMA_SHADER_ESSL}
+            -DPACKER=${PRISMA_SHADER_PACKER}
+            -P ${PRISMA_ROOT_DIR}/cmake/ShaderHeader.cmake
+    DEPENDS ${source}
+            ${defines}
+            ${arg_DEPENDS}
+            ${PRISMA_ROOT_DIR}/cmake/ShaderHeader.cmake
+            ${PRISMA_SPIRV_CROSS_DEPENDS}
+            ${PRISMA_SHADER_PACKER_DEPENDS}
+    VERBATIM)
+  target_sources(${target} PRIVATE ${output})
+  target_include_directories(${target} PRIVATE ${directory})
+endfunction()
