@@ -1,6 +1,7 @@
 build/
 build-*/
 tmp/
-docs/
+docs/notes/**/*.log
+docs/notes/**/*.ppm
 CLAUDE.md
 models/

@@ -93,6 +93,7 @@ const std::uint32_t kMaxMipViews = 16;
 struct GLTexture
 {
     GLuint id = 0;
+    GLuint storage = 0;
     GLenum target = GL_TEXTURE_2D;
     TextureType type = TextureType::Texture2D;
     std::uint32_t width = 0;
@@ -1497,6 +1498,7 @@ public:
                 glGenerateMipmap(texture.target);
         }
         label(GL_TEXTURE, texture.id, desc.debugName);
+        texture.storage = texture.id;
         countTexture(texture);
         return handleCast<TextureHandle>(textures_.insert(texture));
     }
@@ -1647,7 +1649,10 @@ public:
         if (passActive_ || !validCopy(source, destination, copy,
                                    source ? layerCount(*source, copy.sourceMip) : 0,
                                    destination ? layerCount(*destination, copy.destinationMip) : 0) ||
-                ((source->usage | destination->usage) & kTextureTransient))
+                ((source->usage | destination->usage) & kTextureTransient) ||
+                (source->storage && source->storage == destination->storage &&
+                        copy.sourceMip == copy.destinationMip &&
+                        copy.sourceLayer == copy.destinationLayer))
         {
             log("copyTexture: invalid textures, formats or rectangles, or called inside a render "
                 "pass");

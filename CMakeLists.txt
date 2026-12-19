@@ -12,6 +12,8 @@ option(PRISMA_OPENGL "Build the OpenGL backend" ON)
 option(PRISMA_GLES "Use OpenGL ES 3 instead of OpenGL 4.6 in the OpenGL backend" OFF)
 find_package(Vulkan QUIET)
 option(PRISMA_VULKAN "Build the Vulkan backend" ${Vulkan_FOUND})
+option(PRISMA_D3D12 "Build the Direct3D 12 backend" OFF)
+set(PRISMA_D3D12_HEADERS "" CACHE STRING "Include folders of the Direct3D 12 headers (vkd3d-proton's on Linux)")
 option(PRISMA_BUILD_TESTS "Build the prisma tests" ON)
 option(PRISMA_WINDOW_TESTS "Also run the GPU tests in a real window" OFF)
 

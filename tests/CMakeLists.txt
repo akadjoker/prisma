@@ -14,7 +14,7 @@ if(PRISMA_OPENGL AND TARGET platform AND PRISMA_SHADER_TOOLS)
   prisma_shaders(test_driver
     shaders/plain.vert shaders/red.frag shaders/flat.vert shaders/flat.frag
     shaders/textured.vert shaders/textured.frag shaders/scaled.frag
-    shaders/two_targets.frag shaders/instanced.vert shaders/instanced.frag
+    shaders/two_targets.frag shaders/instanced.vert shaders/instanced.frag shaders/index_probe.vert
     shaders/no_buffer.vert shaders/array.frag shaders/cube.frag shaders/volume.frag
     shaders/lod.frag shaders/shadow.frag shaders/cube_array.frag
     shaders/fill.comp shaders/vertices.comp shaders/storage.frag
@@ -32,6 +32,9 @@ if(PRISMA_OPENGL AND TARGET platform AND PRISMA_SHADER_TOOLS)
     target_compile_definitions(test_driver PRIVATE PRISMA_TEST_VULKAN)
     target_link_libraries(test_driver PRIVATE Vulkan::Vulkan)
   endif()
+  if(PRISMA_D3D12)
+    target_compile_definitions(test_driver PRIVATE PRISMA_TEST_D3D12)
+  endif()
   add_executable(bench_driver bench_driver.cpp)
   target_link_libraries(bench_driver PRIVATE prisma ${PRISMA_EGL})
   prisma_shaders(bench_driver shaders/flat.vert shaders/flat.frag shaders/textured.vert
@@ -46,6 +49,11 @@ if(PRISMA_OPENGL AND TARGET platform AND PRISMA_SHADER_TOOLS)
   if(PRISMA_VULKAN)
     add_test(NAME vulkan_driver COMMAND test_driver headless vulkan)
     set_tests_properties(vulkan_driver PROPERTIES LABELS gpu)
+  endif()
+  if(PRISMA_D3D12)
+    set(PRISMA_D3D12_TEST_ENV "" CACHE STRING "NAME=value entries (library paths) the d3d12 test runs with")
+    add_test(NAME d3d12_driver COMMAND test_driver headless d3d12)
+    set_tests_properties(d3d12_driver PROPERTIES LABELS gpu ENVIRONMENT "${PRISMA_D3D12_TEST_ENV}")
   endif()
   if(PRISMA_WINDOW_TESTS)
     add_test(NAME gl_driver_window COMMAND test_driver)

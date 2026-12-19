@@ -2115,7 +2115,9 @@ public:
                 !validCopy(source, destination, copy,
                         source ? layerCount(*source, copy.sourceMip) : 0,
                         destination ? layerCount(*destination, copy.destinationMip) : 0) ||
-                !destination->copyDestination || (source->usage & kTextureTransient))
+                !destination->copyDestination || (source->usage & kTextureTransient) ||
+                (source->image == destination->image && copy.sourceMip == copy.destinationMip &&
+                        copy.sourceLayer == copy.destinationLayer))
         {
             log("copyTexture: invalid textures, formats or rectangles, or called inside a render "
                 "pass");
