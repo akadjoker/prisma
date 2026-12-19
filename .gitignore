@@ -5,3 +5,4 @@ docs/notes/**/*.log
 docs/notes/**/*.ppm
 CLAUDE.md
 models/
+docs/notes/tutorials/*.png
