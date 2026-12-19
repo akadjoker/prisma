@@ -9,8 +9,10 @@
 #include "prisma/rhi/Format.h"
 #include "prisma/rhi/HandleCast.h"
 
+#include <ct/hashmap.hpp>
 #include <ct/slotmap32.hpp>
 #include <ct/string.hpp>
+#include <ct/thread.hpp>
 #include <ct/vector.hpp>
 
 #include <cstdio>
@@ -18,6 +20,7 @@
 #include <cstring>
 
 #ifdef _WIN32
+#include <dxgi1_4.h>
 #include <windows.h>
 #else
 #include <dlfcn.h>
@@ -60,8 +63,16 @@ const std::uint32_t kNoSampler = 0xFFFFFFFFu;
 const std::uint32_t kQuerySlots = 4;
 const std::uint32_t kPoolQueries = 4096;
 const std::uint32_t kNullUavViews = kStorageBufferSlots + kStorageTextureSlots;
+const std::uint32_t kMaxSegments = 255;
+const std::uint32_t kMaxListWaits = 8;
 const D3D12_RESOURCE_STATES kShaderResourceState =
         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+const UINT kPromotedTextureReads = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+                                   D3D12_RESOURCE_STATE_COPY_SOURCE;
+const UINT kPromotedBufferReads =
+        kPromotedTextureReads | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER |
+        D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
 
 const char* const kMipgenCommon = R"(
 cbuffer Mipgen : register(b0, space15)
@@ -112,17 +123,7 @@ void main(uint3 DTid : SV_DispatchThreadID)
     if (DTid.x < outputResolution.x && DTid.y < outputResolution.y)
     {
         float2 uv = ((float2)DTid.xy + 0.5f) * (float2)outputResolution_rcp.xy;
-        float4 rrrr = input.GatherRed(customsampler, float3(uv, DTid.z));
-        float4 gggg = input.GatherGreen(customsampler, float3(uv, DTid.z));
-        float4 bbbb = input.GatherBlue(customsampler, float3(uv, DTid.z));
-        float4 aaaa = input.GatherAlpha(customsampler, float3(uv, DTid.z));
-
-        float4 color = 0;
-        color += float4(rrrr.x, gggg.x, bbbb.x, aaaa.x);
-        color += float4(rrrr.y, gggg.y, bbbb.y, aaaa.y);
-        color += float4(rrrr.z, gggg.z, bbbb.z, aaaa.z);
-        color += float4(rrrr.w, gggg.w, bbbb.w, aaaa.w);
-        color /= 4;
+        float4 color = input.SampleLevel(customsampler, float3(uv, DTid.z), 0);
 
         if (mipgen_options & (1 << 1))
         {
@@ -216,6 +217,7 @@ struct D3D12Buffer
     D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
     ct::Handle32<D3D12Buffer> self;
     bool touched = false;
+    std::uint64_t bytes = 0;
     PendingMap map;
 };
 
@@ -308,6 +310,9 @@ struct D3D12Image
     std::uint32_t arraySize = 1;
     std::uint32_t planes = 1;
     std::uint32_t owners = 1;
+    std::uint64_t bytes = 0;
+    ct::Handle32<D3D12Image> self;
+    bool touched = false;
 };
 
 struct TargetView
@@ -434,10 +439,160 @@ struct BoundImage
     StorageAccess access = StorageAccess::ReadWrite;
 };
 
+struct UniformBinding
+{
+    BufferHandle buffer;
+    std::uint32_t offset = 0;
+    std::uint32_t size = 0;
+};
+
+struct TrackedState
+{
+    ID3D12Resource* resource = nullptr;
+    UINT subresource = 0;
+    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+    bool buffer = false;
+    bool promoted = false;
+};
+
+struct StateRef
+{
+    D3D12_RESOURCE_STATES* state = nullptr;
+    bool* promoted = nullptr;
+};
+
+struct RecordingState
+{
+    bool passActive_ = false;
+    bool passSkipped_ = false;
+    bool passOffscreen_ = false;
+    std::uint32_t passWidth_ = 0;
+    std::uint32_t passHeight_ = 0;
+    TargetFormats passFormats_;
+    ct::Vector<ResolvePair> resolves_;
+    ct::Vector<D3D12_RESOURCE_BARRIER> barriers_;
+    bool computeActive_ = false;
+    bool computeRootSet_ = false;
+    bool storageUsedInPass_ = false;
+    bool occlusionActive_ = false;
+    QueryHandle openOcclusion_;
+    ct::Vector<ComputeAccess> computeWrites_;
+    ct::Vector<ComputeAccess> computeReads_;
+    bool storageDirty_ = true;
+    bool imageDirty_ = true;
+    bool textureDirty_ = true;
+    bool uniformDirty_ = true;
+    bool vertexDirty_ = true;
+    bool indexDirty_ = true;
+    bool pushDirty_ = true;
+    bool baseDirty_ = true;
+    bool rootSet_ = false;
+    PipelineHandle storageTablePipeline_;
+    PipelineHandle imageTablePipeline_;
+    PipelineHandle texturesPipeline_;
+    PipelineHandle pipeline_;
+    PipelineHandle boundPipeline_;
+    BoundStorage storageBindings_[PipelineDesc::kMaxStorageBuffers];
+    BoundImage imageBindings_[kStorageTextureSlots];
+    BoundTexture boundTextures_[kTextureSlots];
+    BufferHandle vertexBuffers_[PipelineDesc::kMaxVertexBuffers];
+    std::uint32_t vertexOffsets_[PipelineDesc::kMaxVertexBuffers] = {};
+    BufferHandle indexBuffer_;
+    UniformBinding uniforms_[kUniformSlots];
+    std::uint32_t push_[kPushDwords] = {};
+    std::int32_t baseVertex_ = 0;
+    std::uint32_t baseInstance_ = 0;
+    std::uint32_t operationDepth_ = 0;
+    bool operationImmediate_ = false;
+    ct::Vector<ComPtr<ID3D12Resource>> operationStaging_;
+    ct::HashMap<std::uint64_t, TrackedState> tracked_;
+
+    void clearState()
+    {
+        ct::Vector<ResolvePair> resolves;
+        ct::Vector<D3D12_RESOURCE_BARRIER> barriers;
+        ct::Vector<ComputeAccess> writes;
+        ct::Vector<ComputeAccess> reads;
+        ct::Vector<ComPtr<ID3D12Resource>> staging;
+        resolves.swap(resolves_);
+        barriers.swap(barriers_);
+        writes.swap(computeWrites_);
+        reads.swap(computeReads_);
+        staging.swap(operationStaging_);
+        resolves.clear();
+        barriers.clear();
+        writes.clear();
+        reads.clear();
+        staging.clear();
+        tracked_.clear();
+        ct::HashMap<std::uint64_t, TrackedState> tracked =
+                static_cast<decltype(tracked_)&&>(tracked_);
+        *this = RecordingState();
+        tracked_ = static_cast<decltype(tracked_)&&>(tracked);
+        resolves.swap(resolves_);
+        barriers.swap(barriers_);
+        writes.swap(computeWrites_);
+        reads.swap(computeReads_);
+        staging.swap(operationStaging_);
+    }
+};
+
+struct Recording : RecordingState
+{
+    const void* owner = nullptr;
+    Queue queue = Queue::Graphics;
+    D3D12_COMMAND_LIST_TYPE type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    bool implicit = false;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ID3D12GraphicsCommandList* commands_ = nullptr;
+    std::uint32_t segment = 0;
+    std::uint32_t epoch = 0;
+    ct::Atomic<int> users;
+};
+
+struct Segment
+{
+    Recording* list = nullptr;
+    ID3D12GraphicsCommandList* commands = nullptr;
+    Queue queue = Queue::Graphics;
+    std::uint32_t waitCount = 0;
+    std::uint32_t waits[kMaxListWaits] = {};
+    bool closed = false;
+    bool decays = false;
+    std::uint64_t value = 0;
+};
+
+thread_local Recording* tlsRecording = nullptr;
+thread_local std::uint32_t tlsEpoch = 0;
+thread_local char tlsThreadMark = 0;
+
+class SharedLock
+{
+public:
+    SharedLock(ct::Mutex& mutex, bool shared)
+            : mutex_(shared ? &mutex : nullptr)
+    {
+        if (mutex_) mutex_->lock();
+    }
+    ~SharedLock()
+    {
+        if (mutex_) mutex_->unlock();
+    }
+    SharedLock(const SharedLock&) = delete;
+    SharedLock& operator=(const SharedLock&) = delete;
+
+private:
+    ct::Mutex* mutex_;
+};
+
 struct Frame
 {
     ComPtr<ID3D12CommandAllocator> allocator;
-    ComPtr<ID3D12GraphicsCommandList> list;
+    ct::Vector<ComPtr<ID3D12GraphicsCommandList>> mainLists;
+    std::size_t usedMain = 0;
+    ct::Vector<Recording*> lists;
+    std::size_t usedLists = 0;
     ComPtr<ID3D12DescriptorHeap> viewHeap;
     ComPtr<ID3D12Resource> upload;
     unsigned char* uploadMapped = nullptr;
@@ -452,19 +607,16 @@ struct Retired
     std::uint64_t fenceValue = 0;
 };
 
-struct UniformBinding
-{
-    BufferHandle buffer;
-    std::uint32_t offset = 0;
-    std::uint32_t size = 0;
-};
-
 class D3D12Driver final : public Driver
 {
 public:
     explicit D3D12Driver(const DriverDesc& desc)
-            : log_(desc.log)
+            : log_(desc.log),
+              asyncQueues_(desc.asyncQueues),
+              blobs_(desc.blobCache)
     {
+        main_.implicit = true;
+        main_.owner = this;
         if (desc.d3d12)
         {
             platform_ = *desc.d3d12;
@@ -483,7 +635,7 @@ public:
         images_.clear();
         samplers_.clear();
         readbacks_.clear();
-        operationStaging_.clear();
+        r().operationStaging_.clear();
         samplerTables_.clear();
         for (int i = 0; i < 3; ++i) mipPipelines_[i].reset();
         for (int i = 0; i < 2; ++i) depthResolvePipelines_[i].reset();
@@ -505,16 +657,28 @@ public:
         for (std::uint32_t i = 0; i < kFrames; ++i)
         {
             if (frames_[i].upload && frames_[i].uploadMapped) frames_[i].upload->Unmap(0, nullptr);
+            destroyLists(frames_[i]);
             frames_[i] = Frame();
         }
+        main_.list.reset();
+        main_.allocator.reset();
         window_ = Window();
         immediateList_.reset();
         immediateAllocator_.reset();
         nullHeap_.reset();
         rootSignature_.reset();
+        for (int i = 0; i < 2; ++i)
+        {
+            asyncFences_[i].reset();
+            asyncQueue_[i].reset();
+        }
         queue_.reset();
         fence_.reset();
         device_.reset();
+#ifdef _WIN32
+        adapter_.reset();
+        if (dxgiModule_) FreeLibrary(dxgiModule_);
+#endif
         if (module_)
         {
 #ifdef _WIN32
@@ -539,6 +703,7 @@ public:
             return false;
         }
         ct::String compilerError;
+        compiler_.setBlobCache(blobs_);
         if (!compiler_.load(&compilerError))
         {
             ct::String message = "d3d12: ";
@@ -556,6 +721,32 @@ public:
     }
 
     DriverType type() const override { return DriverType::D3D12; }
+
+    bool deviceLost() const override
+    {
+        return lost_ || (device_ && FAILED(device_->GetDeviceRemovedReason()));
+    }
+
+    MemoryUsage memoryUsage() const override
+    {
+        MemoryUsage usage;
+        usage.usage = memoryOwn_;
+#ifdef _WIN32
+        if (adapter_)
+        {
+            DXGI_QUERY_VIDEO_MEMORY_INFO info = {};
+            if (SUCCEEDED(
+                        adapter_->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
+            {
+                usage.budget = info.Budget;
+                if (usage.usage < info.CurrentUsage) usage.usage = info.CurrentUsage;
+            }
+            else
+                usage.budget = memoryCapacity_ * 8 / 10;
+        }
+#endif
+        return usage;
+    }
     const Caps& caps() const override { return caps_; }
 
     BufferHandle createBuffer(const BufferDesc& desc) override
@@ -578,12 +769,16 @@ public:
             return BufferHandle();
         }
         buffer.address = buffer.resource->GetGPUVirtualAddress();
+        const D3D12_RESOURCE_DESC placed = buffer.resource->GetDesc();
+        buffer.bytes = device_->GetResourceAllocationInfo(0, 1, &placed).SizeInBytes;
+        memoryOwn_ += buffer.bytes;
         const BufferSlot slot = buffers_.insert(buffer);
         D3D12Buffer* stored = buffers_.get(slot);
         stored->self = slot;
         if (desc.data && !uploadNow(stored, 0, desc.data, desc.size))
         {
             log("d3d12: createBuffer: could not upload the data");
+            memoryOwn_ -= stored->bytes;
             retire(stored->resource);
             buffers_.erase(slot);
             return BufferHandle();
@@ -602,7 +797,8 @@ public:
         shader.stage = desc.stage;
         ct::String hlsl;
         ct::String error;
-        if (!compiler_.compile(desc, false, &shader.reflection, &shader.code, &hlsl, &error))
+        if (!compiler_.compile(desc, HlslOptions(), &shader.reflection, &shader.code, &hlsl,
+                    &error))
         {
             ct::String message = "d3d12: createShader failed: ";
             message += error;
@@ -656,6 +852,8 @@ public:
         for (std::uint32_t i = 0; stagesValid && i < desc.storageBufferCount; ++i)
             if (desc.storageBuffers[i].slot >= PipelineDesc::kMaxStorageBuffers)
                 stagesValid = false;
+        if (!specializationFits(desc.specializationConstants, desc.specializationConstantCount))
+            stagesValid = false;
         if (!stagesValid)
         {
             log("d3d12: createPipeline: invalid shader handle, shader stage or topology, or a "
@@ -663,11 +861,9 @@ public:
                 "the device does not support");
             return PipelineHandle();
         }
-        if (desc.taskShader.valid() || desc.meshShader.valid() || desc.feedbackVaryingCount > 0 ||
-                desc.specializationConstantCount > 0)
+        if (desc.taskShader.valid() || desc.meshShader.valid() || desc.feedbackVaryingCount > 0)
         {
-            log("d3d12: createPipeline: mesh shaders, feedback and specialization constants not "
-                "done yet");
+            log("d3d12: createPipeline: mesh shaders and feedback not done yet");
             return PipelineHandle();
         }
         if (desc.attributeCount > PipelineDesc::kMaxAttributes ||
@@ -711,18 +907,17 @@ public:
         const D3D12Shader* stages[4] = { vertexShader, geometryShader, tessControlShader,
             tessEvalShader };
         D3D12_SHADER_BYTECODE* outputs[4] = { &state.VS, &state.GS, &state.HS, &state.DS };
+        ct::Vector<unsigned char> variants[5];
         for (int i = 0; i < 4; ++i)
         {
             if (!stages[i]) continue;
-            if (flip && stages[i] == lastStage)
-            {
-                D3D12Shader* shader = const_cast<D3D12Shader*>(stages[i]);
-                if (!flippedBytecode(shader, outputs[i])) return PipelineHandle();
-            }
-            else
-                *outputs[i] = bytecode(stages[i]);
+            if (!stageCode(stages[i], flip && stages[i] == lastStage, desc.specializationConstants,
+                        desc.specializationConstantCount, &variants[i], outputs[i]))
+                return PipelineHandle();
         }
-        if (fragment) state.PS = bytecode(fragment);
+        if (fragment && !stageCode(fragment, false, desc.specializationConstants,
+                                desc.specializationConstantCount, &variants[4], &state.PS))
+            return PipelineHandle();
 
         state.SampleMask = 0xFFFFFFFFu;
         state.InputLayout.pInputElementDescs = elements;
@@ -886,12 +1081,6 @@ public:
                 "specialization constants");
             return PipelineHandle();
         }
-        if (desc.specializationConstantCount > 0)
-        {
-            log("d3d12: createComputePipeline: specialization constants not done yet");
-            return PipelineHandle();
-        }
-
         D3D12Pipeline pipeline;
         pipeline.compute = true;
         for (std::uint32_t slot = 0; slot < kTextureSlots; ++slot)
@@ -914,7 +1103,10 @@ public:
 
         D3D12_COMPUTE_PIPELINE_STATE_DESC state = {};
         state.pRootSignature = rootSignature_.get();
-        state.CS = bytecode(shader);
+        ct::Vector<unsigned char> variant;
+        if (!stageCode(shader, false, desc.specializationConstants,
+                    desc.specializationConstantCount, &variant, &state.CS))
+            return PipelineHandle();
         const HRESULT result = device_->CreateComputePipelineState(&state, IID_ID3D12PipelineState,
                 pipeline.state.put());
         if (FAILED(result))
@@ -1029,7 +1221,7 @@ public:
             const void* data) override
     {
         const D3D12Texture* texture = textures_.get(handleCast<TextureSlot>(handle));
-        if (passActive_ || !texture || (texture->usage & kTextureTransient) || !data ||
+        if (r().passActive_ || !texture || (texture->usage & kTextureTransient) || !data ||
                 isDepthFormat(texture->format) || texture->samples > 1 ||
                 mip >= texture->mipLevels ||
                 (texture->type != TextureType::Texture3D && layer >= layerCount(*texture, mip)))
@@ -1054,7 +1246,7 @@ public:
             const void* data) override
     {
         const D3D12Texture* texture = textures_.get(handleCast<TextureSlot>(handle));
-        if (passActive_ || !texture || (texture->usage & kTextureTransient) || !data ||
+        if (r().passActive_ || !texture || (texture->usage & kTextureTransient) || !data ||
                 isDepthFormat(texture->format) || texture->samples > 1 ||
                 region.mip >= texture->mipLevels ||
                 static_cast<std::uint64_t>(region.layer) + region.depth >
@@ -1074,7 +1266,7 @@ public:
     void generateMipmaps(TextureHandle handle) override
     {
         const D3D12Texture* texture = textures_.get(handleCast<TextureSlot>(handle));
-        if (passActive_ || !texture || (texture->usage & kTextureTransient) ||
+        if (r().passActive_ || !texture || (texture->usage & kTextureTransient) ||
                 texture->samples > 1 ||
                 !canGenerateMipmaps(texture->format, caps_.floatLinearFiltering))
         {
@@ -1091,7 +1283,7 @@ public:
     {
         const D3D12Texture* source = textures_.get(handleCast<TextureSlot>(copy.source));
         const D3D12Texture* destination = textures_.get(handleCast<TextureSlot>(copy.destination));
-        if (passActive_ ||
+        if (r().passActive_ ||
                 !validCopy(source, destination, copy,
                         source ? layerCount(*source, copy.sourceMip) : 0,
                         destination ? layerCount(*destination, copy.destinationMip) : 0) ||
@@ -1163,7 +1355,7 @@ public:
     {
         D3D12Buffer* source = buffers_.get(handleCast<BufferSlot>(sourceHandle));
         D3D12Buffer* destination = buffers_.get(handleCast<BufferSlot>(destinationHandle));
-        if (passActive_ || !source || !destination ||
+        if (r().passActive_ || !source || !destination ||
                 !validBufferCopy(true, source == destination, source->usage == BufferUsage::Index,
                         destination->usage == BufferUsage::Index, source->size, sourceOffset,
                         destination->size, destinationOffset, size))
@@ -1179,16 +1371,16 @@ public:
         list->CopyBufferRegion(destination->resource.get(), destinationOffset,
                 source->resource.get(), sourceOffset, size);
         endOperation();
-        vertexDirty_ = true;
-        indexDirty_ = true;
-        uniformDirty_ = true;
+        r().vertexDirty_ = true;
+        r().indexDirty_ = true;
+        r().uniformDirty_ = true;
     }
 
     void fillBuffer(BufferHandle handle, std::uint32_t offset, std::uint32_t size,
             std::uint32_t value) override
     {
         D3D12Buffer* buffer = buffers_.get(handleCast<BufferSlot>(handle));
-        if (passActive_ || !buffer || size == 0 || offset % 4 != 0 || size % 4 != 0 ||
+        if (r().passActive_ || !buffer || size == 0 || offset % 4 != 0 || size % 4 != 0 ||
                 static_cast<std::uint64_t>(offset) + size > buffer->size)
         {
             log("d3d12: fillBuffer: invalid buffer, offset or size not a multiple of four or out "
@@ -1213,15 +1405,15 @@ public:
             done += chunk;
         }
         endOperation();
-        vertexDirty_ = true;
-        indexDirty_ = true;
-        uniformDirty_ = true;
+        r().vertexDirty_ = true;
+        r().indexDirty_ = true;
+        r().uniformDirty_ = true;
     }
 
     void clearDepth(TextureHandle handle, float depth) override
     {
         const D3D12Texture* texture = textures_.get(handleCast<TextureSlot>(handle));
-        if (passActive_ || !texture || (texture->usage & kTextureTransient) ||
+        if (r().passActive_ || !texture || (texture->usage & kTextureTransient) ||
                 !isDepthFormat(texture->format) || !(texture->usage & kTextureRenderTarget))
         {
             log("d3d12: clearDepth: not a depth render target, or called inside a render pass");
@@ -1235,7 +1427,7 @@ public:
             pass.depth.layer = layer;
             pass.clearDepth = depth;
             beginRenderPass(pass);
-            if (!passActive_) return;
+            if (!r().passActive_) return;
             endRenderPass();
         }
     }
@@ -1250,7 +1442,7 @@ public:
             log("d3d12: updateBuffer: invalid buffer or range, or the buffer is mapped");
             return;
         }
-        if (passActive_)
+        if (r().passActive_)
         {
             log("d3d12: updateBuffer: not allowed inside a render pass");
             return;
@@ -1262,7 +1454,7 @@ public:
     {
         D3D12Buffer* buffer = buffers_.get(handleCast<BufferSlot>(handle));
         if (!buffer || size == 0 || static_cast<std::uint64_t>(offset) + size > buffer->size ||
-                passActive_ || buffer->map.active)
+                r().passActive_ || buffer->map.active)
         {
             log("d3d12: mapBuffer: invalid buffer or range, or another map is open, or called "
                 "inside a render pass");
@@ -1307,7 +1499,7 @@ public:
             log("d3d12: unmapBuffer: the buffer is not mapped");
             return;
         }
-        if (passActive_)
+        if (r().passActive_)
         {
             log("d3d12: unmapBuffer: not allowed inside a render pass");
             return;
@@ -1331,6 +1523,7 @@ public:
     {
         D3D12Buffer* buffer = buffers_.get(handleCast<BufferSlot>(handle));
         if (!buffer) return;
+        memoryOwn_ -= buffer->bytes;
         retire(buffer->resource);
         buffers_.erase(handleCast<BufferSlot>(handle));
     }
@@ -1354,11 +1547,12 @@ public:
         D3D12Image* image = images_.get(imageHandle);
         if (image && --image->owners == 0)
         {
+            memoryOwn_ -= image->bytes;
             retire(image->resource);
             images_.erase(imageHandle);
         }
         textures_.erase(handleCast<TextureSlot>(handle));
-        textureDirty_ = true;
+        r().textureDirty_ = true;
     }
 
     void destroy(SamplerHandle handle) override
@@ -1381,7 +1575,7 @@ public:
             }
         }
         samplers_.erase(handleCast<SamplerSlot>(handle));
-        textureDirty_ = true;
+        r().textureDirty_ = true;
     }
 
     QueryHandle createQuery(QueryType type) override
@@ -1459,10 +1653,12 @@ public:
 
     ReadbackHandle requestReadback(const RenderTarget& source, const Rect& rect) override
     {
+        if (onList("d3d12: requestReadback: not on a command list, only on the frame list"))
+            return ReadbackHandle();
         D3D12Readback readback;
         beginOperation();
         const bool recorded = recordRead(source, rect, &readback.resource, &readback.rowPitch);
-        const bool immediate = operationImmediate_;
+        const bool immediate = r().operationImmediate_;
         endOperation();
         if (!recorded) return ReadbackHandle();
         readback.width = rect.width;
@@ -1497,8 +1693,10 @@ public:
     ReadbackHandle requestBufferReadback(BufferHandle handle, std::uint32_t offset,
             std::uint32_t size) override
     {
+        if (onList("d3d12: requestBufferReadback: not on a command list, only on the frame list"))
+            return ReadbackHandle();
         D3D12Buffer* source = buffers_.get(handleCast<BufferSlot>(handle));
-        if (passActive_ || !source || size == 0 ||
+        if (r().passActive_ || !source || size == 0 ||
                 static_cast<std::uint64_t>(offset) + size > source->size)
         {
             log("d3d12: requestBufferReadback: invalid buffer or range, or called inside a render "
@@ -1516,7 +1714,7 @@ public:
         ID3D12GraphicsCommandList* list = operationList();
         transitionBuffer(list, source, D3D12_RESOURCE_STATE_COPY_SOURCE);
         list->CopyBufferRegion(readback.resource.get(), 0, source->resource.get(), offset, size);
-        const bool immediate = operationImmediate_;
+        const bool immediate = r().operationImmediate_;
         endOperation();
         readback.bytes = size;
         readback.fenceValue = immediate ? fenceValue_ : kPendingFence;
@@ -1537,8 +1735,10 @@ public:
     bool readBuffer(BufferHandle handle, std::uint32_t offset, std::uint32_t size,
             void* data) override
     {
+        if (onList("d3d12: readBuffer: not on a command list, only on the frame list"))
+            return false;
         D3D12Buffer* buffer = buffers_.get(handleCast<BufferSlot>(handle));
-        if (passActive_ || !buffer || !data || size == 0 ||
+        if (r().passActive_ || !buffer || !data || size == 0 ||
                 static_cast<std::uint64_t>(offset) + size > buffer->size)
         {
             log("d3d12: readBuffer: invalid buffer or range, or called inside a render pass");
@@ -1564,9 +1764,10 @@ public:
 
     void beginQuery(QueryHandle handle) override
     {
+        if (onList("d3d12: beginQuery: not on a command list, only on the frame list")) return;
         D3D12Query* query = queries_.get(handleCast<QuerySlot>(handle));
         if (!query || !frameOpen_ || query->active >= 0 ||
-                (query->type == QueryType::Occlusion && (!passActive_ || occlusionActive_)))
+                (query->type == QueryType::Occlusion && (!r().passActive_ || r().occlusionActive_)))
         {
             log("d3d12: beginQuery: invalid or already open query, or an occlusion query outside a "
                 "render pass");
@@ -1596,8 +1797,8 @@ public:
         if (query->type == QueryType::Occlusion)
         {
             list->BeginQuery(occlusionHeap_.get(), D3D12_QUERY_TYPE_BINARY_OCCLUSION, index);
-            occlusionActive_ = true;
-            openOcclusion_ = handle;
+            r().occlusionActive_ = true;
+            r().openOcclusion_ = handle;
         }
         else
             list->EndQuery(timeHeap_.get(), D3D12_QUERY_TYPE_TIMESTAMP, index);
@@ -1605,6 +1806,7 @@ public:
 
     void endQuery(QueryHandle handle) override
     {
+        if (onList("d3d12: endQuery: not on a command list, only on the frame list")) return;
         D3D12Query* query = queries_.get(handleCast<QuerySlot>(handle));
         if (!query || query->active < 0 || !frameOpen_)
         {
@@ -1621,8 +1823,8 @@ public:
         if (query->type == QueryType::Occlusion)
         {
             list->EndQuery(occlusionHeap_.get(), D3D12_QUERY_TYPE_BINARY_OCCLUSION, index);
-            occlusionActive_ = false;
-            openOcclusion_ = QueryHandle();
+            r().occlusionActive_ = false;
+            r().openOcclusion_ = QueryHandle();
         }
         else
             list->EndQuery(timeHeap_.get(), D3D12_QUERY_TYPE_TIMESTAMP, index + 1);
@@ -1650,7 +1852,7 @@ public:
         if (wait && newest != kQuerySlots && frameOpen_ &&
                 query->usedFrame[newest] == frameCounter_)
         {
-            if (passActive_ || computeActive_)
+            if (r().passActive_ || r().computeActive_)
             {
                 log("d3d12: queryResult: waiting for a query of this frame needs its pass to be "
                     "ended");
@@ -1695,13 +1897,21 @@ public:
         ++frameCounter_;
         collectRetired();
         frame.allocator->Reset();
-        frame.list->Reset(frame.allocator.get(), nullptr);
+        resetLists(frame);
+        frame.usedMain = 0;
         frame.uploadUsed = 0;
         frame.viewUsed = kNullUavViews;
-        computeActive_ = false;
-        occlusionActive_ = false;
-        storageUsedInPass_ = false;
-        resetListState();
+        segmentCount_ = 0;
+        mainWaitCount_ = 0;
+        lastMainSegment_ = kMaxSegments;
+        listsOpen_ = false;
+        main_.commands_ = nullptr;
+        main_.computeActive_ = false;
+        main_.occlusionActive_ = false;
+        main_.storageUsedInPass_ = false;
+        resetBound(main_);
+        tlsRecording = nullptr;
+        frameThread_ = &tlsThreadMark;
 
         std::uint32_t width = 0;
         std::uint32_t height = 0;
@@ -1710,11 +1920,7 @@ public:
         if (windowReady_ &&
                 (!window_.color[0] || width != window_.width || height != window_.height))
         {
-            if (!rebuildWindow(width, height))
-            {
-                frame.list->Close();
-                return;
-            }
+            if (!rebuildWindow(width, height)) return;
         }
         if (windowReady_) windowIndex_ = (windowIndex_ + 1) % kFrames;
         frameOpen_ = true;
@@ -1723,8 +1929,8 @@ public:
 
     void beginRenderPass(const RenderPassDesc& desc) override
     {
-        passActive_ = false;
-        if (computeActive_)
+        r().passActive_ = false;
+        if (r().computeActive_)
         {
             log("d3d12: beginRenderPass: a compute pass is still open");
             return;
@@ -1734,18 +1940,25 @@ public:
             log("d3d12: beginRenderPass: no frame in progress");
             return;
         }
-        passOffscreen_ = desc.colorCount > 0 || desc.depth.texture.valid();
-        passSkipped_ = false;
+        r().passOffscreen_ = desc.colorCount > 0 || desc.depth.texture.valid();
+        r().passSkipped_ = false;
+        if (!r().implicit && (r().queue != Queue::Graphics || !r().passOffscreen_))
+        {
+            log("d3d12: beginRenderPass: a command list draws only on the graphics queue, and "
+                "only to textures");
+            r().passSkipped_ = true;
+            return;
+        }
         ID3D12GraphicsCommandList* list = commands();
-        if (passOffscreen_)
+        if (r().passOffscreen_)
         {
             if (!setupTexturePass(desc)) return;
         }
         else if (!windowReady_)
         {
-            passSkipped_ = true;
-            passWidth_ = 0;
-            passHeight_ = 0;
+            r().passSkipped_ = true;
+            r().passWidth_ = 0;
+            r().passHeight_ = 0;
         }
         else
         {
@@ -1767,40 +1980,40 @@ public:
                 list->ClearDepthStencilView(dsv, static_cast<D3D12_CLEAR_FLAGS>(flags),
                         desc.clearDepth, static_cast<UINT8>(desc.clearStencil), 0, nullptr);
 
-            passWidth_ = window_.width;
-            passHeight_ = window_.height;
-            passFormats_ = TargetFormats();
+            r().passWidth_ = window_.width;
+            r().passHeight_ = window_.height;
+            r().passFormats_ = TargetFormats();
         }
-        passActive_ = true;
-        pipeline_ = PipelineHandle();
-        boundPipeline_ = PipelineHandle();
-        vertexDirty_ = true;
-        indexDirty_ = true;
+        r().passActive_ = true;
+        r().pipeline_ = PipelineHandle();
+        r().boundPipeline_ = PipelineHandle();
+        r().vertexDirty_ = true;
+        r().indexDirty_ = true;
         for (std::uint32_t i = 0; i < PipelineDesc::kMaxVertexBuffers; ++i)
-            vertexBuffers_[i] = BufferHandle();
-        indexBuffer_ = BufferHandle();
+            r().vertexBuffers_[i] = BufferHandle();
+        r().indexBuffer_ = BufferHandle();
         const float zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
         list->OMSetBlendFactor(zero);
         list->OMSetStencilRef(0);
 
         Viewport viewport;
-        viewport.width = static_cast<float>(passWidth_);
-        viewport.height = static_cast<float>(passHeight_);
+        viewport.width = static_cast<float>(r().passWidth_);
+        viewport.height = static_cast<float>(r().passHeight_);
         setViewport(viewport);
         Rect scissor;
-        scissor.width = passWidth_;
-        scissor.height = passHeight_;
+        scissor.width = r().passWidth_;
+        scissor.height = r().passHeight_;
         setScissor(scissor);
     }
 
     void setViewport(const Viewport& viewport) override
     {
-        if (!passActive_ || passSkipped_) return;
+        if (!r().passActive_ || r().passSkipped_) return;
         D3D12_VIEWPORT converted;
         converted.TopLeftX = viewport.x;
-        converted.TopLeftY =
-                passOffscreen_ ? static_cast<float>(passHeight_) - (viewport.y + viewport.height)
-                               : viewport.y;
+        converted.TopLeftY = r().passOffscreen_ ? static_cast<float>(r().passHeight_) -
+                                                          (viewport.y + viewport.height)
+                                                : viewport.y;
         converted.Width = viewport.width;
         converted.Height = viewport.height;
         converted.MinDepth = viewport.minDepth;
@@ -1810,37 +2023,37 @@ public:
 
     void setScissor(const Rect& rect) override
     {
-        if (!passActive_ || passSkipped_) return;
+        if (!r().passActive_ || r().passSkipped_) return;
         std::int64_t left = rect.x < 0 ? 0 : rect.x;
         std::int64_t top = rect.y < 0 ? 0 : rect.y;
         std::int64_t right = static_cast<std::int64_t>(rect.x) + rect.width;
         std::int64_t bottom = static_cast<std::int64_t>(rect.y) + rect.height;
-        if (right > passWidth_) right = passWidth_;
-        if (bottom > passHeight_) bottom = passHeight_;
+        if (right > r().passWidth_) right = r().passWidth_;
+        if (bottom > r().passHeight_) bottom = r().passHeight_;
         if (right < left) right = left;
         if (bottom < top) bottom = top;
         D3D12_RECT converted;
         converted.left = static_cast<LONG>(left);
-        converted.top = static_cast<LONG>(passOffscreen_ ? passHeight_ - bottom : top);
+        converted.top = static_cast<LONG>(r().passOffscreen_ ? r().passHeight_ - bottom : top);
         converted.right = static_cast<LONG>(right);
-        converted.bottom = static_cast<LONG>(passOffscreen_ ? passHeight_ - top : bottom);
+        converted.bottom = static_cast<LONG>(r().passOffscreen_ ? r().passHeight_ - top : bottom);
         commands()->RSSetScissorRects(1, &converted);
     }
 
     void setStencilReference(std::uint32_t reference) override
     {
-        if (passActive_) commands()->OMSetStencilRef(reference);
+        if (r().passActive_) commands()->OMSetStencilRef(reference);
     }
 
     void setBlendConstants(const float color[4]) override
     {
-        if (passActive_ && color) commands()->OMSetBlendFactor(color);
+        if (r().passActive_ && color) commands()->OMSetBlendFactor(color);
     }
 
     void bindPipeline(PipelineHandle handle) override
     {
-        pipeline_ = handle;
-        vertexDirty_ = true;
+        r().pipeline_ = handle;
+        r().vertexDirty_ = true;
     }
 
     void bindVertexBuffer(std::uint32_t slot, BufferHandle handle, std::uint32_t offset) override
@@ -1850,15 +2063,15 @@ public:
             log("d3d12: bindVertexBuffer: slot out of range");
             return;
         }
-        vertexBuffers_[slot] = handle;
-        vertexOffsets_[slot] = offset;
-        vertexDirty_ = true;
+        r().vertexBuffers_[slot] = handle;
+        r().vertexOffsets_[slot] = offset;
+        r().vertexDirty_ = true;
     }
 
     void bindIndexBuffer(BufferHandle handle) override
     {
-        indexBuffer_ = handle;
-        indexDirty_ = true;
+        r().indexBuffer_ = handle;
+        r().indexDirty_ = true;
     }
 
     void bindUniformBuffer(std::uint32_t slot, BufferHandle handle, std::uint32_t offset,
@@ -1872,10 +2085,10 @@ public:
             log("d3d12: bindUniformBuffer: invalid buffer, slot, offset or size");
             return;
         }
-        uniforms_[slot].buffer = handle;
-        uniforms_[slot].offset = offset;
-        uniforms_[slot].size = size;
-        uniformDirty_ = true;
+        r().uniforms_[slot].buffer = handle;
+        r().uniforms_[slot].offset = offset;
+        r().uniforms_[slot].size = size;
+        r().uniformDirty_ = true;
     }
 
     void bindTexture(std::uint32_t slot, TextureHandle texture, SamplerHandle sampler) override
@@ -1887,10 +2100,10 @@ public:
             log("d3d12: bindTexture: invalid texture handle, sampler handle or slot");
             return;
         }
-        boundTextures_[slot].texture = texture;
-        boundTextures_[slot].sampler = sampler;
-        boundTextures_[slot].mip = kAllMips;
-        textureDirty_ = true;
+        r().boundTextures_[slot].texture = texture;
+        r().boundTextures_[slot].sampler = sampler;
+        r().boundTextures_[slot].mip = kAllMips;
+        r().textureDirty_ = true;
     }
 
     void setPushConstants(std::uint32_t offset, const void* data, std::uint32_t size) override
@@ -1901,8 +2114,8 @@ public:
             log("d3d12: setPushConstants: invalid range");
             return;
         }
-        memcpy(reinterpret_cast<unsigned char*>(push_) + offset, data, size);
-        pushDirty_ = true;
+        memcpy(reinterpret_cast<unsigned char*>(r().push_) + offset, data, size);
+        r().pushDirty_ = true;
     }
 
     void bindTextureMip(std::uint32_t slot, TextureHandle texture, std::uint32_t mip,
@@ -1916,10 +2129,10 @@ public:
             log("d3d12: bindTextureMip: invalid texture handle, mip, sampler handle or slot");
             return;
         }
-        boundTextures_[slot].texture = texture;
-        boundTextures_[slot].sampler = sampler;
-        boundTextures_[slot].mip = mip;
-        textureDirty_ = true;
+        r().boundTextures_[slot].texture = texture;
+        r().boundTextures_[slot].sampler = sampler;
+        r().boundTextures_[slot].mip = mip;
+        r().textureDirty_ = true;
     }
 
     void draw(std::uint32_t vertexCount, std::uint32_t firstVertex, std::uint32_t instanceCount,
@@ -1935,7 +2148,7 @@ public:
             std::uint32_t instanceCount, std::int32_t baseVertex,
             std::uint32_t firstInstance) override
     {
-        const D3D12Buffer* indices = buffers_.get(handleCast<BufferSlot>(indexBuffer_));
+        const D3D12Buffer* indices = buffers_.get(handleCast<BufferSlot>(r().indexBuffer_));
         if (!indices || indices->usage != BufferUsage::Index)
         {
             log("d3d12: drawIndexed: no valid index buffer bound");
@@ -1985,18 +2198,18 @@ public:
 
     void endRenderPass() override
     {
-        if (!passActive_) return;
-        if (occlusionActive_)
+        if (!r().passActive_) return;
+        if (r().occlusionActive_)
         {
             log("d3d12: endRenderPass: an occlusion query is still open");
-            endQuery(openOcclusion_);
+            endQuery(r().openOcclusion_);
         }
-        if (passOffscreen_) resolvePass();
-        passActive_ = false;
-        if (storageUsedInPass_)
+        if (r().passOffscreen_) resolvePass();
+        r().passActive_ = false;
+        if (r().storageUsedInPass_)
         {
             uavBarrier(commands());
-            storageUsedInPass_ = false;
+            r().storageUsedInPass_ = false;
         }
     }
 
@@ -2007,17 +2220,22 @@ public:
 
     void beginComputePass() override
     {
-        if (passActive_ || computeActive_ || !frameOpen_)
+        if (r().passActive_ || r().computeActive_ || !frameOpen_)
         {
             log("d3d12: beginComputePass: needs a frame in progress and no other pass open");
             return;
         }
-        computeActive_ = true;
-        computeWrites_.clear();
-        computeReads_.clear();
-        pipeline_ = PipelineHandle();
-        boundPipeline_ = PipelineHandle();
-        computeRootSet_ = false;
+        if (r().queue == Queue::Transfer)
+        {
+            log("d3d12: beginComputePass: a transfer list records copies only");
+            return;
+        }
+        r().computeActive_ = true;
+        r().computeWrites_.clear();
+        r().computeReads_.clear();
+        r().pipeline_ = PipelineHandle();
+        r().boundPipeline_ = PipelineHandle();
+        r().computeRootSet_ = false;
     }
 
     void bindStorageBuffer(std::uint32_t slot, BufferHandle handle, std::uint32_t offset,
@@ -2032,12 +2250,12 @@ public:
             log("d3d12: bindStorageBuffer: invalid buffer handle, range, alignment or slot");
             return;
         }
-        BoundStorage& bound = storageBindings_[slot];
+        BoundStorage& bound = r().storageBindings_[slot];
         if (bound.handle == handle && bound.offset == offset && bound.size == size) return;
         bound.handle = handle;
         bound.offset = offset;
         bound.size = size;
-        storageDirty_ = true;
+        r().storageDirty_ = true;
     }
 
     void bindStorageTexture(std::uint32_t slot, TextureHandle handle, std::uint32_t mip,
@@ -2057,16 +2275,16 @@ public:
                 "storage texture, only write it");
             return;
         }
-        BoundImage& bound = imageBindings_[slot];
+        BoundImage& bound = r().imageBindings_[slot];
         bound.texture = handle;
         bound.mip = mip;
         bound.access = access;
-        imageDirty_ = true;
+        r().imageDirty_ = true;
     }
 
     void dispatch(std::uint32_t x, std::uint32_t y, std::uint32_t z) override
     {
-        if (!computeActive_)
+        if (!r().computeActive_)
         {
             log("d3d12: dispatch: no active compute pass or no compute pipeline bound in this "
                 "pass");
@@ -2082,7 +2300,7 @@ public:
     void dispatchIndirect(BufferHandle handle, std::uint32_t offset) override
     {
         D3D12Buffer* arguments = buffers_.get(handleCast<BufferSlot>(handle));
-        if (!computeActive_ || !arguments ||
+        if (!r().computeActive_ || !arguments ||
                 (arguments->usage != BufferUsage::Indirect &&
                         arguments->usage != BufferUsage::Storage) ||
                 offset % 4 != 0 ||
@@ -2092,7 +2310,7 @@ public:
             log("d3d12: dispatchIndirect: invalid buffer or offset, or no active compute pass");
             return;
         }
-        const D3D12Pipeline* bound = pipelines_.get(handleCast<PipelineSlot>(pipeline_));
+        const D3D12Pipeline* bound = pipelines_.get(handleCast<PipelineSlot>(r().pipeline_));
         if (bound && bound->compute && boundAsStorage(bound, arguments))
         {
             log("d3d12: dispatchIndirect: the argument buffer is also bound as a storage buffer "
@@ -2110,35 +2328,33 @@ public:
 
     void endComputePass() override
     {
-        if (!computeActive_) return;
-        if (!computeWrites_.empty()) uavBarrier(commands());
-        computeWrites_.clear();
-        computeReads_.clear();
-        computeActive_ = false;
-        pipeline_ = PipelineHandle();
-        boundPipeline_ = PipelineHandle();
-        pushDirty_ = true;
-        baseDirty_ = true;
-        uniformDirty_ = true;
-        textureDirty_ = true;
-        storageDirty_ = true;
+        if (!r().computeActive_) return;
+        if (!r().computeWrites_.empty()) uavBarrier(commands());
+        r().computeWrites_.clear();
+        r().computeReads_.clear();
+        r().computeActive_ = false;
+        r().pipeline_ = PipelineHandle();
+        r().boundPipeline_ = PipelineHandle();
+        r().pushDirty_ = true;
+        r().baseDirty_ = true;
+        r().uniformDirty_ = true;
+        r().textureDirty_ = true;
+        r().storageDirty_ = true;
     }
 
     void endFrame() override
     {
         if (!frameOpen_) return;
-        if (computeActive_) endComputePass();
-        passActive_ = false;
-        ID3D12GraphicsCommandList* list = commands();
-        if (windowReady_)
+        releaseList();
+        if (main_.computeActive_) endComputePass();
+        main_.passActive_ = false;
+        ID3D12GraphicsCommandList* list = cmd(main_);
+        if (list && windowReady_)
             transition(list, window_.color[windowIndex_].get(), &window_.colorState[windowIndex_],
                     D3D12_RESOURCE_STATE_COMMON);
-        recordQueryResolves(list);
-        list->Close();
-        ID3D12CommandList* lists[] = { list };
-        queue_->ExecuteCommandLists(1, lists);
-        queue_->Signal(fence_.get(), ++fenceValue_);
-        frames_[frameIndex_].fenceValue = fenceValue_;
+        if (list) recordQueryResolves(list);
+        if (listsOpen_) settleRecording(main_);
+        submitSegments();
         stampPending();
         resetTouchedBuffers();
         frameOpen_ = false;
@@ -2154,6 +2370,8 @@ public:
 
     bool readPixels(const RenderTarget& source, const Rect& rect, void* rgba) override
     {
+        if (onList("d3d12: readPixels: not on a command list, only on the frame list"))
+            return false;
         if (!rgba)
         {
             log("d3d12: readPixels: no destination");
@@ -2163,7 +2381,7 @@ public:
         std::uint32_t rowPitch = 0;
         beginOperation();
         const bool recorded = recordRead(source, rect, &readback, &rowPitch);
-        const bool immediate = operationImmediate_;
+        const bool immediate = r().operationImmediate_;
         endOperation();
         if (!recorded) return false;
         if (!immediate && !flushFrame()) return false;
@@ -2300,6 +2518,7 @@ private:
 
     ID3D12CommandSignature* drawSignature(bool indexed, std::uint32_t stride)
     {
+        SharedLock guard(createMutex_, listsOpen_);
         for (std::size_t i = 0; i < drawSignatures_.size(); ++i)
             if (drawSignatures_[i].indexed == indexed && drawSignatures_[i].stride == stride)
                 return drawSignatures_[i].signature.get();
@@ -2318,7 +2537,7 @@ private:
     {
         for (std::uint32_t i = 0; i < pipeline->storageCount; ++i)
         {
-            const BoundStorage& binding = storageBindings_[pipeline->storageSlots[i]];
+            const BoundStorage& binding = r().storageBindings_[pipeline->storageSlots[i]];
             if (buffers_.get(handleCast<BufferSlot>(binding.handle)) == buffer) return true;
         }
         return false;
@@ -2342,7 +2561,7 @@ private:
         }
         if (indexed)
         {
-            const D3D12Buffer* indices = buffers_.get(handleCast<BufferSlot>(indexBuffer_));
+            const D3D12Buffer* indices = buffers_.get(handleCast<BufferSlot>(r().indexBuffer_));
             if (!indices || indices->usage != BufferUsage::Index)
             {
                 log("d3d12: drawIndexedIndirect: no valid index buffer bound");
@@ -2350,7 +2569,7 @@ private:
             }
         }
         D3D12Buffer* countBuffer = counted ? buffers_.get(handleCast<BufferSlot>(count)) : nullptr;
-        const D3D12Pipeline* pipeline = pipelines_.get(handleCast<PipelineSlot>(pipeline_));
+        const D3D12Pipeline* pipeline = pipelines_.get(handleCast<PipelineSlot>(r().pipeline_));
         if (pipeline && !pipeline->compute)
         {
             if (pipeline->vertexBase && !shaderModel68_)
@@ -2403,7 +2622,7 @@ private:
         {
             const std::uint32_t slot = pipeline.storageSlots[i];
             const D3D12Buffer* buffer =
-                    buffers_.get(handleCast<BufferSlot>(storageBindings_[slot].handle));
+                    buffers_.get(handleCast<BufferSlot>(r().storageBindings_[slot].handle));
             if (!buffer) continue;
             accesses[count].object = reinterpret_cast<std::uintptr_t>(buffer->resource.get());
             accesses[count].mip = ~0u;
@@ -2411,7 +2630,7 @@ private:
         }
         for (std::uint32_t i = 0; i < pipeline.imageCount; ++i)
         {
-            const BoundImage& binding = imageBindings_[pipeline.imageSlots[i]];
+            const BoundImage& binding = r().imageBindings_[pipeline.imageSlots[i]];
             const D3D12Texture* texture = textures_.get(handleCast<TextureSlot>(binding.texture));
             if (!texture) continue;
             accesses[count].object =
@@ -2427,53 +2646,54 @@ private:
         }
         bool hazard = false;
         for (std::uint32_t i = 0; i < count && !hazard; ++i)
-            hazard = listed(computeWrites_, accesses[i]) ||
-                     (writes[i] && listed(computeReads_, accesses[i]));
+            hazard = listed(r().computeWrites_, accesses[i]) ||
+                     (writes[i] && listed(r().computeReads_, accesses[i]));
         if (hazard)
         {
             uavBarrier(list);
-            computeWrites_.clear();
-            computeReads_.clear();
+            r().computeWrites_.clear();
+            r().computeReads_.clear();
         }
         for (std::uint32_t i = 0; i < count; ++i)
         {
-            ct::Vector<ComputeAccess>& accessList = writes[i] ? computeWrites_ : computeReads_;
+            ct::Vector<ComputeAccess>& accessList =
+                    writes[i] ? r().computeWrites_ : r().computeReads_;
             if (!listed(accessList, accesses[i])) accessList.push_back(accesses[i]);
         }
     }
 
     const D3D12Pipeline* prepareDispatch(ID3D12GraphicsCommandList* list)
     {
-        const D3D12Pipeline* pipeline = pipelines_.get(handleCast<PipelineSlot>(pipeline_));
-        if (!computeActive_ || !pipeline || !pipeline->compute)
+        const D3D12Pipeline* pipeline = pipelines_.get(handleCast<PipelineSlot>(r().pipeline_));
+        if (!r().computeActive_ || !pipeline || !pipeline->compute)
         {
             log("d3d12: dispatch: no active compute pass or no compute pipeline bound in this "
                 "pass");
             return nullptr;
         }
-        if (!computeRootSet_)
+        if (!r().computeRootSet_)
         {
             list->SetComputeRootSignature(rootSignature_.get());
             bindNullUavTables(list, frames_[frameIndex_].viewHeap.get(), true);
-            computeRootSet_ = true;
-            pushDirty_ = true;
-            uniformDirty_ = true;
-            textureDirty_ = true;
-            storageDirty_ = true;
-            imageDirty_ = true;
-            boundPipeline_ = PipelineHandle();
+            r().computeRootSet_ = true;
+            r().pushDirty_ = true;
+            r().uniformDirty_ = true;
+            r().textureDirty_ = true;
+            r().storageDirty_ = true;
+            r().imageDirty_ = true;
+            r().boundPipeline_ = PipelineHandle();
         }
-        if (boundPipeline_ != pipeline_)
+        if (r().boundPipeline_ != r().pipeline_)
         {
             list->SetPipelineState(pipeline->state.get());
-            boundPipeline_ = pipeline_;
+            r().boundPipeline_ = r().pipeline_;
         }
-        if (pushDirty_)
+        if (r().pushDirty_)
         {
-            list->SetComputeRoot32BitConstants(kRootPush, kPushDwords, push_, 0);
-            pushDirty_ = false;
+            list->SetComputeRoot32BitConstants(kRootPush, kPushDwords, r().push_, 0);
+            r().pushDirty_ = false;
         }
-        if (uniformDirty_ && !flushUniforms(list, true)) return nullptr;
+        if (r().uniformDirty_ && !flushUniforms(list, true)) return nullptr;
         if (pipeline->textureCount > 0 && !flushTextures(list, pipeline, true)) return nullptr;
         if (pipeline->storageCount > 0 && !flushStorage(list, pipeline, true)) return nullptr;
         if (pipeline->imageCount > 0 && !flushImages(list, pipeline)) return nullptr;
@@ -2486,7 +2706,7 @@ private:
         for (std::uint32_t i = 0; i < pipeline->storageCount; ++i)
         {
             const std::uint32_t slot = pipeline->storageSlots[i];
-            buffers[i] = buffers_.get(handleCast<BufferSlot>(storageBindings_[slot].handle));
+            buffers[i] = buffers_.get(handleCast<BufferSlot>(r().storageBindings_[slot].handle));
             if (!buffers[i])
             {
                 log("d3d12: draw: a storage buffer the pipeline needs is not bound");
@@ -2494,7 +2714,7 @@ private:
             }
             transitionBuffer(list, buffers[i], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
-        if (!storageDirty_ && storageTablePipeline_ == pipeline_) return true;
+        if (!r().storageDirty_ && r().storageTablePipeline_ == r().pipeline_) return true;
 
         D3D12_CPU_DESCRIPTOR_HANDLE cpu;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu;
@@ -2507,8 +2727,8 @@ private:
             D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {};
             uav.Format = DXGI_FORMAT_R32_TYPELESS;
             uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-            uav.Buffer.FirstElement = storageBindings_[slot].offset / 4;
-            uav.Buffer.NumElements = (storageBindings_[slot].size + 3) / 4;
+            uav.Buffer.FirstElement = r().storageBindings_[slot].offset / 4;
+            uav.Buffer.NumElements = (r().storageBindings_[slot].size + 3) / 4;
             uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
             D3D12_CPU_DESCRIPTOR_HANDLE target = cpu;
             target.ptr += static_cast<SIZE_T>(slot) * viewSize_;
@@ -2517,8 +2737,8 @@ private:
         if (compute) list->SetComputeRootDescriptorTable(kRootUavBuffers, gpu);
         else
             list->SetGraphicsRootDescriptorTable(kRootUavBuffers, gpu);
-        storageDirty_ = false;
-        storageTablePipeline_ = pipeline_;
+        r().storageDirty_ = false;
+        r().storageTablePipeline_ = r().pipeline_;
         return true;
     }
 
@@ -2527,7 +2747,7 @@ private:
         D3D12Texture* textures[kStorageTextureSlots] = {};
         for (std::uint32_t i = 0; i < pipeline->imageCount; ++i)
         {
-            const BoundImage& binding = imageBindings_[pipeline->imageSlots[i]];
+            const BoundImage& binding = r().imageBindings_[pipeline->imageSlots[i]];
             D3D12Texture* texture = textures_.get(handleCast<TextureSlot>(binding.texture));
             if (!texture || !(texture->usage & kTextureStorage) ||
                     binding.mip >= texture->mipLevels)
@@ -2540,7 +2760,7 @@ private:
             transitionRange(list, image, binding.mip, 1, 0, image->arraySize,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
-        if (!imageDirty_ && imageTablePipeline_ == pipeline_) return true;
+        if (!r().imageDirty_ && r().imageTablePipeline_ == r().pipeline_) return true;
 
         D3D12_CPU_DESCRIPTOR_HANDLE cpu;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu;
@@ -2552,7 +2772,7 @@ private:
         for (std::uint32_t i = 0; i < pipeline->imageCount; ++i)
         {
             const std::uint32_t slot = pipeline->imageSlots[i];
-            const std::uint32_t mip = imageBindings_[slot].mip;
+            const std::uint32_t mip = r().imageBindings_[slot].mip;
             const D3D12Texture* texture = textures[i];
             D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {};
             uav.Format = uavFormat(texture->plainFormat);
@@ -2579,8 +2799,8 @@ private:
                     &uav, target);
         }
         list->SetComputeRootDescriptorTable(kRootUavTextures, gpu);
-        imageDirty_ = false;
-        imageTablePipeline_ = pipeline_;
+        r().imageDirty_ = false;
+        r().imageTablePipeline_ = r().pipeline_;
         return true;
     }
 
@@ -2806,6 +3026,8 @@ private:
             logResult("createTexture: CreateCommittedResource", result);
             return false;
         }
+        image.bytes = device_->GetResourceAllocationInfo(0, 1, &resource).SizeInBytes;
+        memoryOwn_ += image.bytes;
         image.mipLevels = texture->mipLevels;
         image.arraySize = volume ? 1 : layers;
         image.planes = desc.format == TextureFormat::Depth24Stencil8 ? 2 : 1;
@@ -2814,6 +3036,7 @@ private:
         for (std::size_t i = 0; i < image.states.size(); ++i)
             image.states[i] = D3D12_RESOURCE_STATE_COMMON;
         texture->image = images_.insert(image);
+        images_.get(texture->image)->self = texture->image;
 
         texture->srv = srvAllocator_.allocate();
         createSrv(*texture, images_.get(texture->image)->resource.get(), 0, texture->mipLevels,
@@ -2867,6 +3090,7 @@ private:
 
     D3D12_CPU_DESCRIPTOR_HANDLE mipSrv(D3D12Texture* texture, std::uint32_t mip)
     {
+        SharedLock guard(createMutex_, listsOpen_);
         if (!texture->mipSrv[mip].ptr)
         {
             texture->mipSrv[mip] = srvAllocator_.allocate();
@@ -2879,6 +3103,7 @@ private:
     D3D12_CPU_DESCRIPTOR_HANDLE targetView(D3D12Texture* texture, std::uint32_t mip,
             std::uint32_t layer, bool depth)
     {
+        SharedLock guard(createMutex_, listsOpen_);
         for (std::size_t i = 0; i < texture->targetViews.size(); ++i)
             if (texture->targetViews[i].mip == mip && texture->targetViews[i].layer == layer)
                 return texture->targetViews[i].handle;
@@ -2958,7 +3183,12 @@ private:
             std::uint32_t mips, std::uint32_t firstLayer, std::uint32_t layers,
             D3D12_RESOURCE_STATES next)
     {
-        barriers_.clear();
+        Recording& rec = r();
+        next = fitState(rec, next);
+        const bool promote =
+                listsOpen_ && promotable(next, false) &&
+                !(image->resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+        rec.barriers_.clear();
         for (std::uint32_t plane = 0; plane < image->planes; ++plane)
         {
             for (std::uint32_t layer = firstLayer; layer < firstLayer + layers; ++layer)
@@ -2966,28 +3196,36 @@ private:
                 for (std::uint32_t mip = firstMip; mip < firstMip + mips; ++mip)
                 {
                     const UINT index = subresourceIndex(*image, mip, layer, plane);
-                    if (image->states[index] == next) continue;
+                    const StateRef ref = imageState(rec, image, index);
+                    if (*ref.state == next) continue;
+                    if (promote && *ref.state == D3D12_RESOURCE_STATE_COMMON)
+                    {
+                        *ref.state = next;
+                        *ref.promoted = true;
+                        continue;
+                    }
                     D3D12_RESOURCE_BARRIER barrier = {};
                     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                     barrier.Transition.pResource = image->resource.get();
-                    barrier.Transition.StateBefore = image->states[index];
+                    barrier.Transition.StateBefore = *ref.state;
                     barrier.Transition.StateAfter = next;
                     barrier.Transition.Subresource = index;
-                    barriers_.push_back(barrier);
-                    image->states[index] = next;
+                    rec.barriers_.push_back(barrier);
+                    *ref.state = next;
+                    if (ref.promoted) *ref.promoted = false;
                 }
             }
         }
-        if (!barriers_.empty())
-            list->ResourceBarrier(static_cast<UINT>(barriers_.size()), barriers_.data());
+        if (!rec.barriers_.empty())
+            list->ResourceBarrier(static_cast<UINT>(rec.barriers_.size()), rec.barriers_.data());
     }
 
     void beginOperation()
     {
-        if (operationDepth_++ == 0)
+        if (r().operationDepth_++ == 0)
         {
-            operationImmediate_ = !frameOpen_;
-            if (operationImmediate_)
+            r().operationImmediate_ = !frameOpen_;
+            if (r().operationImmediate_)
             {
                 immediateAllocator_->Reset();
                 immediateList_->Reset(immediateAllocator_.get(), nullptr);
@@ -2998,34 +3236,36 @@ private:
 
     ID3D12GraphicsCommandList* operationList()
     {
-        return operationImmediate_ ? immediateList_.get() : commands();
+        return r().operationImmediate_ ? immediateList_.get() : commands();
     }
 
     void endOperation()
     {
-        if (--operationDepth_ > 0) return;
-        if (operationImmediate_)
+        if (--r().operationDepth_ > 0) return;
+        if (r().operationImmediate_)
         {
             immediateList_->Close();
             ID3D12CommandList* lists[] = { immediateList_.get() };
             queue_->ExecuteCommandLists(1, lists);
             waitIdle();
             resetTouchedBuffers();
-            operationStaging_.clear();
+            r().operationStaging_.clear();
         }
         else
         {
-            for (std::size_t i = 0; i < operationStaging_.size(); ++i) retire(operationStaging_[i]);
-            operationStaging_.clear();
+            for (std::size_t i = 0; i < r().operationStaging_.size(); ++i)
+                retire(r().operationStaging_[i]);
+            r().operationStaging_.clear();
         }
     }
 
     bool allocateStaging(std::uint64_t size, std::uint64_t alignment, ID3D12Resource** resource,
             unsigned char** mapped, std::uint64_t* offset)
     {
-        if (!operationImmediate_)
+        if (!r().operationImmediate_)
         {
             Frame& frame = frames_[frameIndex_];
+            SharedLock guard(uploadMutex_, listsOpen_);
             const std::uint64_t start = alignUp(frame.uploadUsed, alignment);
             if (start + size <= kUploadRingBytes)
             {
@@ -3049,7 +3289,7 @@ private:
         *resource = staging.get();
         *mapped = static_cast<unsigned char*>(data);
         *offset = 0;
-        operationStaging_.push_back(staging);
+        r().operationStaging_.push_back(staging);
         return true;
     }
 
@@ -3124,7 +3364,7 @@ private:
         ID3D12DescriptorHeap* heap = nullptr;
         std::uint32_t* used = nullptr;
         std::uint32_t capacity = 0;
-        if (operationImmediate_ || !frameOpen_)
+        if (r().operationImmediate_ || !frameOpen_)
         {
             heap = immediateHeap_.get();
             used = &immediateUsed_;
@@ -3137,6 +3377,7 @@ private:
             used = &frame.viewUsed;
             capacity = kViewDescriptors;
         }
+        SharedLock guard(viewMutex_, listsOpen_);
         if (*used + count > capacity)
         {
             log("d3d12: the descriptor heap is full");
@@ -3154,6 +3395,7 @@ private:
             D3D12_GPU_DESCRIPTOR_HANDLE* gpu)
     {
         Frame& frame = frames_[frameIndex_];
+        SharedLock guard(viewMutex_, listsOpen_);
         if (frame.viewUsed + count > kViewDescriptors)
         {
             log("d3d12: the descriptor heap of the frame is full");
@@ -3169,6 +3411,7 @@ private:
 
     bool samplerTable(const std::uint32_t ids[kTextureSlots], D3D12_GPU_DESCRIPTOR_HANDLE* gpu)
     {
+        SharedLock guard(samplerMutex_, listsOpen_);
         std::uint32_t chosen = kSamplerTables;
         for (std::uint32_t t = 0; t < samplerTables_.size(); ++t)
         {
@@ -3232,9 +3475,9 @@ private:
         {
             const std::uint32_t slot = pipeline->textureSlots[i];
             D3D12Texture* texture =
-                    textures_.get(handleCast<TextureSlot>(boundTextures_[slot].texture));
+                    textures_.get(handleCast<TextureSlot>(r().boundTextures_[slot].texture));
             const D3D12Sampler* sampler =
-                    samplers_.get(handleCast<SamplerSlot>(boundTextures_[slot].sampler));
+                    samplers_.get(handleCast<SamplerSlot>(r().boundTextures_[slot].sampler));
             if (!texture || !sampler)
             {
                 log("d3d12: draw: a texture the pipeline needs is not bound");
@@ -3243,36 +3486,28 @@ private:
             textures[i] = texture;
             ids[slot] = sampler->id;
             D3D12Image* image = images_.get(texture->image);
-            const std::uint32_t mip = boundTextures_[slot].mip;
+            const std::uint32_t mip = r().boundTextures_[slot].mip;
             transitionRange(list, image, mip == kAllMips ? 0 : mip,
                     mip == kAllMips ? texture->mipLevels : 1, 0, image->arraySize,
                     kShaderResourceState);
         }
-        if (!textureDirty_ && texturesPipeline_ == pipeline_) return true;
+        if (!r().textureDirty_ && r().texturesPipeline_ == r().pipeline_) return true;
 
-        Frame& frame = frames_[frameIndex_];
-        if (frame.viewUsed + kTextureSlots > kViewDescriptors)
-        {
-            log("d3d12: the descriptor heap of the frame is full");
-            return false;
-        }
-        D3D12_CPU_DESCRIPTOR_HANDLE cpu = frame.viewHeap->GetCPUDescriptorHandleForHeapStart();
-        D3D12_GPU_DESCRIPTOR_HANDLE gpu = frame.viewHeap->GetGPUDescriptorHandleForHeapStart();
-        cpu.ptr += static_cast<SIZE_T>(frame.viewUsed) * viewSize_;
-        gpu.ptr += static_cast<UINT64>(frame.viewUsed) * viewSize_;
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu;
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu;
+        if (!allocateFrameViews(kTextureSlots, &cpu, &gpu)) return false;
         device_->CopyDescriptorsSimple(kTextureSlots, cpu, nullSrv_,
                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         for (std::uint32_t i = 0; i < pipeline->textureCount; ++i)
         {
             const std::uint32_t slot = pipeline->textureSlots[i];
-            const std::uint32_t mip = boundTextures_[slot].mip;
+            const std::uint32_t mip = r().boundTextures_[slot].mip;
             D3D12_CPU_DESCRIPTOR_HANDLE target = cpu;
             target.ptr += static_cast<SIZE_T>(slot) * viewSize_;
             device_->CopyDescriptorsSimple(1, target,
                     mip == kAllMips ? textures[i]->srv : mipSrv(textures[i], mip),
                     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         }
-        frame.viewUsed += kTextureSlots;
         D3D12_GPU_DESCRIPTOR_HANDLE samplers = {};
         if (!samplerTable(ids, &samplers)) return false;
         if (compute)
@@ -3285,14 +3520,13 @@ private:
             list->SetGraphicsRootDescriptorTable(kRootSrvs, gpu);
             list->SetGraphicsRootDescriptorTable(kRootSamplers, samplers);
         }
-        textureDirty_ = false;
-        texturesPipeline_ = pipeline_;
+        r().textureDirty_ = false;
+        r().texturesPipeline_ = r().pipeline_;
         return true;
     }
 
-    bool ensureMipPipeline(std::uint32_t kind)
+    bool createMipPipeline(std::uint32_t kind)
     {
-        if (mipPipelines_[kind]) return true;
         ct::Vector<unsigned char> code;
         ct::String error;
         ct::String source = kMipgenCommon;
@@ -3322,6 +3556,11 @@ private:
     {
         const D3D12Texture* texture = textures_.get(handleCast<TextureSlot>(handle));
         if (!texture || texture->mipLevels < 2) return;
+        if (r().queue == Queue::Transfer)
+        {
+            log("d3d12: generateMipmaps: a transfer list records copies only");
+            return;
+        }
         D3D12Image* image = images_.get(texture->image);
         const DXGI_FORMAT output = uavFormat(texture->plainFormat);
         if (!uavStoreSupported(output) ||
@@ -3334,10 +3573,10 @@ private:
         const bool volume = texture->type == TextureType::Texture3D;
         const bool cube = isCube(texture->type);
         const std::uint32_t kind = volume ? 2 : (cube ? 1 : 0);
-        if (!ensureMipPipeline(kind)) return;
         ID3D12GraphicsCommandList* list = operationList();
-        ID3D12DescriptorHeap* heaps[] = { operationImmediate_ ? immediateHeap_.get()
-                                                              : frames_[frameIndex_].viewHeap.get(),
+        ID3D12DescriptorHeap* heaps[] = { r().operationImmediate_
+                                                  ? immediateHeap_.get()
+                                                  : frames_[frameIndex_].viewHeap.get(),
             samplerHeap_.get() };
         list->SetDescriptorHeaps(2, heaps);
         list->SetComputeRootSignature(rootSignature_.get());
@@ -3431,13 +3670,13 @@ private:
         }
         transitionRange(list, image, 0, texture->mipLevels, 0, image->arraySize,
                 kShaderResourceState);
-        if (!operationImmediate_)
+        if (!r().operationImmediate_)
         {
             ID3D12DescriptorHeap* restore[] = { frames_[frameIndex_].viewHeap.get(),
                 samplerHeap_.get() };
             list->SetDescriptorHeaps(2, restore);
-            boundPipeline_ = PipelineHandle();
-            computeRootSet_ = false;
+            r().boundPipeline_ = PipelineHandle();
+            r().computeRootSet_ = false;
         }
     }
 
@@ -3451,7 +3690,7 @@ private:
         ID3D12GraphicsCommandList* list = commands();
         D3D12_CPU_DESCRIPTOR_HANDLE rtvs[RenderPassDesc::kMaxColorTargets] = {};
         D3D12_CPU_DESCRIPTOR_HANDLE dsv = {};
-        resolves_.clear();
+        r().resolves_.clear();
         TargetFormats formats;
         formats.window = false;
         formats.colorCount = desc.colorCount;
@@ -3526,7 +3765,7 @@ private:
                     mipSize(texture->height, target.mip) != height)
             {
                 log("d3d12: beginRenderPass: invalid resolve targets");
-                resolves_.clear();
+                r().resolves_.clear();
                 return false;
             }
             const D3D12Image* sourceImage = images_.get(source->image);
@@ -3549,7 +3788,7 @@ private:
                 pair.depthFormat = texture->format;
                 pair.destinationView = targetView(texture, target.mip, target.layer, true);
             }
-            resolves_.push_back(pair);
+            r().resolves_.push_back(pair);
         }
         list->OMSetRenderTargets(desc.colorCount, rtvs, FALSE, dsv.ptr ? &dsv : nullptr);
         if (desc.colorLoad == LoadOp::Clear)
@@ -3564,9 +3803,9 @@ private:
                 list->ClearDepthStencilView(dsv, static_cast<D3D12_CLEAR_FLAGS>(flags),
                         desc.clearDepth, static_cast<UINT8>(desc.clearStencil), 0, nullptr);
         }
-        passWidth_ = width;
-        passHeight_ = height;
-        passFormats_ = formats;
+        r().passWidth_ = width;
+        r().passHeight_ = height;
+        r().passFormats_ = formats;
         return true;
     }
 
@@ -3574,54 +3813,57 @@ private:
     {
         ID3D12GraphicsCommandList* list = commands();
         bool depthResolved = false;
-        for (std::size_t i = 0; i < resolves_.size(); ++i)
+        for (std::size_t i = 0; i < r().resolves_.size(); ++i)
         {
-            const ResolvePair& pair = resolves_[i];
+            const ResolvePair& pair = r().resolves_[i];
             D3D12Image* source = images_.get(pair.source);
             D3D12Image* destination = images_.get(pair.destination);
             if (!source || !destination) continue;
             if (pair.depth) continue;
-            barriers_.clear();
+            r().barriers_.clear();
             const D3D12_RESOURCE_STATES wanted[2] = { D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
                 D3D12_RESOURCE_STATE_RESOLVE_DEST };
             D3D12Image* images[2] = { source, destination };
             const UINT subs[2] = { pair.sourceSubresource, pair.destinationSubresource };
             for (int k = 0; k < 2; ++k)
             {
-                if (images[k]->states[subs[k]] == wanted[k]) continue;
+                const StateRef ref = imageState(r(), images[k], subs[k]);
+                if (*ref.state == wanted[k]) continue;
                 D3D12_RESOURCE_BARRIER barrier = {};
                 barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                 barrier.Transition.pResource = images[k]->resource.get();
-                barrier.Transition.StateBefore = images[k]->states[subs[k]];
+                barrier.Transition.StateBefore = *ref.state;
                 barrier.Transition.StateAfter = wanted[k];
                 barrier.Transition.Subresource = subs[k];
-                barriers_.push_back(barrier);
-                images[k]->states[subs[k]] = wanted[k];
+                r().barriers_.push_back(barrier);
+                *ref.state = wanted[k];
+                if (ref.promoted) *ref.promoted = false;
             }
-            if (!barriers_.empty())
-                list->ResourceBarrier(static_cast<UINT>(barriers_.size()), barriers_.data());
+            if (!r().barriers_.empty())
+                list->ResourceBarrier(static_cast<UINT>(r().barriers_.size()),
+                        r().barriers_.data());
             list->ResolveSubresource(destination->resource.get(), pair.destinationSubresource,
                     source->resource.get(), pair.sourceSubresource, pair.format);
         }
-        for (std::size_t i = 0; i < resolves_.size(); ++i)
+        for (std::size_t i = 0; i < r().resolves_.size(); ++i)
         {
-            const ResolvePair& pair = resolves_[i];
+            const ResolvePair& pair = r().resolves_[i];
             if (pair.depth && resolveDepth(list, pair)) depthResolved = true;
         }
         if (depthResolved)
         {
-            rootSet_ = false;
-            boundPipeline_ = PipelineHandle();
-            textureDirty_ = true;
-            texturesPipeline_ = PipelineHandle();
+            r().rootSet_ = false;
+            r().boundPipeline_ = PipelineHandle();
+            r().textureDirty_ = true;
+            r().texturesPipeline_ = PipelineHandle();
         }
-        resolves_.clear();
+        r().resolves_.clear();
     }
 
-    bool ensureDepthResolvePipeline(TextureFormat format)
+    bool createDepthResolvePipeline(std::uint32_t kind)
     {
-        const std::uint32_t kind = format == TextureFormat::Depth32F ? 0 : 1;
-        if (depthResolvePipelines_[kind]) return true;
+        const TextureFormat format =
+                kind == 0 ? TextureFormat::Depth32F : TextureFormat::Depth24Stencil8;
         ct::Vector<unsigned char> vertexCode;
         ct::Vector<unsigned char> pixelCode;
         ct::String error;
@@ -3668,7 +3910,6 @@ private:
     {
         D3D12Image* source = images_.get(pair.source);
         D3D12Image* destination = images_.get(pair.destination);
-        if (!ensureDepthResolvePipeline(pair.depthFormat)) return false;
         D3D12_CPU_DESCRIPTOR_HANDLE srvCpu;
         D3D12_GPU_DESCRIPTOR_HANDLE srvGpu;
         if (!allocateFrameViews(kTextureSlots, &srvCpu, &srvGpu)) return false;
@@ -3686,12 +3927,12 @@ private:
 
         list->OMSetRenderTargets(0, nullptr, FALSE, &pair.destinationView);
         D3D12_VIEWPORT viewport = {};
-        viewport.Width = static_cast<float>(passWidth_);
-        viewport.Height = static_cast<float>(passHeight_);
+        viewport.Width = static_cast<float>(r().passWidth_);
+        viewport.Height = static_cast<float>(r().passHeight_);
         viewport.MaxDepth = 1.0f;
         list->RSSetViewports(1, &viewport);
-        D3D12_RECT scissor = { 0, 0, static_cast<LONG>(passWidth_),
-            static_cast<LONG>(passHeight_) };
+        D3D12_RECT scissor = { 0, 0, static_cast<LONG>(r().passWidth_),
+            static_cast<LONG>(r().passHeight_) };
         list->RSSetScissorRects(1, &scissor);
         list->SetGraphicsRootSignature(rootSignature_.get());
         bindNullUavTables(list, frames_[frameIndex_].viewHeap.get(), false);
@@ -3706,7 +3947,7 @@ private:
     bool recordRead(const RenderTarget& source, const Rect& rect, ComPtr<ID3D12Resource>* readback,
             std::uint32_t* rowPitch)
     {
-        if (passActive_ || rect.width == 0 || rect.height == 0 || rect.x < 0 || rect.y < 0)
+        if (r().passActive_ || rect.width == 0 || rect.height == 0 || rect.x < 0 || rect.y < 0)
         {
             log("d3d12: readPixels: invalid rectangle, or called inside a render pass");
             return false;
@@ -3819,6 +4060,15 @@ private:
         if (log_) log_(message);
     }
 
+    void checkDevice()
+    {
+        if (lost_ || !device_) return;
+        const HRESULT reason = device_->GetDeviceRemovedReason();
+        if (SUCCEEDED(reason)) return;
+        lost_ = true;
+        logResult("the device was removed", reason);
+    }
+
     void logResult(const char* what, HRESULT result) const
     {
         char text[160];
@@ -3845,7 +4095,9 @@ private:
             ct::String hlsl;
             ct::String error;
             ShaderReflection reflection;
-            if (!compiler_.compile(desc, true, &reflection, &shader->flippedCode, &hlsl, &error))
+            HlslOptions options;
+            options.flipY = true;
+            if (!compiler_.compile(desc, options, &reflection, &shader->flippedCode, &hlsl, &error))
             {
                 ct::String message =
                         "d3d12: createPipeline: could not build the shader for texture "
@@ -3857,6 +4109,43 @@ private:
         }
         out->pShaderBytecode = shader->flippedCode.data();
         out->BytecodeLength = shader->flippedCode.size();
+        return true;
+    }
+
+    bool stageCode(const D3D12Shader* shader, bool flip, const SpecializationConstant* constants,
+            std::uint32_t count, ct::Vector<unsigned char>* storage, D3D12_SHADER_BYTECODE* out)
+    {
+        bool used = false;
+        for (std::uint32_t c = 0; c < count && !used; ++c)
+            for (std::size_t i = 0; i < shader->reflection.constantIds.size() && !used; ++i)
+                used = shader->reflection.constantIds[i] == constants[c].id;
+        if (!used)
+        {
+            if (flip) return flippedBytecode(const_cast<D3D12Shader*>(shader), out);
+            *out = bytecode(shader);
+            return true;
+        }
+        ShaderDesc desc;
+        desc.stage = shader->stage;
+        desc.spirv = shader->spirv.data();
+        desc.spirvSize = static_cast<std::uint32_t>(shader->spirv.size() * 4);
+        HlslOptions options;
+        options.flipY = flip;
+        options.constants = constants;
+        options.constantCount = count;
+        ct::String hlsl;
+        ct::String error;
+        ShaderReflection reflection;
+        if (!compiler_.compile(desc, options, &reflection, storage, &hlsl, &error))
+        {
+            ct::String message =
+                    "d3d12: could not build a shader with the specialization constants: ";
+            message += error;
+            log(message.c_str());
+            return false;
+        }
+        out->pShaderBytecode = storage->data();
+        out->BytecodeLength = storage->size();
         return true;
     }
 
@@ -3927,6 +4216,9 @@ private:
             return false;
         }
 
+#ifdef _WIN32
+        createAdapter();
+#endif
         D3D12_COMMAND_QUEUE_DESC queueDesc = {};
         queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
         queueDesc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
@@ -3943,6 +4235,24 @@ private:
             return false;
         }
 
+        for (int i = 0; asyncQueues_ && i < 2; ++i)
+        {
+            D3D12_COMMAND_QUEUE_DESC asyncDesc = {};
+            asyncDesc.Type =
+                    i == 0 ? D3D12_COMMAND_LIST_TYPE_COMPUTE : D3D12_COMMAND_LIST_TYPE_COPY;
+            asyncDesc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+            if (FAILED(device_->CreateCommandQueue(&asyncDesc, IID_ID3D12CommandQueue,
+                        asyncQueue_[i].put())) ||
+                    FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_ID3D12Fence,
+                            asyncFences_[i].put())))
+            {
+                log("d3d12: could not create a compute or copy queue; those lists run on the "
+                    "graphics queue");
+                asyncQueue_[i].reset();
+                asyncFences_[i].reset();
+            }
+        }
+
         rtvSize_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         viewSize_ =
                 device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -3950,8 +4260,13 @@ private:
         for (std::uint32_t i = 0; i < kFrames; ++i)
         {
             Frame& frame = frames_[i];
-            if (!createList(&frame.allocator, &frame.list)) return false;
-            frame.list->Close();
+            result = device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    IID_ID3D12CommandAllocator, frame.allocator.put());
+            if (FAILED(result))
+            {
+                logResult("CreateCommandAllocator", result);
+                return false;
+            }
 
             D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
             heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -3972,7 +4287,8 @@ private:
             if (FAILED(frame.upload->Map(0, &none, &mapped))) return false;
             frame.uploadMapped = static_cast<unsigned char*>(mapped);
         }
-        if (!createList(&immediateAllocator_, &immediateList_)) return false;
+        if (!createList(D3D12_COMMAND_LIST_TYPE_DIRECT, &immediateAllocator_, &immediateList_))
+            return false;
         immediateList_->Close();
 
         const std::uint32_t nullCount =
@@ -4081,6 +4397,11 @@ private:
                 ComputePipelineDesc::kMaxStorageBuffers + ComputePipelineDesc::kMaxStorageTextures;
         caps_.baseVertex = true;
         caps_.baseInstance = true;
+        caps_.pipelineCache = true;
+        caps_.dualSourceBlend = true;
+        caps_.commandLists = true;
+        caps_.asyncCompute = asyncQueue_[0].get() != nullptr;
+        caps_.asyncTransfer = asyncQueue_[1].get() != nullptr;
         caps_.wireframe = true;
         caps_.independentBlend = true;
         caps_.depthClamp = true;
@@ -4133,8 +4454,40 @@ private:
         mipDesc.addressV = AddressMode::ClampToEdge;
         mipDesc.addressW = AddressMode::ClampToEdge;
         mipSampler_ = createSampler(mipDesc);
-        return mipSampler_.valid();
+        if (!mipSampler_.valid()) return false;
+        for (std::uint32_t kind = 0; kind < 3; ++kind)
+            if (!createMipPipeline(kind)) return false;
+        for (std::uint32_t kind = 0; kind < 2; ++kind)
+            if (!createDepthResolvePipeline(kind)) return false;
+        return true;
     }
+
+#ifdef _WIN32
+    void createAdapter()
+    {
+        dxgiModule_ = LoadLibraryA("dxgi.dll");
+        if (!dxgiModule_) return;
+        typedef HRESULT(WINAPI * CreateFactory)(REFIID, void**);
+        CreateFactory create =
+                reinterpret_cast<CreateFactory>(GetProcAddress(dxgiModule_, "CreateDXGIFactory1"));
+        ComPtr<IDXGIFactory4> factory;
+        if (!create || FAILED(create(IID_IDXGIFactory4, factory.put()))) return;
+        if (FAILED(factory->EnumAdapterByLuid(device_->GetAdapterLuid(), IID_IDXGIAdapter3,
+                    adapter_.put())))
+            return;
+        DXGI_ADAPTER_DESC adapterDesc = {};
+        D3D12_FEATURE_DATA_ARCHITECTURE architecture = {};
+        if (SUCCEEDED(adapter_->GetDesc(&adapterDesc)))
+        {
+            const bool unified = SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE,
+                                         &architecture, sizeof(architecture))) &&
+                                 architecture.UMA;
+            memoryCapacity_ = adapterDesc.DedicatedVideoMemory;
+            if (unified) memoryCapacity_ += adapterDesc.SharedSystemMemory;
+        }
+        caps_.memoryBudget = true;
+    }
+#endif
 
     bool createQueryHeap(D3D12_QUERY_HEAP_TYPE type, ComPtr<ID3D12QueryHeap>* heap,
             ComPtr<ID3D12Resource>* data, const unsigned char** mapped)
@@ -4167,18 +4520,22 @@ private:
         return true;
     }
 
-    bool createList(ComPtr<ID3D12CommandAllocator>* allocator,
+    bool createList(D3D12_COMMAND_LIST_TYPE type, ComPtr<ID3D12CommandAllocator>* allocator,
             ComPtr<ID3D12GraphicsCommandList>* list)
     {
-        HRESULT result = device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
-                IID_ID3D12CommandAllocator, allocator->put());
-        if (FAILED(result))
+        HRESULT result = S_OK;
+        if (!*allocator)
         {
-            logResult("CreateCommandAllocator", result);
-            return false;
+            result = device_->CreateCommandAllocator(type, IID_ID3D12CommandAllocator,
+                    allocator->put());
+            if (FAILED(result))
+            {
+                logResult("CreateCommandAllocator", result);
+                return false;
+            }
         }
-        result = device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator->get(),
-                nullptr, IID_ID3D12GraphicsCommandList, list->put());
+        result = device_->CreateCommandList(0, type, allocator->get(), nullptr,
+                IID_ID3D12GraphicsCommandList, list->put());
         if (FAILED(result))
         {
             logResult("CreateCommandList", result);
@@ -4410,27 +4767,517 @@ private:
         }
     }
 
-    void resetListState()
+    Recording& r()
     {
-        Frame& frame = frames_[frameIndex_];
-        ID3D12DescriptorHeap* heaps[] = { frame.viewHeap.get(), samplerHeap_.get() };
-        frame.list->SetDescriptorHeaps(2, heaps);
-        textureDirty_ = true;
-        texturesPipeline_ = PipelineHandle();
-        rootSet_ = false;
-        pushDirty_ = true;
-        uniformDirty_ = true;
-        vertexDirty_ = true;
-        indexDirty_ = true;
-        boundPipeline_ = PipelineHandle();
-        computeRootSet_ = false;
-        storageDirty_ = true;
-        imageDirty_ = true;
-        storageTablePipeline_ = PipelineHandle();
-        imageTablePipeline_ = PipelineHandle();
+        Recording* current = tlsRecording;
+        return current && current->owner == this ? *current : main_;
     }
 
-    ID3D12GraphicsCommandList* commands() { return frames_[frameIndex_].list.get(); }
+    static std::uint32_t queueIndex(Queue queue) { return static_cast<std::uint32_t>(queue); }
+
+    Queue runQueue(Queue queue) const
+    {
+        if (queue == Queue::Compute && asyncQueue_[0]) return Queue::Compute;
+        if (queue == Queue::Transfer && asyncQueue_[1]) return Queue::Transfer;
+        return Queue::Graphics;
+    }
+
+    static D3D12_COMMAND_LIST_TYPE listType(Queue queue)
+    {
+        if (queue == Queue::Compute) return D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        if (queue == Queue::Transfer) return D3D12_COMMAND_LIST_TYPE_COPY;
+        return D3D12_COMMAND_LIST_TYPE_DIRECT;
+    }
+
+    ID3D12CommandQueue* queueFor(Queue queue)
+    {
+        if (queue == Queue::Graphics) return queue_.get();
+        return asyncQueue_[queueIndex(queue) - 1].get();
+    }
+
+    ID3D12Fence* fenceFor(Queue queue)
+    {
+        if (queue == Queue::Graphics) return fence_.get();
+        return asyncFences_[queueIndex(queue) - 1].get();
+    }
+
+    std::uint64_t& valueFor(Queue queue)
+    {
+        if (queue == Queue::Graphics) return fenceValue_;
+        return asyncValues_[queueIndex(queue) - 1];
+    }
+
+    ID3D12GraphicsCommandList* cmd(Recording& rec)
+    {
+        if (rec.commands_ || !rec.implicit) return rec.commands_;
+        return openMainSegment();
+    }
+
+    ID3D12GraphicsCommandList* commands() { return cmd(r()); }
+
+    bool onFrameThread() const { return frameThread_ == &tlsThreadMark; }
+
+    bool onList(const char* message)
+    {
+        if (r().implicit) return false;
+        log(message);
+        return true;
+    }
+
+    static void resetBound(RecordingState& state)
+    {
+        state.textureDirty_ = true;
+        state.texturesPipeline_ = PipelineHandle();
+        state.rootSet_ = false;
+        state.pushDirty_ = true;
+        state.baseDirty_ = true;
+        state.uniformDirty_ = true;
+        state.vertexDirty_ = true;
+        state.indexDirty_ = true;
+        state.boundPipeline_ = PipelineHandle();
+        state.computeRootSet_ = false;
+        state.storageDirty_ = true;
+        state.imageDirty_ = true;
+        state.storageTablePipeline_ = PipelineHandle();
+        state.imageTablePipeline_ = PipelineHandle();
+    }
+
+    Segment* pushSegment()
+    {
+        if (segmentCount_ >= kMaxSegments)
+        {
+            log("d3d12: too many command lists in this frame");
+            return nullptr;
+        }
+        Segment& segment = segments_[segmentCount_++];
+        segment = Segment();
+        return &segment;
+    }
+
+    void openList(Recording& rec, ID3D12GraphicsCommandList* list,
+            ID3D12CommandAllocator* allocator)
+    {
+        list->Reset(allocator, nullptr);
+        if (rec.type != D3D12_COMMAND_LIST_TYPE_COPY)
+        {
+            ID3D12DescriptorHeap* heaps[] = { frames_[frameIndex_].viewHeap.get(),
+                samplerHeap_.get() };
+            list->SetDescriptorHeaps(2, heaps);
+        }
+        resetBound(rec);
+    }
+
+    ID3D12GraphicsCommandList* openMainSegment()
+    {
+        if (!frameOpen_) return nullptr;
+        Frame& frame = frames_[frameIndex_];
+        if (frame.usedMain == frame.mainLists.size())
+        {
+            ComPtr<ID3D12GraphicsCommandList> fresh;
+            if (!createList(D3D12_COMMAND_LIST_TYPE_DIRECT, &frame.allocator, &fresh))
+                return nullptr;
+            fresh->Close();
+            frame.mainLists.push_back(fresh);
+        }
+        Segment* segment = pushSegment();
+        if (!segment) return nullptr;
+        ID3D12GraphicsCommandList* list = frame.mainLists[frame.usedMain++].get();
+        openList(main_, list, frame.allocator.get());
+        segment->commands = list;
+        segment->waitCount = mainWaitCount_;
+        for (std::uint32_t i = 0; i < mainWaitCount_; ++i) segment->waits[i] = mainWaits_[i];
+        mainWaitCount_ = 0;
+        main_.commands_ = list;
+        main_.segment = segmentCount_ - 1;
+        lastMainSegment_ = main_.segment;
+        return list;
+    }
+
+    void closeMainSegment()
+    {
+        if (!main_.commands_) return;
+        settleRecording(main_);
+        main_.commands_->Close();
+        segments_[main_.segment].closed = true;
+        main_.commands_ = nullptr;
+    }
+
+    static std::uint64_t trackKey(const ID3D12Resource* resource, UINT subresource)
+    {
+        return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(resource)) |
+               (static_cast<std::uint64_t>(subresource) << 47);
+    }
+
+    StateRef trackedState(Recording& rec, ID3D12Resource* resource, UINT subresource, bool buffer)
+    {
+        TrackedState& entry = rec.tracked_[trackKey(resource, subresource)];
+        if (!entry.resource)
+        {
+            entry.resource = resource;
+            entry.subresource = subresource;
+            entry.buffer = buffer;
+        }
+        StateRef ref;
+        ref.state = &entry.state;
+        ref.promoted = &entry.promoted;
+        return ref;
+    }
+
+    StateRef imageState(Recording& rec, D3D12Image* image, UINT subresource)
+    {
+        if (!listsOpen_)
+        {
+            if (!image->touched)
+            {
+                image->touched = true;
+                touchedImages_.push_back(image->self);
+            }
+            StateRef ref;
+            ref.state = &image->states[subresource];
+            return ref;
+        }
+        return trackedState(rec, image->resource.get(), subresource, false);
+    }
+
+    StateRef bufferState(Recording& rec, D3D12Buffer* buffer, bool global)
+    {
+        if (global || !listsOpen_)
+        {
+            StateRef ref;
+            ref.state = &buffer->state;
+            return ref;
+        }
+        return trackedState(rec, buffer->resource.get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                true);
+    }
+
+    static bool promotable(D3D12_RESOURCE_STATES next, bool buffer)
+    {
+        if (next == D3D12_RESOURCE_STATE_COPY_DEST) return true;
+        const UINT reads = buffer ? kPromotedBufferReads : kPromotedTextureReads;
+        const UINT bits = static_cast<UINT>(next);
+        return bits != 0 && (bits & ~reads) == 0;
+    }
+
+    static bool decaysAtEnd(const Recording& rec, const TrackedState& tracked)
+    {
+        if (!tracked.promoted) return false;
+        if (rec.type == D3D12_COMMAND_LIST_TYPE_COPY || tracked.buffer) return true;
+        return (static_cast<UINT>(tracked.state) & ~kPromotedBufferReads) == 0;
+    }
+
+    static D3D12_RESOURCE_STATES fitState(const Recording& rec, D3D12_RESOURCE_STATES next)
+    {
+        if (rec.type == D3D12_COMMAND_LIST_TYPE_COMPUTE)
+        {
+            const UINT bits = static_cast<UINT>(next) &
+                              ~static_cast<UINT>(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            return bits ? static_cast<D3D12_RESOURCE_STATES>(bits)
+                        : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        }
+        if (rec.type == D3D12_COMMAND_LIST_TYPE_COPY && next != D3D12_RESOURCE_STATE_COPY_SOURCE &&
+                next != D3D12_RESOURCE_STATE_COPY_DEST)
+            return D3D12_RESOURCE_STATE_COMMON;
+        return next;
+    }
+
+    void settleRecording(Recording& rec)
+    {
+        ID3D12GraphicsCommandList* list = rec.commands_;
+        if (!list) return;
+        if (!rec.computeWrites_.empty() && rec.type != D3D12_COMMAND_LIST_TYPE_COPY)
+            uavBarrier(list);
+        rec.computeWrites_.clear();
+        rec.computeReads_.clear();
+        rec.barriers_.clear();
+        bool decays = false;
+        for (auto entry = rec.tracked_.begin(); entry != rec.tracked_.end(); ++entry)
+        {
+            const TrackedState& tracked = entry->value;
+            if (tracked.state == D3D12_RESOURCE_STATE_COMMON) continue;
+            if (decaysAtEnd(rec, tracked))
+            {
+                decays = true;
+                continue;
+            }
+            D3D12_RESOURCE_BARRIER barrier = {};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Transition.pResource = tracked.resource;
+            barrier.Transition.StateBefore = tracked.state;
+            barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+            barrier.Transition.Subresource = tracked.subresource;
+            rec.barriers_.push_back(barrier);
+        }
+        rec.tracked_.clear();
+        if (!rec.barriers_.empty())
+            list->ResourceBarrier(static_cast<UINT>(rec.barriers_.size()), rec.barriers_.data());
+        if (decays) segments_[rec.segment].decays = true;
+    }
+
+    void settleGlobals(ID3D12GraphicsCommandList* list)
+    {
+        ct::Vector<D3D12_RESOURCE_BARRIER>& barriers = main_.barriers_;
+        barriers.clear();
+        for (std::size_t k = 0; k < touchedImages_.size(); ++k)
+        {
+            D3D12Image* image = images_.get(touchedImages_[k]);
+            if (!image) continue;
+            image->touched = false;
+            for (std::size_t i = 0; i < image->states.size(); ++i)
+            {
+                if (image->states[i] == D3D12_RESOURCE_STATE_COMMON) continue;
+                D3D12_RESOURCE_BARRIER barrier = {};
+                barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                barrier.Transition.pResource = image->resource.get();
+                barrier.Transition.StateBefore = image->states[i];
+                barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                barrier.Transition.Subresource = static_cast<UINT>(i);
+                barriers.push_back(barrier);
+                image->states[i] = D3D12_RESOURCE_STATE_COMMON;
+            }
+        }
+        touchedImages_.clear();
+        for (std::size_t k = 0; k < touchedBuffers_.size(); ++k)
+        {
+            D3D12Buffer* buffer = buffers_.get(touchedBuffers_[k]);
+            if (!buffer || buffer->state == D3D12_RESOURCE_STATE_COMMON) continue;
+            D3D12_RESOURCE_BARRIER barrier = {};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Transition.pResource = buffer->resource.get();
+            barrier.Transition.StateBefore = buffer->state;
+            barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+            barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            barriers.push_back(barrier);
+            buffer->state = D3D12_RESOURCE_STATE_COMMON;
+        }
+        if (!barriers.empty())
+            list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+        resetTouchedBuffers();
+    }
+
+    Recording* takeList(Queue queue)
+    {
+        Frame& frame = frames_[frameIndex_];
+        for (std::size_t i = frame.usedLists; i < frame.lists.size(); ++i)
+        {
+            if (frame.lists[i]->queue != queue) continue;
+            Recording* found = frame.lists[i];
+            frame.lists[i] = frame.lists[frame.usedLists];
+            frame.lists[frame.usedLists++] = found;
+            return found;
+        }
+        Recording* list = new Recording();
+        list->owner = this;
+        list->queue = queue;
+        list->type = listType(runQueue(queue));
+        if (!createList(list->type, &list->allocator, &list->list))
+        {
+            delete list;
+            return nullptr;
+        }
+        list->list->Close();
+        frame.lists.push_back(list);
+        const std::size_t last = frame.lists.size() - 1;
+        frame.lists[last] = frame.lists[frame.usedLists];
+        frame.lists[frame.usedLists++] = list;
+        return list;
+    }
+
+    void resetLists(Frame& frame)
+    {
+        for (std::size_t i = 0; i < frame.usedLists; ++i)
+        {
+            Recording& list = *frame.lists[i];
+            list.allocator->Reset();
+            list.clearState();
+            list.commands_ = nullptr;
+            list.users.store(0);
+            list.epoch = 0;
+        }
+        frame.usedLists = 0;
+    }
+
+    void destroyLists(Frame& frame)
+    {
+        for (std::size_t i = 0; i < frame.lists.size(); ++i) delete frame.lists[i];
+        frame.lists.clear();
+        frame.usedLists = 0;
+    }
+
+    CommandListHandle createCommandList(Queue queue) override
+    {
+        if (!caps_.commandLists || !frameOpen_ || main_.passActive_ || main_.computeActive_ ||
+                !onFrameThread())
+        {
+            log("d3d12: createCommandList: not supported, no frame in progress, not the thread "
+                "of beginFrame, or a pass of the frame's list is open");
+            return CommandListHandle();
+        }
+        if (segmentCount_ + 2 > kMaxSegments)
+        {
+            log("d3d12: createCommandList: too many command lists in this frame");
+            return CommandListHandle();
+        }
+        if (!listsOpen_)
+        {
+            ID3D12GraphicsCommandList* first = cmd(main_);
+            if (!first)
+            {
+                log("d3d12: createCommandList: could not open the frame list");
+                return CommandListHandle();
+            }
+            settleGlobals(first);
+            listsOpen_ = true;
+        }
+        Recording* list = takeList(queue);
+        if (!list) return CommandListHandle();
+        closeMainSegment();
+        Segment* segment = pushSegment();
+        if (!segment) return CommandListHandle();
+        segment->list = list;
+        segment->queue = runQueue(queue);
+        if (segment->queue != Queue::Graphics && lastMainSegment_ < segmentCount_ - 1)
+            segment->waits[segment->waitCount++] = lastMainSegment_;
+        list->segment = segmentCount_ - 1;
+        list->epoch = listEpoch_;
+        openList(*list, list->list.get(), list->allocator.get());
+        list->commands_ = list->list.get();
+        CommandListHandle handle;
+        handle.id = ((listEpoch_ & 0xFFFFFFu) << 8) | segmentCount_;
+        return handle;
+    }
+
+    Recording* listOf(CommandListHandle handle)
+    {
+        const std::uint32_t index = (handle.id & 0xFFu) - 1;
+        if (!handle.valid() || (handle.id >> 8) != (listEpoch_ & 0xFFFFFFu) ||
+                index >= segmentCount_ || !segments_[index].list)
+            return nullptr;
+        return segments_[index].list;
+    }
+
+    void setCommandList(CommandListHandle handle) override
+    {
+        Recording* list = handle.valid() ? listOf(handle) : nullptr;
+        if (handle.valid() && !list)
+        {
+            log("d3d12: setCommandList: not a list of this frame");
+            return;
+        }
+        if (list == tlsRecording && list) return;
+        releaseList();
+        if (!list) return;
+        if (list->users.fetch_add(1) != 0)
+        {
+            list->users.fetch_sub(1);
+            log("d3d12: setCommandList: another thread is recording into this list");
+            return;
+        }
+        tlsRecording = list;
+        tlsEpoch = list->epoch;
+    }
+
+    void releaseList()
+    {
+        Recording* const list = tlsRecording;
+        tlsRecording = nullptr;
+        if (list && list->owner == this && list->epoch == tlsEpoch) list->users.fetch_sub(1);
+    }
+
+    void waitCommandList(CommandListHandle other) override
+    {
+        Recording* target = listOf(other);
+        Recording& rec = r();
+        const std::uint32_t before = rec.implicit ? segmentCount_ : rec.segment;
+        std::uint32_t* count = rec.implicit ? &mainWaitCount_ : &segments_[rec.segment].waitCount;
+        if (!target || target->segment >= before || *count >= kMaxListWaits ||
+                (rec.implicit && (rec.passActive_ || rec.computeActive_ ||
+                                         segmentCount_ + 2 > kMaxSegments)))
+        {
+            log("d3d12: waitCommandList: not a list created before this one, too many waits, or "
+                "a pass is open");
+            return;
+        }
+        if (rec.implicit && !onFrameThread())
+        {
+            log("d3d12: waitCommandList: a thread without a list must be the thread of "
+                "beginFrame");
+            return;
+        }
+        if (rec.implicit)
+        {
+            closeMainSegment();
+            mainWaits_[mainWaitCount_++] = target->segment;
+        }
+        else
+            segments_[rec.segment].waits[(*count)++] = target->segment;
+    }
+
+    void submitSegments()
+    {
+        Recording* const previous = tlsRecording;
+        for (std::uint32_t i = 0; i < segmentCount_; ++i)
+        {
+            Segment& segment = segments_[i];
+            if (segment.list)
+            {
+                Recording& rec = *segment.list;
+                if (rec.users.load() != 0)
+                    log("d3d12: endFrame: a thread still records into a command list; call "
+                        "setCommandList(CommandListHandle()) when it is done");
+                tlsRecording = &rec;
+                if (rec.passActive_ || rec.computeActive_)
+                {
+                    log("d3d12: endFrame: a pass of a command list is still open");
+                    endRenderPass();
+                    endComputePass();
+                }
+                settleRecording(rec);
+                segment.commands = rec.list.get();
+                rec.commands_ = nullptr;
+            }
+            if (!segment.closed) segment.commands->Close();
+        }
+        tlsRecording = previous;
+        main_.commands_ = nullptr;
+
+        bool asyncUsed[2] = {};
+        for (std::uint32_t start = 0; start < segmentCount_;)
+        {
+            const Queue queue = segments_[start].queue;
+            std::uint32_t end = start + 1;
+            while (end < segmentCount_ && !segments_[end - 1].decays &&
+                    segments_[end].queue == queue && segments_[end].waitCount == 0)
+                ++end;
+            const bool lastBatch = end == segmentCount_;
+            ID3D12CommandQueue* target = queueFor(queue);
+            const Segment& first = segments_[start];
+            for (std::uint32_t w = 0; w < first.waitCount; ++w)
+            {
+                const Segment& waited = segments_[first.waits[w]];
+                if (waited.queue == queue) continue;
+                target->Wait(fenceFor(waited.queue), waited.value);
+            }
+            if (lastBatch)
+                for (int a = 0; a < 2; ++a)
+                    if (asyncUsed[a] && queue != static_cast<Queue>(a + 1))
+                        target->Wait(asyncFences_[a].get(), asyncValues_[a]);
+            ID3D12CommandList* lists[kMaxSegments];
+            std::uint32_t listCount = 0;
+            for (std::uint32_t i = start; i < end; ++i) lists[listCount++] = segments_[i].commands;
+            target->ExecuteCommandLists(listCount, lists);
+            const std::uint64_t value = ++valueFor(queue);
+            target->Signal(fenceFor(queue), value);
+            for (std::uint32_t i = start; i < end; ++i) segments_[i].value = value;
+            if (queue != Queue::Graphics) asyncUsed[queueIndex(queue) - 1] = true;
+            start = end;
+        }
+        frames_[frameIndex_].fenceValue = fenceValue_;
+        segmentCount_ = 0;
+        listsOpen_ = false;
+        ++listEpoch_;
+        checkDevice();
+    }
 
     void transition(ID3D12GraphicsCommandList* list, ID3D12Resource* resource,
             D3D12_RESOURCE_STATES* state, D3D12_RESOURCE_STATES next)
@@ -4448,18 +5295,30 @@ private:
     }
 
     void transitionBuffer(ID3D12GraphicsCommandList* list, D3D12Buffer* buffer,
-            D3D12_RESOURCE_STATES next)
+            D3D12_RESOURCE_STATES next, bool global = false)
     {
-        if (buffer->state == next) return;
-        if (buffer->state == D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER ||
-                buffer->state == D3D12_RESOURCE_STATE_INDEX_BUFFER)
+        Recording& rec = r();
+        next = fitState(rec, next);
+        const StateRef ref = bufferState(rec, buffer, global);
+        if (*ref.state == next) return;
+        if (*ref.state == D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER ||
+                *ref.state == D3D12_RESOURCE_STATE_INDEX_BUFFER)
         {
-            vertexDirty_ = true;
-            indexDirty_ = true;
-            uniformDirty_ = true;
+            rec.vertexDirty_ = true;
+            rec.indexDirty_ = true;
+            rec.uniformDirty_ = true;
         }
-        transition(list, buffer->resource.get(), &buffer->state, next);
-        if (!buffer->touched)
+        if (ref.promoted && *ref.state == D3D12_RESOURCE_STATE_COMMON && promotable(next, true))
+        {
+            *ref.state = next;
+            *ref.promoted = true;
+        }
+        else
+        {
+            transition(list, buffer->resource.get(), ref.state, next);
+            if (ref.promoted) *ref.promoted = false;
+        }
+        if ((global || !listsOpen_) && !buffer->touched)
         {
             buffer->touched = true;
             touchedBuffers_.push_back(buffer->self);
@@ -4496,6 +5355,7 @@ private:
         Retired entry;
         entry.object = ComPtr<IUnknown>(static_cast<IUnknown*>(object.get()));
         entry.fenceValue = frameOpen_ ? kPendingFence : fenceValue_ + 1;
+        SharedLock guard(retireMutex_, listsOpen_);
         retired_.push_back(entry);
     }
 
@@ -4555,17 +5415,26 @@ private:
     bool flushFrame()
     {
         Frame& frame = frames_[frameIndex_];
-        recordQueryResolves(frame.list.get());
-        frame.list->Close();
-        ID3D12CommandList* lists[] = { frame.list.get() };
-        queue_->ExecuteCommandLists(1, lists);
+        Recording* const current = tlsRecording;
+        tlsRecording = nullptr;
+        ID3D12GraphicsCommandList* list = cmd(main_);
+        if (list) recordQueryResolves(list);
+        if (listsOpen_) settleRecording(main_);
+        tlsRecording = current;
+        submitSegments();
         waitIdle();
         frame.fenceValue = fenceValue_;
         stampPending();
         resetTouchedBuffers();
         frame.allocator->Reset();
-        frame.list->Reset(frame.allocator.get(), nullptr);
-        resetListState();
+        resetLists(frame);
+        frame.usedMain = 0;
+        segmentCount_ = 0;
+        mainWaitCount_ = 0;
+        lastMainSegment_ = kMaxSegments;
+        listsOpen_ = false;
+        resetBound(main_);
+        tlsRecording = nullptr;
         return true;
     }
 
@@ -4583,7 +5452,7 @@ private:
 
         immediateAllocator_->Reset();
         immediateList_->Reset(immediateAllocator_.get(), nullptr);
-        transitionBuffer(immediateList_.get(), buffer, D3D12_RESOURCE_STATE_COPY_DEST);
+        transitionBuffer(immediateList_.get(), buffer, D3D12_RESOURCE_STATE_COPY_DEST, true);
         immediateList_->CopyBufferRegion(buffer->resource.get(), offset, staging.get(), 0, size);
         immediateList_->Close();
         ID3D12CommandList* lists[] = { immediateList_.get() };
@@ -4598,6 +5467,7 @@ private:
     void* allocateUpload(std::uint32_t size, std::uint64_t* ringOffset)
     {
         Frame& frame = frames_[frameIndex_];
+        SharedLock guard(uploadMutex_, listsOpen_);
         const std::uint64_t start = alignUp(frame.uploadUsed, 16);
         if (start + size > kUploadRingBytes) return nullptr;
         frame.uploadUsed = start + size;
@@ -4658,15 +5528,15 @@ private:
     bool prepareDraw(bool indexed, std::uint64_t vertexEnd, std::uint32_t instanceCount,
             std::int32_t baseVertex, std::uint32_t firstInstance)
     {
-        const D3D12Pipeline* pipeline = pipelines_.get(handleCast<PipelineSlot>(pipeline_));
-        if (passSkipped_) return false;
-        if (!passActive_ || !pipeline || pipeline->compute || instanceCount == 0)
+        const D3D12Pipeline* pipeline = pipelines_.get(handleCast<PipelineSlot>(r().pipeline_));
+        if (r().passSkipped_) return false;
+        if (!r().passActive_ || !pipeline || pipeline->compute || instanceCount == 0)
         {
             log("d3d12: draw: no active render pass, no pipeline bound in this pass or no "
                 "instances");
             return false;
         }
-        if (!sameTargets(pipeline->targets, passFormats_))
+        if (!sameTargets(pipeline->targets, r().passFormats_))
         {
             log("d3d12: draw: the pipeline was created for different render targets than this "
                 "pass");
@@ -4674,7 +5544,7 @@ private:
         }
         for (std::uint32_t i = 0; i < pipeline->vertexBufferCount; ++i)
         {
-            const D3D12Buffer* buffer = buffers_.get(handleCast<BufferSlot>(vertexBuffers_[i]));
+            const D3D12Buffer* buffer = buffers_.get(handleCast<BufferSlot>(r().vertexBuffers_[i]));
             if (!buffer ||
                     (buffer->usage != BufferUsage::Vertex && buffer->usage != BufferUsage::Storage))
             {
@@ -4685,47 +5555,47 @@ private:
                     pipeline->steps[i] == VertexStep::Instance
                             ? static_cast<std::uint64_t>(firstInstance) + instanceCount
                             : vertexEnd;
-            if (vertexOffsets_[i] + count * pipeline->strides[i] > buffer->size)
+            if (r().vertexOffsets_[i] + count * pipeline->strides[i] > buffer->size)
             {
                 log("d3d12: draw: vertex or instance range is outside the vertex buffer");
                 return false;
             }
         }
         ID3D12GraphicsCommandList* list = commands();
-        if (!rootSet_)
+        if (!r().rootSet_)
         {
             list->SetGraphicsRootSignature(rootSignature_.get());
             bindNullUavTables(list, frames_[frameIndex_].viewHeap.get(), false);
-            rootSet_ = true;
-            pushDirty_ = true;
-            baseDirty_ = true;
-            uniformDirty_ = true;
-            textureDirty_ = true;
-            storageDirty_ = true;
+            r().rootSet_ = true;
+            r().pushDirty_ = true;
+            r().baseDirty_ = true;
+            r().uniformDirty_ = true;
+            r().textureDirty_ = true;
+            r().storageDirty_ = true;
         }
-        if (boundPipeline_ != pipeline_)
+        if (r().boundPipeline_ != r().pipeline_)
         {
             list->SetPipelineState(pipeline->state.get());
             list->IASetPrimitiveTopology(pipeline->topology);
-            boundPipeline_ = pipeline_;
+            r().boundPipeline_ = r().pipeline_;
         }
-        if (vertexDirty_ && pipeline->vertexBufferCount > 0)
+        if (r().vertexDirty_ && pipeline->vertexBufferCount > 0)
         {
             D3D12_VERTEX_BUFFER_VIEW views[PipelineDesc::kMaxVertexBuffers] = {};
             for (std::uint32_t i = 0; i < pipeline->vertexBufferCount; ++i)
             {
-                D3D12Buffer* buffer = buffers_.get(handleCast<BufferSlot>(vertexBuffers_[i]));
+                D3D12Buffer* buffer = buffers_.get(handleCast<BufferSlot>(r().vertexBuffers_[i]));
                 transitionBuffer(list, buffer, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
-                views[i].BufferLocation = buffer->address + vertexOffsets_[i];
-                views[i].SizeInBytes = buffer->size - vertexOffsets_[i];
+                views[i].BufferLocation = buffer->address + r().vertexOffsets_[i];
+                views[i].SizeInBytes = buffer->size - r().vertexOffsets_[i];
                 views[i].StrideInBytes = pipeline->strides[i];
             }
             list->IASetVertexBuffers(0, pipeline->vertexBufferCount, views);
-            vertexDirty_ = false;
+            r().vertexDirty_ = false;
         }
-        if (indexed && indexDirty_)
+        if (indexed && r().indexDirty_)
         {
-            D3D12Buffer* buffer = buffers_.get(handleCast<BufferSlot>(indexBuffer_));
+            D3D12Buffer* buffer = buffers_.get(handleCast<BufferSlot>(r().indexBuffer_));
             if (!buffer)
             {
                 log("d3d12: drawIndexed without an index buffer");
@@ -4738,54 +5608,47 @@ private:
             view.Format = buffer->indexFormat == IndexFormat::UInt32 ? DXGI_FORMAT_R32_UINT
                                                                      : DXGI_FORMAT_R16_UINT;
             list->IASetIndexBuffer(&view);
-            indexDirty_ = false;
+            r().indexDirty_ = false;
         }
-        if (pushDirty_)
+        if (r().pushDirty_)
         {
-            list->SetGraphicsRoot32BitConstants(kRootPush, kPushDwords, push_, 0);
-            pushDirty_ = false;
+            list->SetGraphicsRoot32BitConstants(kRootPush, kPushDwords, r().push_, 0);
+            r().pushDirty_ = false;
         }
-        if (!shaderModel68_ &&
-                (baseDirty_ || baseVertex_ != baseVertex || baseInstance_ != firstInstance))
+        if (!shaderModel68_ && (r().baseDirty_ || r().baseVertex_ != baseVertex ||
+                                       r().baseInstance_ != firstInstance))
         {
             const std::uint32_t values[2] = { static_cast<std::uint32_t>(baseVertex),
                 firstInstance };
             list->SetGraphicsRoot32BitConstants(kRootBase, 2, values, 0);
-            baseVertex_ = baseVertex;
-            baseInstance_ = firstInstance;
-            baseDirty_ = false;
+            r().baseVertex_ = baseVertex;
+            r().baseInstance_ = firstInstance;
+            r().baseDirty_ = false;
         }
-        if (uniformDirty_ && !flushUniforms(list, false)) return false;
+        if (r().uniformDirty_ && !flushUniforms(list, false)) return false;
         if (pipeline->textureCount > 0 && !flushTextures(list, pipeline, false)) return false;
         for (std::uint32_t i = 0; i < pipeline->storageCount; ++i)
             if (!(pipeline->storageReadOnly & (1u << pipeline->storageSlots[i])))
-                storageUsedInPass_ = true;
+                r().storageUsedInPass_ = true;
         if (pipeline->storageCount > 0 && !flushStorage(list, pipeline, false)) return false;
         return true;
     }
 
     bool flushUniforms(ID3D12GraphicsCommandList* list, bool compute)
     {
-        Frame& frame = frames_[frameIndex_];
-        if (frame.viewUsed + kUniformSlots > kViewDescriptors)
-        {
-            log("d3d12: the descriptor heap of the frame is full");
-            return false;
-        }
-        D3D12_CPU_DESCRIPTOR_HANDLE cpu = frame.viewHeap->GetCPUDescriptorHandleForHeapStart();
-        D3D12_GPU_DESCRIPTOR_HANDLE gpu = frame.viewHeap->GetGPUDescriptorHandleForHeapStart();
-        cpu.ptr += static_cast<SIZE_T>(frame.viewUsed) * viewSize_;
-        gpu.ptr += static_cast<UINT64>(frame.viewUsed) * viewSize_;
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu;
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu;
+        if (!allocateFrameViews(kUniformSlots, &cpu, &gpu)) return false;
         device_->CopyDescriptorsSimple(kUniformSlots, cpu, nullCbv_,
                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         for (std::uint32_t i = 0; i < kUniformSlots; ++i)
         {
-            D3D12Buffer* buffer = buffers_.get(handleCast<BufferSlot>(uniforms_[i].buffer));
+            D3D12Buffer* buffer = buffers_.get(handleCast<BufferSlot>(r().uniforms_[i].buffer));
             if (!buffer) continue;
             transitionBuffer(list, buffer, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
             D3D12_CONSTANT_BUFFER_VIEW_DESC view = {};
-            view.BufferLocation = buffer->address + uniforms_[i].offset;
-            view.SizeInBytes = static_cast<UINT>(alignUp(uniforms_[i].size, 256));
+            view.BufferLocation = buffer->address + r().uniforms_[i].offset;
+            view.SizeInBytes = static_cast<UINT>(alignUp(r().uniforms_[i].size, 256));
             D3D12_CPU_DESCRIPTOR_HANDLE target = cpu;
             target.ptr += static_cast<SIZE_T>(i) * viewSize_;
             device_->CreateConstantBufferView(&view, target);
@@ -4793,8 +5656,7 @@ private:
         if (compute) list->SetComputeRootDescriptorTable(kRootUniforms, gpu);
         else
             list->SetGraphicsRootDescriptorTable(kRootUniforms, gpu);
-        frame.viewUsed += kUniformSlots;
-        uniformDirty_ = false;
+        r().uniformDirty_ = false;
         return true;
     }
 
@@ -4802,16 +5664,21 @@ private:
     D3D12Platform platform_;
     bool havePlatform_ = false;
     Caps caps_;
+    bool asyncQueues_ = false;
 
     void* module_ = nullptr;
     PFN_D3D12_CREATE_DEVICE createDevice_ = nullptr;
     PFN_D3D12_SERIALIZE_ROOT_SIGNATURE serialize_ = nullptr;
     ShaderCompiler compiler_;
+    BlobCache blobs_;
 
     ComPtr<ID3D12Device> device_;
     ComPtr<ID3D12CommandQueue> queue_;
     ComPtr<ID3D12Fence> fence_;
     std::uint64_t fenceValue_ = 0;
+    ComPtr<ID3D12CommandQueue> asyncQueue_[2];
+    ComPtr<ID3D12Fence> asyncFences_[2];
+    std::uint64_t asyncValues_[2] = {};
     ComPtr<ID3D12RootSignature> rootSignature_;
     ComPtr<ID3D12DescriptorHeap> nullHeap_;
     D3D12_CPU_DESCRIPTOR_HANDLE nullCbv_ = {};
@@ -4828,12 +5695,32 @@ private:
     ComPtr<ID3D12GraphicsCommandList> immediateList_;
     ct::Vector<Retired> retired_;
     ct::Vector<BufferSlot> touchedBuffers_;
+    ct::Vector<ct::Handle32<D3D12Image>> touchedImages_;
+
+    Recording main_;
+    Segment segments_[kMaxSegments];
+    std::uint32_t segmentCount_ = 0;
+    std::uint32_t mainWaits_[kMaxListWaits] = {};
+    std::uint32_t mainWaitCount_ = 0;
+    std::uint32_t lastMainSegment_ = kMaxSegments;
+    std::uint32_t listEpoch_ = 1;
+    bool listsOpen_ = false;
+    const char* frameThread_ = nullptr;
+    ct::Mutex viewMutex_;
+    ct::Mutex uploadMutex_;
+    ct::Mutex samplerMutex_;
+    ct::Mutex createMutex_;
+    ct::Mutex retireMutex_;
+    std::uint64_t memoryOwn_ = 0;
+    bool lost_ = false;
+#ifdef _WIN32
+    ComPtr<IDXGIAdapter3> adapter_;
+    HMODULE dxgiModule_ = nullptr;
+    std::uint64_t memoryCapacity_ = 0;
+#endif
 
     Window window_;
     std::uint32_t windowIndex_ = 0;
-    std::uint32_t passWidth_ = 0;
-    std::uint32_t passHeight_ = 0;
-    bool passActive_ = false;
 
     ct::SlotMap32<D3D12Buffer> buffers_;
     ct::SlotMap32<D3D12Shader> shaders_;
@@ -4877,52 +5764,11 @@ private:
     std::uint64_t querySequence_ = 0;
     std::uint64_t timestampFrequency_ = 1;
     ct::Vector<QueryResolve> queryResolves_;
-    bool occlusionActive_ = false;
-    QueryHandle openOcclusion_;
-
-    bool computeActive_ = false;
-    bool computeRootSet_ = false;
-    bool storageUsedInPass_ = false;
-    bool storageDirty_ = true;
-    bool imageDirty_ = true;
-    PipelineHandle storageTablePipeline_;
-    PipelineHandle imageTablePipeline_;
-    BoundStorage storageBindings_[PipelineDesc::kMaxStorageBuffers];
-    BoundImage imageBindings_[kStorageTextureSlots];
-    ct::Vector<ComputeAccess> computeWrites_;
-    ct::Vector<ComputeAccess> computeReads_;
 
     ComPtr<ID3D12DescriptorHeap> immediateHeap_;
     std::uint32_t immediateUsed_ = kNullUavViews;
-    std::uint32_t operationDepth_ = 0;
-    bool operationImmediate_ = false;
-    ct::Vector<ComPtr<ID3D12Resource>> operationStaging_;
-    ct::Vector<D3D12_RESOURCE_BARRIER> barriers_;
-    ct::Vector<ResolvePair> resolves_;
-    BoundTexture boundTextures_[kTextureSlots];
-    bool textureDirty_ = true;
-    PipelineHandle texturesPipeline_;
-    bool passOffscreen_ = false;
-    bool passSkipped_ = false;
     bool windowReady_ = false;
-    TargetFormats passFormats_;
-
-    PipelineHandle pipeline_;
-    PipelineHandle boundPipeline_;
-    BufferHandle vertexBuffers_[PipelineDesc::kMaxVertexBuffers];
-    std::uint32_t vertexOffsets_[PipelineDesc::kMaxVertexBuffers] = {};
-    BufferHandle indexBuffer_;
-    UniformBinding uniforms_[kUniformSlots];
-    std::uint32_t push_[kPushDwords] = {};
-    bool rootSet_ = false;
-    bool pushDirty_ = true;
     bool shaderModel68_ = false;
-    bool baseDirty_ = true;
-    std::int32_t baseVertex_ = 0;
-    std::uint32_t baseInstance_ = 0;
-    bool uniformDirty_ = true;
-    bool vertexDirty_ = true;
-    bool indexDirty_ = true;
 };
 
 } // namespace

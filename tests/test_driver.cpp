@@ -652,6 +652,78 @@ int linearToSrgb(double value)
     return static_cast<int>(c * 255.0 + 0.5);
 }
 
+void checkOddMipmaps(Driver* driver)
+{
+    const std::uint32_t sizes[2][2] = { { 45, 45 }, { 80, 45 } };
+    for (const auto& size: sizes)
+    {
+        const std::uint32_t width = size[0];
+        const std::uint32_t height = size[1];
+        ct::Vector<unsigned char> texels;
+        texels.resize(width * height * 4);
+        for (std::uint32_t y = 0; y < height; ++y)
+            for (std::uint32_t x = 0; x < width; ++x)
+            {
+                unsigned char* texel = texels.data() + (y * width + x) * 4;
+                texel[0] = static_cast<unsigned char>(x * 3);
+                texel[1] = static_cast<unsigned char>(y * 5);
+                texel[2] = static_cast<unsigned char>((x + y) * 2);
+                texel[3] = 255;
+            }
+        TextureDesc desc;
+        desc.format = TextureFormat::RGBA8;
+        desc.width = width;
+        desc.height = height;
+        desc.mipLevels = 0;
+        desc.usage = kTextureSampled;
+        desc.data = texels.data();
+        messages = 0;
+        const TextureHandle texture = driver->createTexture(desc);
+        CHECK(texture.valid());
+        driver->generateMipmaps(texture);
+        CHECK(messages == 0);
+        const std::uint32_t outWidth = width / 2;
+        const std::uint32_t outHeight = height / 2;
+        ct::Vector<unsigned char> mip;
+        mip.resize(outWidth * outHeight * 4);
+        RenderTarget target;
+        target.texture = texture;
+        target.mip = 1;
+        Rect rect;
+        rect.width = outWidth;
+        rect.height = outHeight;
+        CHECK(driver->readPixels(target, rect, mip.data()));
+        std::uint32_t wrong = 0;
+        for (std::uint32_t y = 0; y < outHeight; ++y)
+            for (std::uint32_t x = 0; x < outWidth; ++x)
+            {
+                const float sx = (x + 0.5f) * width / outWidth - 0.5f;
+                const float sy = (y + 0.5f) * height / outHeight - 0.5f;
+                int x0 = static_cast<int>(sx < 0 ? -1.0f : sx);
+                int y0 = static_cast<int>(sy < 0 ? -1.0f : sy);
+                const float fx = sx - x0;
+                const float fy = sy - y0;
+                const int xs[2] = { x0 < 0 ? 0 : x0,
+                    x0 + 1 >= static_cast<int>(width) ? static_cast<int>(width) - 1 : x0 + 1 };
+                const int ys[2] = { y0 < 0 ? 0 : y0,
+                    y0 + 1 >= static_cast<int>(height) ? static_cast<int>(height) - 1 : y0 + 1 };
+                for (int c = 0; c < 3; ++c)
+                {
+                    const float top = texels[(ys[0] * width + xs[0]) * 4 + c] * (1 - fx) +
+                                      texels[(ys[0] * width + xs[1]) * 4 + c] * fx;
+                    const float bottom = texels[(ys[1] * width + xs[0]) * 4 + c] * (1 - fx) +
+                                         texels[(ys[1] * width + xs[1]) * 4 + c] * fx;
+                    const float expected = top * (1 - fy) + bottom * fy;
+                    const float difference = mip[(y * outWidth + x) * 4 + c] - expected;
+                    if (difference < -1.5f || difference > 1.5f) ++wrong;
+                }
+            }
+        if (wrong) printf("odd mip %ux%u: %u wrong channels\n", width, height, wrong);
+        CHECK(wrong == 0);
+        driver->destroy(texture);
+    }
+}
+
 void checkSrgbMipmaps(Driver* driver)
 {
     const TextureType types[3] = { TextureType::Texture2D, TextureType::TextureCube,
@@ -1992,6 +2064,157 @@ void checkCommandLists(Driver* driver, PlatformWindow* window, BufferHandle quad
     for (TextureHandle cell: cells) driver->destroy(cell);
 }
 
+void recordIndirectCell(Driver* driver, CommandListHandle list, PipelineHandle pipeline,
+        BufferHandle quad, BufferHandle quadIndices, BufferHandle arguments,
+        BufferHandle indexedArguments, TextureHandle cell, std::uint32_t index,
+        std::uint32_t firstStride)
+{
+    driver->setCommandList(list);
+    const float shift = 0.0f;
+    RenderPassDesc pass;
+    pass.colors[0].texture = cell;
+    pass.colorCount = 1;
+    driver->beginRenderPass(pass);
+    driver->bindPipeline(pipeline);
+    driver->bindVertexBuffer(0, quad, 0);
+    driver->bindIndexBuffer(quadIndices);
+    const CellPush push = { 1.0f, static_cast<std::int32_t>(index * 10), index, 1 };
+    driver->setPushConstants(0, &shift, sizeof(shift));
+    driver->setPushConstants(4, &push, sizeof(push));
+    for (std::uint32_t step = 0; step < 200; ++step)
+    {
+        const std::uint32_t stride = firstStride + 8 * step;
+        driver->drawIndirect(arguments, 0, 1, stride);
+        driver->drawIndexedIndirect(indexedArguments, 0, 1, stride);
+    }
+    driver->endRenderPass();
+    driver->setCommandList(CommandListHandle());
+}
+
+void checkWorkerIndirect(Driver* driver, PlatformWindow* window, BufferHandle quad,
+        BufferHandle quadIndices)
+{
+    if (!driver->caps().commandLists || !driver->caps().indirectDraw) return;
+    messages = 0;
+    const ShaderHandle vertex = makeShader(driver, push_vert);
+    const ShaderHandle fragment = makeShader(driver, push_frag);
+    PipelineDesc desc;
+    desc.vertexShader = vertex;
+    desc.fragmentShader = fragment;
+    desc.vertexBuffers[0].stride = sizeof(float) * 2;
+    desc.vertexBufferCount = 1;
+    desc.attributeCount = 1;
+    desc.attributes[0].format = VertexFormat::Float2;
+    desc.targets.window = false;
+    desc.targets.colorCount = 1;
+    desc.targets.colors[0] = TextureFormat::RGBA8;
+    const PipelineHandle pipeline = driver->createPipeline(desc);
+
+    DrawIndirectCommand drawCommand;
+    drawCommand.vertexCount = 3;
+    unsigned char drawBytes[512] = {};
+    memcpy(drawBytes, &drawCommand, sizeof(drawCommand));
+    DrawIndexedIndirectCommand indexedCommand;
+    indexedCommand.indexCount = 6;
+    unsigned char indexedBytes[512] = {};
+    memcpy(indexedBytes, &indexedCommand, sizeof(indexedCommand));
+    BufferDesc argumentsDesc;
+    argumentsDesc.usage = BufferUsage::Indirect;
+    argumentsDesc.size = sizeof(drawBytes);
+    argumentsDesc.data = drawBytes;
+    const BufferHandle arguments = driver->createBuffer(argumentsDesc);
+    argumentsDesc.data = indexedBytes;
+    const BufferHandle indexedArguments = driver->createBuffer(argumentsDesc);
+
+    TextureHandle cells[2];
+    TextureDesc cellDesc;
+    cellDesc.width = 4;
+    cellDesc.height = 4;
+    cellDesc.format = TextureFormat::RGBA8;
+    cellDesc.usage = kTextureSampled | kTextureRenderTarget;
+    for (TextureHandle& cell: cells) cell = driver->createTexture(cellDesc);
+    CHECK(pipeline.valid() && arguments.valid() && indexedArguments.valid() && cells[1].valid());
+
+    pump(window);
+    driver->beginFrame();
+    const CommandListHandle first = driver->createCommandList();
+    const CommandListHandle second = driver->createCommandList();
+    CHECK(first.valid() && second.valid());
+    {
+        ct::Atomic<int> ready;
+        ct::Thread one(
+                [&]()
+                {
+                    ready.fetch_add(1);
+                    while (ready.load() < 2)
+                    {
+                    }
+                    recordIndirectCell(driver, first, pipeline, quad, quadIndices, arguments,
+                            indexedArguments, cells[0], 0, 20);
+                });
+        ct::Thread two(
+                [&]()
+                {
+                    ready.fetch_add(1);
+                    while (ready.load() < 2)
+                    {
+                    }
+                    recordIndirectCell(driver, second, pipeline, quad, quadIndices, arguments,
+                            indexedArguments, cells[1], 1, 24);
+                });
+        one.join();
+        two.join();
+    }
+    driver->endFrame();
+    driver->present();
+    CHECK(messages == 0);
+    if (messages) printf("unexpected: %s\n", lastMessage);
+    CHECK(wrongCells(driver, cells, 2) == 0);
+
+    driver->destroy(pipeline);
+    driver->destroy(vertex);
+    driver->destroy(fragment);
+    driver->destroy(arguments);
+    driver->destroy(indexedArguments);
+    for (TextureHandle cell: cells) driver->destroy(cell);
+}
+
+void checkListLimit(Driver* driver, PlatformWindow* window)
+{
+    if (driver->type() != DriverType::D3D12 || !driver->caps().commandLists) return;
+    messages = 0;
+    BufferDesc desc;
+    desc.usage = BufferUsage::Storage;
+    desc.size = 64;
+    const BufferHandle buffer = driver->createBuffer(desc);
+    CHECK(buffer.valid());
+    pump(window);
+    driver->beginFrame();
+    CommandListHandle last;
+    std::uint32_t created = 0;
+    for (;;)
+    {
+        const CommandListHandle list = driver->createCommandList();
+        if (!list.valid()) break;
+        last = list;
+        ++created;
+    }
+    CHECK(created > 100 && messages == 1);
+    messages = 0;
+    const std::uint32_t value = 7;
+    for (int round = 0; round < 40; ++round)
+    {
+        driver->updateBuffer(buffer, 0, &value, sizeof(value));
+        driver->waitCommandList(last);
+    }
+    CHECK(messages > 0);
+    driver->endFrame();
+    driver->present();
+    std::uint32_t read = 0;
+    CHECK(driver->readBuffer(buffer, 0, sizeof(read), &read) && read == value);
+    driver->destroy(buffer);
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -2428,14 +2651,12 @@ int main(int argc, char** argv)
         checkBindless(driver, window, quad, quadIndices);
         if (driver->caps().compute) checkBufferAddresses(driver, window);
         checkCommandLists(driver, window, quad, quadIndices);
-        if (!skipIf(useD3D12, "checkMemoryUsage",
-                    "Driver::memoryUsage is not done in the d3d12 driver yet"))
-            checkMemoryUsage(driver);
+        checkWorkerIndirect(driver, window, quad, quadIndices);
+        checkListLimit(driver, window);
+        checkMemoryUsage(driver);
         checkAliasing(driver, window);
         checkDepthTextures(driver, window);
-        if (!skipIf(useD3D12, "checkPipelineExtras",
-                    "specialization constants are not done in the d3d12 driver yet"))
-            checkPipelineExtras(driver, window);
+        checkPipelineExtras(driver, window);
         checkMeshShaders(driver, window, quad);
         checkRayQueries(driver, window);
 
@@ -2479,7 +2700,6 @@ int main(int argc, char** argv)
             driver->destroy(pushCompute);
         }
 
-        if (!skipIf(useD3D12, "specialization constants", "not done in the d3d12 driver yet"))
         {
             const ShaderHandle specVertex = makeShader(driver, spec_vert);
             const ShaderHandle specFragment = makeShader(driver, spec_frag);
@@ -2542,8 +2762,7 @@ int main(int argc, char** argv)
             driver->destroy(specVertex);
         }
 
-        if (driver->caps().compute && !skipIf(useD3D12, "compute specialization constants",
-                                              "not done in the d3d12 driver yet"))
+        if (driver->caps().compute)
         {
             const ShaderHandle specCompute = makeShader(driver, spec_comp);
             ComputePipelineDesc specDesc;
@@ -4276,6 +4495,7 @@ int main(int argc, char** argv)
         checkPitchedUploads(driver);
         checkRegionHeights(driver);
         checkSrgbMipmaps(driver);
+        checkOddMipmaps(driver);
         checkSameImageCopy(driver);
 
         {
@@ -7365,10 +7585,7 @@ int main(int argc, char** argv)
         destroyDriver(driver);
     }
 
-    if (!skipIf(useD3D12, "checkBlobCache",
-                "specialization constants and the pipeline cache are not done in the d3d12 driver "
-                "yet"))
-        checkBlobCache(desc, window);
+    checkBlobCache(desc, window);
     if (headlessMode) checkWindowColorSpace(desc, window);
 
     if (headlessMode)

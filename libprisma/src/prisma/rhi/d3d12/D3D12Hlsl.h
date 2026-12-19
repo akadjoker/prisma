@@ -3,6 +3,7 @@
 #include "prisma/rhi/Types.h"
 
 #include <ct/string.hpp>
+#include <ct/vector.hpp>
 
 namespace prisma
 {
@@ -19,9 +20,17 @@ struct ShaderReflection
     std::uint32_t storageWritten = 0;
     std::uint32_t storageImages = 0;
     bool vertexBase = false;
+    ct::Vector<std::uint32_t> constantIds;
 };
 
-bool spirvToHlsl(const ShaderDesc& desc, bool flipY, std::uint32_t* model,
+struct HlslOptions
+{
+    bool flipY = false;
+    const SpecializationConstant* constants = nullptr;
+    std::uint32_t constantCount = 0;
+};
+
+bool spirvToHlsl(const ShaderDesc& desc, const HlslOptions& options, std::uint32_t* model,
         ShaderReflection* reflection, ct::String* hlsl, ct::String* error);
 
 } // namespace d3d12

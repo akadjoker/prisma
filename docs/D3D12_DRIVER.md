@@ -78,6 +78,19 @@ so there are no copies of files, only two clones of one git history.
 - **Barriers made by the driver**: each buffer and texture subresource keeps its current `D3D12_RESOURCE_STATES`; before a
   pass, draw, dispatch, copy or readback the driver transitions what it uses (Vulkan's `imageBarrier`/`trackDispatch`
   logic); UAV barriers between dispatches that write and read the same resource.
+- **Command lists and queues** (stage 4): behaviour as `VulkanDriver` (segments, one thread per list, `waitCommandList`).
+  Compute and copy queues exist only when `DriverDesc::asyncQueues` is set; otherwise a Compute or Transfer list runs on
+  the direct queue. In a frame without command lists the driver keeps its global resource states. When the first list is
+  created in a frame, every resource not in COMMON is transitioned to COMMON, and from then on each segment tracks
+  states in its own table starting from COMMON and returns everything to COMMON when it closes, so a resource can move
+  between queues (copy queues only accept COMMON, COPY_SOURCE and COPY_DEST; compute lists never use PIXEL_SHADER_RESOURCE).
+  The last direct batch of a frame waits for every async queue used in the frame, so the direct fence still means the
+  whole frame is done.
+- **Specialization constants**: written into the SPIR-V by SPIRV-Cross before it makes HLSL; one variant per pipeline.
+- **Shader cache**: `DriverDesc::blobCache` stores compiled DXIL keyed by a hash of the HLSL and flags (D3D12 has no
+  pipeline cache the driver can serialise through vkd3d here); a damaged blob is discarded and rebuilt.
+- **Memory usage**: the driver's own byte count; on Windows the budget comes from DXGI. vkd3d has no DXGI, so there the
+  budget is 0 and `caps.memoryBudget` is false.
 - **Frames**: N frames in flight with a fence each, as the Vulkan driver; uploads through an UPLOAD-heap ring, readbacks
   through READBACK-heap buffers.
 - **Y**: prisma's Vulkan driver flips the viewport (negative height) to get GL's y-up clip space; D3D12's clip space is
@@ -115,6 +128,9 @@ so there are no copies of files, only two clones of one git history.
 - The depth of an MSAA pass is resolved by a full-screen draw that writes sample 0 (Vulkan's `SAMPLE_ZERO`), not by
   `ResolveSubresource`; see docs/PORTING.md.
 
+- Command-list tables (stage 4 fixes): resources are promoted from COMMON and decay back as Microsoft's implicit state transition rules allow instead of two explicit barriers per use; see PORTING.md. A segment that relied on decay is submitted in its own `ExecuteCommandLists`. Vulkan's `waitCommandList` on the frame list has no segment reserve as D3D12's now has (a main-list wait near 255 segments); not changed here.
+- The shader cache (`blobCache`) entries are never pruned by the driver: the callbacks own the storage, and an entry of an older dxc version is only skipped, never deleted.
+
 ## Stages
 
 Each stage is checked by `tests/test_driver.cpp` in a new `d3d12` mode (as `headless vulkan`), run hidden on the Renoir.
@@ -138,3 +154,6 @@ Each stage is checked by `tests/test_driver.cpp` in a new `d3d12` mode (as `head
 - 2026-12-19: tools installed and probed (above). Stage 1 not started.
 - 2026-12-19: stage 3 done on branch `d3d12` (uncommitted): compute, indirect draws and count, queries.
   Geometry shaders and tessellation stay off (SPIRV-Cross HLSL limits); see docs/notes/d3d12/d3d12-stage-3.md.
+- 2026-12-19: stage 4 done on branch `d3d12` (uncommitted): command lists on direct, compute and copy queues,
+  memoryUsage, specialization constants, shader (DXIL) cache, dual-source blending, deviceLost. Sample shading, multiple
+  windows, geometry shaders and tessellation stay off; see docs/notes/d3d12/d3d12-stage-4.md.

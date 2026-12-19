@@ -11,7 +11,7 @@ namespace prisma
 namespace d3d12
 {
 
-bool spirvToHlsl(const ShaderDesc& desc, bool flipY, std::uint32_t* model,
+bool spirvToHlsl(const ShaderDesc& desc, const HlslOptions& settings, std::uint32_t* model,
         ShaderReflection* reflection, ct::String* hlsl, ct::String* error)
 {
     if (!desc.spirv || desc.spirvSize == 0)
@@ -111,6 +111,23 @@ bool spirvToHlsl(const ShaderDesc& desc, bool flipY, std::uint32_t* model,
                     compiler.has_active_builtin(spv::BuiltInBaseInstance, spv::StorageClassInput);
         }
 
+        const SPIRV_CROSS_NAMESPACE::SmallVector<SPIRV_CROSS_NAMESPACE::SpecializationConstant>
+                specialized = compiler.get_specialization_constants();
+        for (std::size_t i = 0; i < specialized.size(); ++i)
+            reflection->constantIds.push_back(specialized[i].constant_id);
+        if (settings.constantCount > 0)
+        {
+            for (std::size_t i = 0; i < specialized.size(); ++i)
+            {
+                for (std::uint32_t c = 0; c < settings.constantCount; ++c)
+                {
+                    if (settings.constants[c].id != specialized[i].constant_id) continue;
+                    compiler.get_constant(specialized[i].id).m.c[0].r[0].u32 =
+                            settings.constants[c].u;
+                }
+            }
+        }
+
         SPIRV_CROSS_NAMESPACE::CompilerHLSL::Options options;
         options.shader_model = *model;
         options.force_storage_buffer_as_uav = true;
@@ -121,7 +138,7 @@ bool spirvToHlsl(const ShaderDesc& desc, bool flipY, std::uint32_t* model,
         compiler.set_hlsl_aux_buffer_binding(
                 SPIRV_CROSS_NAMESPACE::HLSL_AUX_BINDING_BASE_VERTEX_INSTANCE, kBaseRegister,
                 kPushSpace);
-        if (flipY)
+        if (settings.flipY)
         {
             SPIRV_CROSS_NAMESPACE::CompilerGLSL::Options common = compiler.get_common_options();
             common.vertex.flip_vert_y = true;

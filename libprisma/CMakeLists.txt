@@ -56,6 +56,9 @@ if(PRISMA_D3D12)
   target_include_directories(prisma SYSTEM PRIVATE ${PRISMA_D3D12_HEADERS})
   target_link_libraries(prisma PRIVATE spirv-cross-hlsl spirv-cross-glsl spirv-cross-core
                                        ${CMAKE_DL_LIBS})
+  if(WIN32)
+    target_link_libraries(prisma PRIVATE ole32)
+  endif()
   if(NOT MSVC)
     set_source_files_properties(src/prisma/rhi/d3d12/D3D12Hlsl.cpp
                                 PROPERTIES COMPILE_OPTIONS "-fexceptions")

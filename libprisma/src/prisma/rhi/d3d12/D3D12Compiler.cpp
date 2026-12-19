@@ -19,6 +19,13 @@ namespace prisma
 namespace d3d12
 {
 
+struct IDxcVersionInfo2Query : public IUnknown
+{
+    virtual HRESULT STDMETHODCALLTYPE GetVersion(UINT32* major, UINT32* minor) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetFlags(UINT32* flags) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetCommitInfo(UINT32* commits, char** hash) = 0;
+};
+
 namespace
 {
 
@@ -49,6 +56,21 @@ void closeLibrary(void* module)
 #endif
 }
 
+const std::uint32_t kCacheMagic = 0x58445036u;
+
+const GUID kIidVersionInfo2 = { 0xfb6904c4, 0x42f0, 0x4b62,
+    { 0x9c, 0x46, 0x98, 0x3a, 0xf7, 0xda, 0x7c, 0x83 } };
+const std::uint64_t kSeedA = 1469598103934665603ull;
+const std::uint64_t kSeedB = 0x9E3779B97F4A7C15ull;
+
+std::uint64_t hashBytes(const void* data, std::size_t size, std::uint64_t seed)
+{
+    const unsigned char* bytes = static_cast<const unsigned char*>(data);
+    std::uint64_t hash = seed;
+    for (std::size_t i = 0; i < size; ++i) hash = (hash ^ bytes[i]) * 1099511628211ull;
+    return hash;
+}
+
 const wchar_t* targetProfile(ShaderStage stage, std::uint32_t model)
 {
     switch (stage)
@@ -76,6 +98,19 @@ const wchar_t* targetProfile(ShaderStage stage, std::uint32_t model)
 }
 
 } // namespace
+
+ShaderCompiler::CacheKey ShaderCompiler::makeKey(const char* source, std::size_t size,
+        const wchar_t* profile, bool hlsl2021) const
+{
+    char flags[128] = {};
+    snprintf(flags, sizeof(flags), "%ls|%d|prisma.d3d12.dxil.1|dxc %u.%u.%u.%016llx", profile,
+            hlsl2021 ? 1 : 0, dxcMajor_, dxcMinor_, dxcCommits_,
+            static_cast<unsigned long long>(dxcCommit_));
+    CacheKey key;
+    key.hashA = hashBytes(flags, strlen(flags), hashBytes(source, size, kSeedA));
+    key.hashB = hashBytes(flags, strlen(flags), hashBytes(source, size, kSeedB));
+    return key;
+}
 
 ShaderCompiler::~ShaderCompiler()
 {
@@ -133,11 +168,48 @@ bool ShaderCompiler::load(ct::String* error)
     }
     utils_ = utils;
     compiler_ = compiler;
+    readVersion();
     return true;
 }
 
-bool ShaderCompiler::compile(const ShaderDesc& desc, bool flipY, ShaderReflection* reflection,
-        ct::Vector<unsigned char>* dxil, ct::String* hlsl, ct::String* error)
+void ShaderCompiler::readVersion()
+{
+    IDxcVersionInfo2Query* info = nullptr;
+    if (FAILED(static_cast<IDxcCompiler3*>(compiler_)->QueryInterface(kIidVersionInfo2,
+                reinterpret_cast<void**>(&info))) ||
+            !info)
+        return;
+    UINT32 major = 0;
+    UINT32 minor = 0;
+    UINT32 commits = 0;
+    char* commit = nullptr;
+    if (SUCCEEDED(info->GetVersion(&major, &minor)) &&
+            SUCCEEDED(info->GetCommitInfo(&commits, &commit)) && commit)
+    {
+        dxcMajor_ = major;
+        dxcMinor_ = minor;
+        dxcCommits_ = commits;
+        dxcCommit_ = hashBytes(commit, strlen(commit), kSeedA);
+        versionKnown_ = true;
+    }
+#ifdef _WIN32
+    if (commit) CoTaskMemFree(commit);
+#else
+    if (commit) free(commit);
+#endif
+    info->Release();
+}
+
+bool ShaderCompiler::compatibleHeader(const CacheHeader& header) const
+{
+    return versionKnown_ && header.magic == kCacheMagic && header.dxcMajor == dxcMajor_ &&
+           header.dxcMinor == dxcMinor_ && header.dxcCommits == dxcCommits_ &&
+           header.dxcCommit == dxcCommit_;
+}
+
+bool ShaderCompiler::compile(const ShaderDesc& desc, const HlslOptions& options,
+        ShaderReflection* reflection, ct::Vector<unsigned char>* dxil, ct::String* hlsl,
+        ct::String* error)
 {
     if (!compiler_)
     {
@@ -145,7 +217,7 @@ bool ShaderCompiler::compile(const ShaderDesc& desc, bool flipY, ShaderReflectio
         return false;
     }
     std::uint32_t model = 60;
-    if (!spirvToHlsl(desc, flipY, &model, reflection, hlsl, error))
+    if (!spirvToHlsl(desc, options, &model, reflection, hlsl, error))
     {
         if (!strstr(error->c_str(), "SM < 6.7")) return false;
         if (!model67_)
@@ -156,13 +228,13 @@ bool ShaderCompiler::compile(const ShaderDesc& desc, bool flipY, ShaderReflectio
         }
         model = 67;
         error->clear();
-        if (!spirvToHlsl(desc, flipY, &model, reflection, hlsl, error)) return false;
+        if (!spirvToHlsl(desc, options, &model, reflection, hlsl, error)) return false;
     }
     if (model68_ && desc.stage == ShaderStage::Vertex && reflection->vertexBase)
     {
         model = 68;
         error->clear();
-        if (!spirvToHlsl(desc, flipY, &model, reflection, hlsl, error)) return false;
+        if (!spirvToHlsl(desc, options, &model, reflection, hlsl, error)) return false;
     }
     return compileHlsl(hlsl->data(), hlsl->size(), targetProfile(desc.stage, model), false, dxil,
             error);
@@ -176,6 +248,60 @@ bool ShaderCompiler::compileHlsl(const char* source, std::size_t size, const wch
         *error = "the shader compiler is not loaded";
         return false;
     }
+    CacheKey key;
+    const bool cached = versionKnown_ && (blobs_.retrieve || blobs_.insert);
+    if (cached)
+    {
+        key = makeKey(source, size, profile, hlsl2021);
+        if (loadCached(key, dxil)) return true;
+    }
+    if (!compileUncached(source, size, profile, hlsl2021, dxil, error)) return false;
+    if (cached) storeCached(key, *dxil);
+    return true;
+}
+
+bool ShaderCompiler::loadCached(const CacheKey& key, ct::Vector<unsigned char>* dxil)
+{
+    if (!blobs_.retrieve) return false;
+    unsigned char probe = 0;
+    const std::size_t size = blobs_.retrieve(blobs_.user, &key, sizeof(key), &probe, 0);
+    if (size <= sizeof(CacheHeader)) return false;
+    ct::Vector<unsigned char> blob;
+    blob.resize(size);
+    if (blobs_.retrieve(blobs_.user, &key, sizeof(key), blob.data(), size) != size) return false;
+    CacheHeader header;
+    memcpy(&header, blob.data(), sizeof(header));
+    const unsigned char* payload = blob.data() + sizeof(header);
+    const std::size_t payloadSize = size - sizeof(header);
+    if (!compatibleHeader(header) || header.size != payloadSize ||
+            header.hash != hashBytes(payload, payloadSize, kSeedA))
+        return false;
+    dxil->resize(payloadSize);
+    memcpy(dxil->data(), payload, payloadSize);
+    return true;
+}
+
+void ShaderCompiler::storeCached(const CacheKey& key, const ct::Vector<unsigned char>& dxil)
+{
+    if (!blobs_.insert) return;
+    ct::Vector<unsigned char> blob;
+    blob.resize(sizeof(CacheHeader) + dxil.size());
+    CacheHeader header;
+    header.magic = kCacheMagic;
+    header.dxcMajor = dxcMajor_;
+    header.dxcMinor = dxcMinor_;
+    header.dxcCommits = dxcCommits_;
+    header.dxcCommit = dxcCommit_;
+    header.size = dxil.size();
+    header.hash = hashBytes(dxil.data(), dxil.size(), kSeedA);
+    memcpy(blob.data(), &header, sizeof(header));
+    memcpy(blob.data() + sizeof(header), dxil.data(), dxil.size());
+    blobs_.insert(blobs_.user, &key, sizeof(key), blob.data(), blob.size());
+}
+
+bool ShaderCompiler::compileUncached(const char* source, std::size_t size, const wchar_t* profile,
+        bool hlsl2021, ct::Vector<unsigned char>* dxil, ct::String* error)
+{
     const wchar_t* arguments[] = { L"-E", L"main", L"-T", profile, L"-HV", L"2021" };
     DxcBuffer buffer;
     buffer.Ptr = source;
