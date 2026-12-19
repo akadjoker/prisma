@@ -167,3 +167,8 @@ Each stage is checked by `tests/test_driver.cpp` in a new `d3d12` mode (as `head
   `gl_in[i].gl_Position`; `caps.geometryShaders` true; flip of texture targets before each `Append`. test_driver d3d12
   1165/0/2 (geometry runs), vulkan 1252/0/0, gl 1206/0/0; see docs/notes/d3d12/d3d12-geometry.md. Tessellation and
   multiple windows stay off.
+- 2026-12-19: pipeline fixes (uncommitted): a fragment shader that reads fewer vertex outputs than the vertex shader
+  writes no longer fails `CreateGraphicsPipelineState` (E_INVALIDARG): the last pre-raster stage is rebuilt with the
+  unread outputs as private variables. The fragment shader is optional on gl, vulkan and d3d12 (depth-only pipelines).
+  test_driver d3d12 1175/0/2, vulkan 1262/0/0, gl 1216/0/0, gl web 942/0/1, gles 1173/0/1; see
+  docs/notes/d3d12/d3d12-pipeline-fixes.md.

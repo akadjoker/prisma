@@ -1896,7 +1896,7 @@ public:
                 "device allows");
             return false;
         }
-        if (!vertex || (!fragment && desc.feedbackVaryingCount == 0) || badGeometry ||
+        if (!vertex || (desc.fragmentShader.valid() && !fragment) || badGeometry ||
                 desc.attributeCount > PipelineDesc::kMaxAttributes ||
                 desc.uniformBlockCount > PipelineDesc::kMaxUniformBlocks ||
                 desc.textureCount > PipelineDesc::kMaxTextures ||
@@ -1984,7 +1984,7 @@ public:
                 desc.tessEvalShader.valid()
                         ? shaders_.get(handleCast<ShaderSlot>(desc.tessEvalShader))
                         : nullptr;
-        if (!vertex || (!fragment && desc.feedbackVaryingCount == 0) ||
+        if (!vertex || (desc.fragmentShader.valid() && !fragment) ||
                 (desc.geometryShader.valid() && !geometry) ||
                 (desc.tessControlShader.valid() && !control) ||
                 (desc.tessEvalShader.valid() && !evaluation))
@@ -4574,12 +4574,17 @@ private:
     ct::Vector<unsigned char> uploadScratch_;
     GLuint emptyFragment_ = 0;
 
-    // WebGL links no program without a fragment shader, feedback ones included.
+    // OpenGL ES 3.0 and WebGL link no program without a fragment shader. ES links only shaders of
+    // one version, the one shaderDesc picks for the context.
     GLuint emptyFragmentShader()
     {
         if (emptyFragment_ != 0) return emptyFragment_;
 #ifdef PRISMA_GLES
         const char* source = "#version 300 es\nvoid main() {}\n";
+        if (caps_.versionMajor > 3 || caps_.versionMinor >= 2)
+            source = "#version 320 es\nvoid main() {}\n";
+        else if (caps_.versionMinor == 1)
+            source = "#version 310 es\nvoid main() {}\n";
 #else
         const char* source = "#version 330 core\nvoid main() {}\n";
 #endif

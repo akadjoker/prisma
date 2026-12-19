@@ -17,6 +17,7 @@
 #include "fill.comp.h"
 #include "flat.frag.h"
 #include "flat.vert.h"
+#include "frag_coord.frag.h"
 #include "instanced.frag.h"
 #include "instanced.vert.h"
 #include "limits.frag.h"
@@ -1033,6 +1034,153 @@ void checkDepthCopy(Driver* driver, PlatformWindow* window)
     destroyDepthProbe(driver, probe);
 }
 
+void checkDepthOnly(Driver* driver, PlatformWindow* window)
+{
+    const DepthProbe probe = makeDepthProbe(driver);
+    const float kWedge[6] = { -1.0f, -1.0f, 1.0f, 0.0f, -1.0f, 1.0f };
+    BufferDesc bufferDesc;
+    bufferDesc.size = sizeof(kWedge);
+    bufferDesc.data = kWedge;
+    const BufferHandle wedge = driver->createBuffer(bufferDesc);
+    const ShaderHandle plainVertex = makeShader(driver, plain_vert);
+    PipelineDesc wedgeDesc;
+    wedgeDesc.vertexShader = plainVertex;
+    wedgeDesc.vertexBuffers[0].stride = sizeof(float) * 2;
+    wedgeDesc.vertexBufferCount = 1;
+    wedgeDesc.attributeCount = 1;
+    wedgeDesc.attributes[0].format = VertexFormat::Float2;
+    wedgeDesc.depthTest = true;
+    wedgeDesc.targets.window = false;
+    wedgeDesc.targets.colorCount = 0;
+    wedgeDesc.targets.depth = TextureFormat::Depth32F;
+    const PipelineHandle wedgePipeline = driver->createPipeline(wedgeDesc);
+    CHECK(wedge.valid() && wedgePipeline.valid());
+
+    TextureDesc desc;
+    desc.width = 64;
+    desc.height = 64;
+    desc.usage = kTextureSampled | kTextureRenderTarget;
+    const TextureHandle view = driver->createTexture(desc);
+    desc.format = TextureFormat::Depth32F;
+    const TextureHandle depth = driver->createTexture(desc);
+    CHECK(view.valid() && depth.valid());
+
+    RenderPassDesc depthPass;
+    depthPass.depth.texture = depth;
+    depthPass.clearDepth = 1.0f;
+
+    messages = 0;
+    pump(window);
+    driver->beginFrame();
+    driver->beginRenderPass(depthPass);
+    driver->bindPipeline(wedgePipeline);
+    driver->bindVertexBuffer(0, wedge, 0);
+    driver->draw(3, 0);
+    driver->endRenderPass();
+    drawDepthProbe(driver, probe, view, depth);
+    driver->endFrame();
+    driver->present();
+    CHECK(messages == 0);
+    if (messages) printf("unexpected: %s\n", lastMessage);
+
+    unsigned char texels[64 * 64 * 4] = {};
+    RenderTarget target;
+    target.texture = view;
+    Rect rect;
+    rect.width = 64;
+    rect.height = 64;
+    CHECK(driver->readPixels(target, rect, texels));
+    int insideCount = 0;
+    int outsideCount = 0;
+    int between = 0;
+    for (int i = 0; i < 64 * 64; ++i)
+    {
+        const int value = texels[i * 4];
+        if (value >= 126 && value <= 130) ++insideCount;
+        else if (value >= 254)
+            ++outsideCount;
+        else
+            ++between;
+    }
+    CHECK(insideCount > 500 && outsideCount > 500 && between == 0);
+    if (insideCount <= 500 || outsideCount <= 500 || between)
+        printf("depth-only pipeline: %d at 0.5, %d at 1.0, %d other\n", insideCount, outsideCount,
+                between);
+
+    driver->destroy(depth);
+    driver->destroy(view);
+    driver->destroy(wedgePipeline);
+    driver->destroy(plainVertex);
+    driver->destroy(wedge);
+    destroyDepthProbe(driver, probe);
+}
+
+void checkUnreadVaryings(Driver* driver, PlatformWindow* window)
+{
+    BufferDesc bufferDesc;
+    bufferDesc.size = sizeof(kCoveringTriangle);
+    bufferDesc.data = kCoveringTriangle;
+    const BufferHandle covering = driver->createBuffer(bufferDesc);
+    const ShaderHandle vertex = makeShader(driver, textured_vert);
+    const ShaderHandle fragment = makeShader(driver, frag_coord_frag);
+    PipelineDesc pipelineDesc;
+    pipelineDesc.vertexShader = vertex;
+    pipelineDesc.fragmentShader = fragment;
+    pipelineDesc.vertexBuffers[0].stride = sizeof(float) * 2;
+    pipelineDesc.vertexBufferCount = 1;
+    pipelineDesc.attributeCount = 1;
+    pipelineDesc.attributes[0].format = VertexFormat::Float2;
+    pipelineDesc.targets.window = false;
+    pipelineDesc.targets.colorCount = 1;
+    pipelineDesc.targets.colors[0] = TextureFormat::RGBA8;
+    const PipelineHandle pipeline = driver->createPipeline(pipelineDesc);
+    TextureDesc desc;
+    desc.width = 32;
+    desc.height = 32;
+    desc.usage = kTextureRenderTarget;
+    const TextureHandle color = driver->createTexture(desc);
+    CHECK(covering.valid() && pipeline.valid() && color.valid());
+
+    RenderPassDesc pass;
+    pass.colors[0].texture = color;
+    pass.colorCount = 1;
+    messages = 0;
+    pump(window);
+    driver->beginFrame();
+    driver->beginRenderPass(pass);
+    driver->bindPipeline(pipeline);
+    driver->bindVertexBuffer(0, covering, 0);
+    driver->draw(3, 0);
+    driver->endRenderPass();
+    driver->endFrame();
+    driver->present();
+    CHECK(messages == 0);
+    if (messages) printf("unexpected: %s\n", lastMessage);
+
+    unsigned char texels[32 * 32 * 4] = {};
+    RenderTarget target;
+    target.texture = color;
+    Rect rect;
+    rect.width = 32;
+    rect.height = 32;
+    CHECK(driver->readPixels(target, rect, texels));
+    bool right = true;
+    for (int i = 0; i < 32 * 32; ++i)
+    {
+        const bool left = i % 32 < 16;
+        right = right && texels[i * 4] == (left ? 255 : 0) &&
+                texels[i * 4 + 1] == (left ? 0 : 255) && texels[i * 4 + 3] == 255;
+    }
+    CHECK(right);
+    if (!right) printf("fragment shader that reads no vertex output: wrong colours\n");
+
+    driver->destroy(color);
+    driver->destroy(pipeline);
+    driver->destroy(fragment);
+    driver->destroy(vertex);
+    driver->destroy(covering);
+}
+
 void checkDepthTextures(Driver* driver, PlatformWindow* window)
 {
     if (driver->caps().maxSamples >= 4)
@@ -1041,6 +1189,8 @@ void checkDepthTextures(Driver* driver, PlatformWindow* window)
         checkDepthResolve(driver, window, TextureFormat::Depth24Stencil8);
     }
     checkDepthCopy(driver, window);
+    checkDepthOnly(driver, window);
+    checkUnreadVaryings(driver, window);
 }
 
 void checkSameImageCopy(Driver* driver)
