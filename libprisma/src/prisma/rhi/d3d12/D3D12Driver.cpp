@@ -4430,6 +4430,7 @@ private:
         caps_.maxComputeInvocations = D3D12_CS_THREAD_GROUP_MAX_THREADS_PER_GROUP;
         caps_.maxComputeOutputResources =
                 ComputePipelineDesc::kMaxStorageBuffers + ComputePipelineDesc::kMaxStorageTextures;
+        caps_.geometryShaders = true;
         caps_.baseVertex = true;
         caps_.baseInstance = true;
         caps_.pipelineCache = true;

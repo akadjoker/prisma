@@ -62,7 +62,7 @@ static class Tutorial13
 
         if (!ZP.zp_caps_geometry_shaders())
         {
-            Console.WriteLine("SKIP: Tutorial13: this backend has no geometry shader stage in prisma (an open gap in the Direct3D 12 backend; Direct3D 12 itself supports it), so the explode shader cannot run here. Use gl or vulkan.");
+            Console.WriteLine("SKIP: Tutorial13: this device has no geometry shader stage, so the explode shader cannot run here.");
             ZP.zp_close();
             return 0;
         }

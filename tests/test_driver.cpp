@@ -6711,12 +6711,7 @@ int main(int argc, char** argv)
             }
         }
 
-        if (!skipIf(useD3D12, "geometry shaders",
-                    "SPIRV-Cross HLSL does not declare the gl_in block that glslang geometry "
-                    "shaders "
-                    "read, so dxc rejects them and caps.geometryShaders is false in the d3d12 "
-                    "driver"))
-            CHECK(driver->caps().geometryShaders || desc.webProfile);
+        CHECK(driver->caps().geometryShaders || desc.webProfile);
         if (driver->caps().geometryShaders)
         {
             const ShaderHandle pointsGeometry = makeShader(driver, points_geom);
