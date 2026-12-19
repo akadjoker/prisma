@@ -13,6 +13,14 @@ if grep -n '\bout ' "$here/ZPrisma.cs"; then
     echo "genbind: an out parameter is left in ZPrisma.cs" >&2
     exit 1
 fi
+# a count or capacity that follows an array is clamped to the length of the array the VM holds (a null array gives 0)
+python3 -I "$here/tools/clampcounts.py" "$here/gen/zprisma_thunks.cpp"
+arrays=$(grep -o 'n::arr<' "$here/gen/zprisma_thunks.cpp" | wc -l)
+clamped=$(grep -o 'n::arrLen<' "$here/gen/zprisma_thunks.cpp" | wc -l)
+if [ "$arrays" != "$clamped" ]; then
+    echo "genbind: $arrays arrays in the thunks but $clamped clamps" >&2
+    exit 1
+fi
 if command -v clang-format >/dev/null 2>&1; then
     clang-format -i "$here/gen/zprisma_thunks.cpp"
 fi

@@ -7,6 +7,8 @@ namespace n = zvm::nat;
 
 namespace
 {
+inline int32_t clampCount(int32_t count, int32_t length) { return count < length ? count : length; }
+
 void t_zp_set_headless(Slot* a) { zp_set_headless(a[0].u64 != 0); }
 
 void t_zp_set_async_queues(Slot* a) { zp_set_async_queues(a[0].u64 != 0); }
@@ -32,7 +34,8 @@ void t_zp_close(Slot*) { zp_close(); }
 
 void t_zp_error(Slot* a)
 {
-    n::setInt(a[0], zp_error(n::arr<unsigned char>(a[0]), zc::cnum(a[1].i32)));
+    const int32_t c1 = clampCount(a[1].i32, n::arrLen<unsigned char>(a[0]));
+    n::setInt(a[0], zp_error(n::arr<unsigned char>(a[0]), c1));
 }
 
 void t_zp_driver_type(Slot* a) { n::setInt(a[0], zp_driver_type()); }
@@ -243,26 +246,30 @@ void t_zp_buffer_create(Slot* a)
 
 void t_zp_buffer_update_f32(Slot* a)
 {
+    const int32_t c3 = clampCount(a[3].i32, n::arrLen<float>(a[2]));
     zp_buffer_update_f32(static_cast<unsigned int>(a[0].i32), zc::cnum(a[1].i32),
-            n::arr<float>(a[2]), zc::cnum(a[3].i32));
+            n::arr<float>(a[2]), c3);
 }
 
 void t_zp_buffer_update_i32(Slot* a)
 {
+    const int32_t c3 = clampCount(a[3].i32, n::arrLen<int>(a[2]));
     zp_buffer_update_i32(static_cast<unsigned int>(a[0].i32), zc::cnum(a[1].i32), n::arr<int>(a[2]),
-            zc::cnum(a[3].i32));
+            c3);
 }
 
 void t_zp_buffer_update_u16(Slot* a)
 {
+    const int32_t c3 = clampCount(a[3].i32, n::arrLen<unsigned short>(a[2]));
     zp_buffer_update_u16(static_cast<unsigned int>(a[0].i32), zc::cnum(a[1].i32),
-            n::arr<unsigned short>(a[2]), zc::cnum(a[3].i32));
+            n::arr<unsigned short>(a[2]), c3);
 }
 
 void t_zp_buffer_update_u8(Slot* a)
 {
+    const int32_t c3 = clampCount(a[3].i32, n::arrLen<unsigned char>(a[2]));
     zp_buffer_update_u8(static_cast<unsigned int>(a[0].i32), zc::cnum(a[1].i32),
-            n::arr<unsigned char>(a[2]), zc::cnum(a[3].i32));
+            n::arr<unsigned char>(a[2]), c3);
 }
 
 void t_zp_buffer_map(Slot* a)
@@ -273,22 +280,26 @@ void t_zp_buffer_map(Slot* a)
 
 void t_zp_buffer_map_write_f32(Slot* a)
 {
-    zp_buffer_map_write_f32(zc::cnum(a[0].i32), n::arr<float>(a[1]), zc::cnum(a[2].i32));
+    const int32_t c2 = clampCount(a[2].i32, n::arrLen<float>(a[1]));
+    zp_buffer_map_write_f32(zc::cnum(a[0].i32), n::arr<float>(a[1]), c2);
 }
 
 void t_zp_buffer_map_write_i32(Slot* a)
 {
-    zp_buffer_map_write_i32(zc::cnum(a[0].i32), n::arr<int>(a[1]), zc::cnum(a[2].i32));
+    const int32_t c2 = clampCount(a[2].i32, n::arrLen<int>(a[1]));
+    zp_buffer_map_write_i32(zc::cnum(a[0].i32), n::arr<int>(a[1]), c2);
 }
 
 void t_zp_buffer_map_write_u16(Slot* a)
 {
-    zp_buffer_map_write_u16(zc::cnum(a[0].i32), n::arr<unsigned short>(a[1]), zc::cnum(a[2].i32));
+    const int32_t c2 = clampCount(a[2].i32, n::arrLen<unsigned short>(a[1]));
+    zp_buffer_map_write_u16(zc::cnum(a[0].i32), n::arr<unsigned short>(a[1]), c2);
 }
 
 void t_zp_buffer_map_write_u8(Slot* a)
 {
-    zp_buffer_map_write_u8(zc::cnum(a[0].i32), n::arr<unsigned char>(a[1]), zc::cnum(a[2].i32));
+    const int32_t c2 = clampCount(a[2].i32, n::arrLen<unsigned char>(a[1]));
+    zp_buffer_map_write_u8(zc::cnum(a[0].i32), n::arr<unsigned char>(a[1]), c2);
 }
 
 void t_zp_buffer_unmap(Slot* a) { zp_buffer_unmap(static_cast<unsigned int>(a[0].i32)); }
@@ -321,11 +332,12 @@ void t_zp_texture_create(Slot* a)
 
 void t_zp_texture_create_ex(Slot* a)
 {
+    const int32_t c10 = clampCount(a[10].i32, n::arrLen<int>(a[9]));
     n::setInt(a[0],
             static_cast<int32_t>(zp_texture_create_ex(zc::cnum(a[0].i32), zc::cnum(a[1].i32),
                     zc::cnum(a[2].i32), zc::cnum(a[3].i32), zc::cnum(a[4].i32), zc::cnum(a[5].i32),
                     zc::cnum(a[6].i32), zc::cnum(a[7].i32), static_cast<unsigned int>(a[8].i32),
-                    n::arr<int>(a[9]), zc::cnum(a[10].i32))));
+                    n::arr<int>(a[9]), c10)));
 }
 
 void t_zp_texture_prepare(Slot* a)
@@ -343,43 +355,49 @@ void t_zp_texture_view(Slot* a)
 
 void t_zp_texture_update(Slot* a)
 {
+    const int32_t c4 = clampCount(a[4].i32, n::arrLen<unsigned char>(a[3]));
     zp_texture_update(static_cast<unsigned int>(a[0].i32), zc::cnum(a[1].i32), zc::cnum(a[2].i32),
-            n::arr<unsigned char>(a[3]), zc::cnum(a[4].i32));
+            n::arr<unsigned char>(a[3]), c4);
 }
 
 void t_zp_texture_update_region(Slot* a)
 {
+    const int32_t c8 = clampCount(a[8].i32, n::arrLen<unsigned char>(a[7]));
     zp_texture_update_region(static_cast<unsigned int>(a[0].i32), zc::cnum(a[1].i32),
             zc::cnum(a[2].i32), zc::cnum(a[3].i32), zc::cnum(a[4].i32), zc::cnum(a[5].i32),
-            zc::cnum(a[6].i32), n::arr<unsigned char>(a[7]), zc::cnum(a[8].i32));
+            zc::cnum(a[6].i32), n::arr<unsigned char>(a[7]), c8);
 }
 
 void t_zp_texture_update_region_ex(Slot* a)
 {
+    const int32_t c11 = clampCount(a[11].i32, n::arrLen<unsigned char>(a[10]));
     zp_texture_update_region_ex(static_cast<unsigned int>(a[0].i32), zc::cnum(a[1].i32),
             zc::cnum(a[2].i32), zc::cnum(a[3].i32), zc::cnum(a[4].i32), zc::cnum(a[5].i32),
             zc::cnum(a[6].i32), zc::cnum(a[7].i32), zc::cnum(a[8].i32), zc::cnum(a[9].i32),
-            n::arr<unsigned char>(a[10]), zc::cnum(a[11].i32));
+            n::arr<unsigned char>(a[10]), c11);
 }
 
 void t_zp_texture_update_f32(Slot* a)
 {
+    const int32_t c4 = clampCount(a[4].i32, n::arrLen<float>(a[3]));
     zp_texture_update_f32(static_cast<unsigned int>(a[0].i32), zc::cnum(a[1].i32),
-            zc::cnum(a[2].i32), n::arr<float>(a[3]), zc::cnum(a[4].i32));
+            zc::cnum(a[2].i32), n::arr<float>(a[3]), c4);
 }
 
 void t_zp_texture_update_region_f32(Slot* a)
 {
+    const int32_t c8 = clampCount(a[8].i32, n::arrLen<float>(a[7]));
     zp_texture_update_region_f32(static_cast<unsigned int>(a[0].i32), zc::cnum(a[1].i32),
             zc::cnum(a[2].i32), zc::cnum(a[3].i32), zc::cnum(a[4].i32), zc::cnum(a[5].i32),
-            zc::cnum(a[6].i32), n::arr<float>(a[7]), zc::cnum(a[8].i32));
+            zc::cnum(a[6].i32), n::arr<float>(a[7]), c8);
 }
 
 void t_zp_texture_update_region_i32(Slot* a)
 {
+    const int32_t c8 = clampCount(a[8].i32, n::arrLen<int>(a[7]));
     zp_texture_update_region_i32(static_cast<unsigned int>(a[0].i32), zc::cnum(a[1].i32),
             zc::cnum(a[2].i32), zc::cnum(a[3].i32), zc::cnum(a[4].i32), zc::cnum(a[5].i32),
-            zc::cnum(a[6].i32), n::arr<int>(a[7]), zc::cnum(a[8].i32));
+            zc::cnum(a[6].i32), n::arr<int>(a[7]), c8);
 }
 
 void t_zp_texture_generate_mipmaps(Slot* a)
@@ -444,8 +462,8 @@ void t_zp_shader_load(Slot* a)
 
 void t_zp_shader_load_memory(Slot* a)
 {
-    n::setInt(a[0], static_cast<int32_t>(zp_shader_load_memory(n::arr<unsigned char>(a[0]),
-                            zc::cnum(a[1].i32))));
+    const int32_t c1 = clampCount(a[1].i32, n::arrLen<unsigned char>(a[0]));
+    n::setInt(a[0], static_cast<int32_t>(zp_shader_load_memory(n::arr<unsigned char>(a[0]), c1)));
 }
 
 void t_zp_shader_destroy(Slot* a) { zp_shader_destroy(static_cast<unsigned int>(a[0].i32)); }
@@ -644,12 +662,14 @@ void t_zp_blend_constants(Slot* a)
 
 void t_zp_set_push_constants_f32(Slot* a)
 {
-    zp_set_push_constants_f32(zc::cnum(a[0].i32), n::arr<float>(a[1]), zc::cnum(a[2].i32));
+    const int32_t c2 = clampCount(a[2].i32, n::arrLen<float>(a[1]));
+    zp_set_push_constants_f32(zc::cnum(a[0].i32), n::arr<float>(a[1]), c2);
 }
 
 void t_zp_set_push_constants_i32(Slot* a)
 {
-    zp_set_push_constants_i32(zc::cnum(a[0].i32), n::arr<int>(a[1]), zc::cnum(a[2].i32));
+    const int32_t c2 = clampCount(a[2].i32, n::arrLen<int>(a[1]));
+    zp_set_push_constants_i32(zc::cnum(a[0].i32), n::arr<int>(a[1]), c2);
 }
 
 void t_zp_push_debug_group(Slot* a) { zp_push_debug_group(n::cstr(a + 0)); }
@@ -685,10 +705,10 @@ void t_zp_swapchain_height(Slot* a)
 
 void t_zp_swapchain_read_pixels(Slot* a)
 {
-    n::setUnsigned(a[0],
-            zp_swapchain_read_pixels(static_cast<unsigned int>(a[0].i32), zc::cnum(a[1].i32),
-                    zc::cnum(a[2].i32), zc::cnum(a[3].i32), zc::cnum(a[4].i32),
-                    n::arr<unsigned char>(a[5]), zc::cnum(a[6].i32)));
+    const int32_t c6 = clampCount(a[6].i32, n::arrLen<unsigned char>(a[5]));
+    n::setUnsigned(a[0], zp_swapchain_read_pixels(static_cast<unsigned int>(a[0].i32),
+                                 zc::cnum(a[1].i32), zc::cnum(a[2].i32), zc::cnum(a[3].i32),
+                                 zc::cnum(a[4].i32), n::arr<unsigned char>(a[5]), c6));
 }
 
 void t_zp_bind_pipeline(Slot* a) { zp_bind_pipeline(static_cast<unsigned int>(a[0].i32)); }
@@ -814,9 +834,11 @@ void t_zp_accel_top(Slot* a)
 
 void t_zp_accel_build_top(Slot* a)
 {
+    const int32_t c2 = clampCount(a[2].i32, n::arrLen<float>(a[1]));
+    const int32_t c4 = clampCount(a[4].i32, n::arrLen<int>(a[3]));
     n::setUnsigned(a[0],
-            zp_accel_build_top(static_cast<unsigned int>(a[0].i32), n::arr<float>(a[1]),
-                    zc::cnum(a[2].i32), n::arr<int>(a[3]), zc::cnum(a[4].i32), zc::cnum(a[5].i32)));
+            zp_accel_build_top(static_cast<unsigned int>(a[0].i32), n::arr<float>(a[1]), c2,
+                    n::arr<int>(a[3]), c4, zc::cnum(a[5].i32)));
 }
 
 void t_zp_accel_refit(Slot* a) { zp_accel_refit(static_cast<unsigned int>(a[0].i32)); }
@@ -830,21 +852,24 @@ void t_zp_bind_accel(Slot* a)
 
 void t_zp_read_pixels(Slot* a)
 {
+    const int32_t c6 = clampCount(a[6].i32, n::arrLen<unsigned char>(a[5]));
     n::setUnsigned(a[0], zp_read_pixels(static_cast<unsigned int>(a[0].i32), zc::cnum(a[1].i32),
                                  zc::cnum(a[2].i32), zc::cnum(a[3].i32), zc::cnum(a[4].i32),
-                                 n::arr<unsigned char>(a[5]), zc::cnum(a[6].i32)));
+                                 n::arr<unsigned char>(a[5]), c6));
 }
 
 void t_zp_read_buffer_f32(Slot* a)
 {
+    const int32_t c3 = clampCount(a[3].i32, n::arrLen<float>(a[2]));
     n::setUnsigned(a[0], zp_read_buffer_f32(static_cast<unsigned int>(a[0].i32), zc::cnum(a[1].i32),
-                                 n::arr<float>(a[2]), zc::cnum(a[3].i32), zc::cnum(a[4].i32)));
+                                 n::arr<float>(a[2]), c3, zc::cnum(a[4].i32)));
 }
 
 void t_zp_read_buffer_i32(Slot* a)
 {
+    const int32_t c3 = clampCount(a[3].i32, n::arrLen<int>(a[2]));
     n::setUnsigned(a[0], zp_read_buffer_i32(static_cast<unsigned int>(a[0].i32), zc::cnum(a[1].i32),
-                                 n::arr<int>(a[2]), zc::cnum(a[3].i32), zc::cnum(a[4].i32)));
+                                 n::arr<int>(a[2]), c3, zc::cnum(a[4].i32)));
 }
 
 void t_zp_screenshot(Slot* a) { n::setUnsigned(a[0], zp_screenshot(n::cstr(a + 0))); }
@@ -865,8 +890,9 @@ void t_zp_buffer_readback_begin(Slot* a)
 
 void t_zp_readback_get(Slot* a)
 {
-    n::setUnsigned(a[0], zp_readback_get(static_cast<unsigned int>(a[0].i32),
-                                 n::arr<unsigned char>(a[1]), zc::cnum(a[2].i32)));
+    const int32_t c2 = clampCount(a[2].i32, n::arrLen<unsigned char>(a[1]));
+    n::setUnsigned(a[0],
+            zp_readback_get(static_cast<unsigned int>(a[0].i32), n::arr<unsigned char>(a[1]), c2));
 }
 
 void t_zp_readback_free(Slot* a) { zp_readback_free(static_cast<unsigned int>(a[0].i32)); }
