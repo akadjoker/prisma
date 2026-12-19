@@ -155,7 +155,26 @@ bool spirvToHlsl(const ShaderDesc& desc, const HlslOptions& settings, std::uint3
         compiler.set_root_constant_layouts(layouts);
 
         const std::string text = compiler.compile();
-        hlsl->assign(text.data(), text.size());
+        if (settings.flipY && compiler.get_execution_model() == spv::ExecutionModelGeometry &&
+                compiler.has_active_builtin(spv::BuiltInPosition, spv::StorageClassOutput))
+        {
+            static const char kAppend[] = "geometry_stream.Append(stage_output);";
+            static const char kFlip[] =
+                    "stage_output.gl_Position.y = -stage_output.gl_Position.y; ";
+            hlsl->clear();
+            std::size_t start = 0;
+            std::size_t found = text.find(kAppend);
+            while (found != std::string::npos)
+            {
+                hlsl->append(text.data() + start, found - start);
+                hlsl->append(kFlip);
+                start = found;
+                found = text.find(kAppend, found + 1);
+            }
+            hlsl->append(text.data() + start, text.size() - start);
+        }
+        else
+            hlsl->assign(text.data(), text.size());
     }
     catch (const std::exception& failure)
     {

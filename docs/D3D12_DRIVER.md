@@ -163,3 +163,7 @@ Each stage is checked by `tests/test_driver.cpp` in a new `d3d12` mode (as `head
 - 2026-12-19: stage 6 done as code on branch `d3d12` (uncommitted): DXGI swapchain (Windows), `d3d12 window` in
   `example_bench` and `example_window`, MinGW cross build in `build-windows` and `prisma-bench-win64.zip`. Compiled and
   linked with MinGW, never run on Windows; see docs/notes/d3d12/d3d12-stage-6.md.
+- 2026-12-19: geometry shaders on (uncommitted): SPIRV-Cross bumped to upstream `41c2648c`, which resolves
+  `gl_in[i].gl_Position`; `caps.geometryShaders` true; flip of texture targets before each `Append`. test_driver d3d12
+  1165/0/2 (geometry runs), vulkan 1252/0/0, gl 1206/0/0; see docs/notes/d3d12/d3d12-geometry.md. Tessellation and
+  multiple windows stay off.
