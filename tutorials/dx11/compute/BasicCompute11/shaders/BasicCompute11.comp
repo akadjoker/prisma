@@ -1,0 +1,31 @@
+#version 450
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+struct BufType
+{
+    int i;
+    float f;
+};
+
+layout(set = 2, binding = 0, std430) readonly buffer Buffer0Block
+{
+    BufType Buffer0[];
+};
+
+layout(set = 2, binding = 1, std430) readonly buffer Buffer1Block
+{
+    BufType Buffer1[];
+};
+
+layout(set = 2, binding = 2, std430) writeonly buffer BufferOutBlock
+{
+    BufType BufferOut[];
+};
+
+void main()
+{
+    uint DTid = gl_GlobalInvocationID.x;
+    BufferOut[DTid].i = Buffer0[DTid].i + Buffer1[DTid].i;
+    BufferOut[DTid].f = Buffer0[DTid].f + Buffer1[DTid].f;
+}

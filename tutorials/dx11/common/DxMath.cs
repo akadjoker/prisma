@@ -224,6 +224,19 @@ static class DxMath
         return m;
     }
 
+    public static float[] XMMatrixOrthographicLH(float viewWidth, float viewHeight, float nearZ, float farZ)
+    {
+        float fRange = 1.0f / (farZ - nearZ);
+
+        float[] m = new float[16];
+        m[0] = 2.0f / viewWidth;
+        m[5] = 2.0f / viewHeight;
+        m[10] = fRange;
+        m[14] = -fRange * nearZ;
+        m[15] = 1.0f;
+        return m;
+    }
+
     public static float XMConvertToRadians(float degrees)
     {
         return degrees * (XM_PI / 180.0f);

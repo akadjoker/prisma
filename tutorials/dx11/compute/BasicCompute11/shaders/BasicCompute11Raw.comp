@@ -1,0 +1,30 @@
+#version 450
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 2, binding = 0, std430) readonly buffer Buffer0Block
+{
+    uint Buffer0[];
+};
+
+layout(set = 2, binding = 1, std430) readonly buffer Buffer1Block
+{
+    uint Buffer1[];
+};
+
+layout(set = 2, binding = 2, std430) writeonly buffer BufferOutBlock
+{
+    uint BufferOut[];
+};
+
+void main()
+{
+    uint DTid = gl_GlobalInvocationID.x;
+    int i0 = int(Buffer0[DTid * 2u]);
+    float f0 = uintBitsToFloat(Buffer0[DTid * 2u + 1u]);
+    int i1 = int(Buffer1[DTid * 2u]);
+    float f1 = uintBitsToFloat(Buffer1[DTid * 2u + 1u]);
+
+    BufferOut[DTid * 2u] = uint(i0 + i1);
+    BufferOut[DTid * 2u + 1u] = floatBitsToUint(f0 + f1);
+}

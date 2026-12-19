@@ -5,6 +5,9 @@
 static class Keys
 {
     public const int KEY_SPACE = 32;
+    public const int KEY_G = 71;
+    public const int KEY_M = 77;
+    public const int KEY_N = 78;
     public const int KEY_Q = 81;
     public const int KEY_R = 82;
     public const int KEY_S = 83;

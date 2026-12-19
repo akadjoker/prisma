@@ -21,8 +21,9 @@ tutorials/dx11/
   common/Controls.cs           as caixas de seleção, listas e barras deslizantes do DXUT, ligadas ao teclado
   common/SrgbTarget.cs         o alvo sRGB com profundidade e stencil e a cópia para a janela (Tutoriais 8 a 14)
   common/shaders/              os dois shaders dessa cópia
+  compute/                     os quatro exemplos de compute: BasicCompute11, ComputeShaderSort11, NBodyGravityCS11, FluidCS11
   media/seafloor.dds           a textura do Tutorial 7
-  media/misc/                  seafloor.dds (DXT1, Tutorial 8), MarbleClouds.dds e NormTest.dds (Tutorial 14)
+  media/misc/                  seafloor.dds (DXT1, Tutorial 8), MarbleClouds.dds e NormTest.dds (Tutorial 14), Particle.dds (NBodyGravityCS11)
   media/Tiny/                  tiny.sdkmesh e Tiny_skin.dds (Tutoriais 9 a 14)
   media/Lobby/LobbyCube.dds    o mapa de ambiente em cubo (Tutorial 12)
   tools/build_shaders.sh       compila todos os shaders (um comando)
@@ -63,6 +64,7 @@ Precisa do `glslangValidator` no PATH (pacote `glslang-tools`) e do `spirv-cross
 
 ```
 sh tutorials/dx11/tools/run.sh <1-14> <gl|vulkan|d3d12> [frames N] [time T] [argumentos do tutorial] [--shot ficheiro.png]
+sh tutorials/dx11/tools/run.sh <BasicCompute11|ComputeShaderSort11|NBodyGravityCS11|FluidCS11> <gl|vulkan|d3d12> [argumentos]
 ```
 
 | Argumento | O que faz |
@@ -337,9 +339,10 @@ Um geometry shader transforma cada triângulo numa pirâmide (12 vértices de sa
 |---|---|
 | `GSSetShader`, `SetGeometryShader(CompileShader(gs_4_0, GS()))` | `zp_pipeline_geometry(shader)`; ficheiro `Tutorial13.geom` com `triangle_strip`, `max_vertices = 12` |
 
-O backend Direct3D 12 do prisma ainda não implementa o estágio de geometry shader (é uma lacuna em aberto do prisma; o Direct3D 12 em si suporta-o). O script pergunta `zp_caps_geometry_shaders()` logo a seguir ao
-`zp_open` (não olha para o nome do driver): se for falso, escreve uma linha `SKIP: ...`, fecha e sai com 0, **sem imagem** (o `compare.py` só aceita a falta de imagem quando vê a linha `SKIP:`; qualquer outra saída sem imagem é uma falha). No `gl`
-e no `vulkan` corre.
+O script pergunta `zp_caps_geometry_shaders()` logo a seguir ao `zp_open` (não olha para o nome do driver): se for falso,
+escreve uma linha `SKIP: ...`, fecha e sai com 0, **sem imagem** (o `compare.py` só aceita a falta de imagem quando vê a
+linha `SKIP:`; qualquer outra saída sem imagem é uma falha). Os três backends (`gl`, `vulkan` e `d3d12`) têm o estágio de
+geometry shader e o tutorial corre em todos.
 
 ## Tutorial 14: estados de blend, rasterizador e depth-stencil
 
@@ -362,6 +365,269 @@ Os pipelines usam o rasterizador e o depth-stencil do modo escolhido pelo utiliz
 seu (a técnica do `.fx` sobrepõe-se ao da aplicação, tal como no original). `Puffiness` (declarada na aplicação) não
 existe no `.fx`, por isso não tem efeito, como no original. Os modos de linhas precisam de `zp_caps_wireframe()`: sem
 essa capacidade só há os três primeiros modos de rasterizador (um pedido de modo 3 a 5 imprime uma linha `SKIP:` e sai com 0, sem imagem).
+
+## Compute
+
+Os quatro exemplos de compute do DirectX SDK (Direct3D 11) estão em `compute/`, cada um numa pasta com o `.cs` e os shaders
+(`shaders/*.comp`, mais `.vert`, `.geom` e `.frag` nos dois que desenham). Correm com o mesmo `run.sh` (o primeiro argumento
+é o nome do exemplo) e o `build_shaders.sh` já os compila. O `BasicCompute11` e o `ComputeShaderSort11` são de consola, como os
+originais: calculam, lêem o resultado de volta, verificam no CPU e escrevem as mesmas linhas que o original
+(`succeeded`/`failure`, `Comparison Succeeded`/`FAILED`), mais uma linha final `PASS: ...` ou `FAIL: ...` (código de saída 1 se
+falhar). O `NBodyGravityCS11` e o `FluidCS11` são simulações que desenham as partículas com um geometry shader.
+
+```
+sh docs/notes/d3d12/run-d3d12.sh sh tutorials/dx11/tools/run.sh BasicCompute11 vulkan raw
+sh docs/notes/d3d12/run-d3d12.sh sh tutorials/dx11/tools/run.sh FluidCS11 d3d12 frames 300 time 0.005 mode grid --shot /pasta/fluid.png
+```
+
+Coisas que valem para os quatro, e que o prisma exige de forma diferente do Direct3D 11:
+
+| Direct3D 11 | ZPrisma |
+|---|---|
+| `D3D11CreateDevice` sem janela (exemplos de consola) | `zp_set_headless(true)` e `zp_open` |
+| `CreateBuffer` com `D3D11_BIND_UNORDERED_ACCESS \| D3D11_BIND_SHADER_RESOURCE` (estruturado ou raw), `CreateShaderResourceView`, `CreateUnorderedAccessView` | `zp_buffer_create(ZP_BUFFER_STORAGE, ...)` e `zp_buffer_update_i32/f32`; **um buffer, sem vistas**: o mesmo buffer é lido ou escrito conforme o shader o declare `readonly` ou não |
+| `CSSetShader`, `CreateComputeShader` | `zp_compute_pipeline_begin(shader)`, `zp_compute_pipeline_make`, `zp_bind_pipeline` |
+| `CSSetShaderResources(t)`, `CSSetUnorderedAccessViews(u)` | `zp_bind_storage_buffer(binding, buffer, 0, tamanho)` |
+| `CSSetConstantBuffers(0, ...)` | `zp_bind_uniform_buffer(0, buffer, deslocamento, tamanho)` |
+| `Dispatch(x, y, z)` | `zp_dispatch(x, y, z)` dentro de `zp_compute_begin` / `zp_compute_end` |
+| `CopyResource` | `zp_copy_buffer`, **fora** do passe de compute |
+| `CopyResource` para um buffer `STAGING` e `Map(D3D11_MAP_READ)` | `zp_read_buffer_i32` / `zp_read_buffer_f32` depois de `zp_present` |
+| `UpdateSubresource` entre dois `Dispatch` | **não há**: ver o `ComputeShaderSort11` |
+
+Regras e escolhas que se repetem nos shaders (`.comp`):
+
+* **Onde ficam os recursos.** O GLSL do prisma põe os buffers de constantes no `set = 0`, as texturas no `set = 1` e os
+  buffers de armazenamento (SSBO) no `set = 2`; o `binding` é o número que passamos às funções `zp_bind_...`. No HLSL os SRV
+  (`t0`, `t1`, ...) e os UAV (`u0`) têm numeração própria; no GLSL é uma só. Nós mantivemos os números dos `t` e pusemos o
+  UAV a seguir: `BasicCompute11` 0 e 1 lidos, 2 escrito; `ComputeShaderSort11` e `NBodyGravityCS11` idem (`Input` 0 e `Data`
+  1; `oldPosVelo` 0 e `newPosVelo` 1); `FluidCS11` tem `t0` a `t4` nos bindings 0 a 4 e todos os `u0` no binding 5.
+* **`StructuredBuffer<T>` e `RWStructuredBuffer<T>`** passam a `buffer { T nome[]; }` com `std430`; a struct tem o mesmo tamanho
+  (`BufType` 8 bytes, `PosVelo` 32, `Particle` 16, `ParticleForces` 8, `uint2` 8). `readonly` e `writeonly` dizem ao prisma se o
+  buffer é só de leitura (o `shaderpack.py` regista-o no `.zps`).
+* **`ByteAddressBuffer`/`RWByteAddressBuffer`** (os buffers raw) passam a `buffer { uint nome[]; }`: `Load(i * 8)` é
+  `nome[i * 2]`, e `asfloat`/`asint`/`asuint` são `uintBitsToFloat`, `int(...)`, `floatBitsToUint`.
+* **`groupshared`** passa a `shared`. **`GroupMemoryBarrierWithGroupSync()`** passa a `memoryBarrierShared(); barrier();` (o
+  HLSL garante a visibilidade da memória partilhada e o GLSL pede-a à parte).
+* **`SV_DispatchThreadID`, `SV_GroupThreadID`, `SV_GroupIndex`** são `gl_GlobalInvocationID`, `gl_LocalInvocationID`,
+  `gl_LocalInvocationIndex`; `[numthreads(x, y, z)]` é `layout(local_size_x = x, ...) in;`.
+* **Entre dois `Dispatch` do mesmo passe** o prisma põe as barreiras de memória (no GL um `glMemoryBarrier` completo), como o
+  D3D11 faz sozinho entre dois `Dispatch` que partilham um UAV.
+* **Contas de inteiros**: `dot(uint2, uint2)` (que só o HLSL aceita) escreve-se com as multiplicações e somas, e a ordem das
+  contas em vírgula flutuante é a do HLSL.
+
+Os tempos de GPU que os exemplos escrevem (`GPU time ...`) vêm de uma consulta `zp_query_create(ZP_QUERY_TIME)` à volta dos
+passes de compute. **Os originais não medem nada**: é um acrescento nosso, e só aparece quando o backend tem
+`zp_caps_timer_queries()`.
+
+### BasicCompute11
+
+Soma dois arrays de 1024 elementos `{ int i; float f; }` no GPU (`[numthreads(1, 1, 1)]`, `Dispatch(1024, 1, 1)`) e confere o
+resultado no CPU, elemento a elemento. É o menor programa de compute: três buffers, um shader, um dispatch e uma leitura.
+
+| Direct3D 11 | ZPrisma |
+|---|---|
+| `D3DX11CompileFromFile` com `USE_STRUCTURED_BUFFERS` | `BasicCompute11.comp` (estruturado, por defeito) ou `BasicCompute11Raw.comp` (argumento `raw`) |
+| `CreateStructuredBuffer` / `CreateRawBuffer` (`NUM_ELEMENTS * 8` bytes) | `zp_buffer_create(ZP_BUFFER_STORAGE, ..., 8192)` nos dois casos |
+| `CreateBufferSRV` ×2, `CreateBufferUAV` | `zp_bind_storage_buffer(0, ...)`, `(1, ...)`, `(2, ...)` |
+| `RunComputeShader` (`CSSetShader`, `Dispatch(1024, 1, 1)`) | `zp_compute_begin`, `zp_bind_pipeline`, `zp_dispatch(1024, 1, 1)`, `zp_compute_end` |
+| `CreateAndCopyToDebugBuf`, `Map(D3D11_MAP_READ)` | `zp_read_buffer_i32` |
+
+Argumentos: `raw` (o original sem `USE_STRUCTURED_BUFFERS`: `ByteAddressBuffer`), `double` (o `TEST_DOUBLE`). O `double` escreve
+`SKIP:` e sai com 0 em todos os backends: o prisma não tem uma capacidade para a precisão dupla nos shaders (a estrutura `Caps`
+não tem esse campo), por isso não temos como perguntar se o dispositivo a tem.
+
+HLSL para GLSL: `StructuredBuffer<BufType>` é `readonly buffer { BufType Buffer0[]; }`; na versão raw o `Buffer0.Load(DTid.x*8)` é
+`Buffer0[DTid * 2u]` (índice em palavras de 32 bits).
+
+### ComputeShaderSort11
+
+Ordena 512 x 512 = 262144 inteiros de 32 bits no GPU com uma ordenação bitónica por blocos de 512 (`BitonicSort`) e transposições
+de matriz de 16 x 16 (`MatrixTranspose`) para os níveis maiores que o bloco, e compara com `std::sort` no CPU. Os dados vêm de
+`rand() * rand() + rand()`.
+
+| Direct3D 11 | ZPrisma |
+|---|---|
+| dois `CreateComputeShader` (`BitonicSort`, `MatrixTranspose`) | dois `.comp` e dois pipelines de compute |
+| `g_pBuffer1`, `g_pBuffer2` (estruturados, 1 MiB) com SRV e UAV | dois buffers de armazenamento; o `Input` do `MatrixTranspose` é o binding 0 e o `Data` dos dois shaders é o binding 1 |
+| `UpdateSubresource(g_pBuffer1, ...)` com os dados | `zp_buffer_update_i32` |
+| `SetConstants` = `UpdateSubresource(g_pCB, ...)` + `CSSetConstantBuffers` antes de cada dispatch | **um só** buffer de constantes com os 27 conjuntos (`iLevel`, `iLevelMask`, `iWidth`, `iHeight`), um por cada vez que o original chama `SetConstants`, cada um num deslocamento múltiplo de `zp_caps_uniform_buffer_offset_alignment()`; antes de cada dispatch, `zp_bind_uniform_buffer(0, cb, deslocamento, 16)` |
+| `CopyResource` para o buffer `STAGING`, `Map`, `memcpy` | `zp_read_buffer_i32` |
+| `std::sort` | `Array.Sort` |
+
+O original muda as constantes **entre** dispatches (`UpdateSubresource`), o que no prisma não se pode fazer dentro de um passe
+(os buffers só se escrevem fora dos passes). Em vez de um passe por dispatch, escrevemos os conjuntos todos antes e o passe usa
+um deslocamento diferente em cada dispatch. A ordem de dispatches (45) é a do original: níveis 2 a 512 em linhas; depois, para
+cada nível de 1024 a 262144: transpor buffer 1 para 2, ordenar, transpor 2 para 1, ordenar.
+
+Os números aleatórios: o original faz `srand(GetTickCount())`, por isso nunca repete. Nós portámos o `rand()` do MSVC
+(`seed = seed * 214013 + 2531011`, resultado `(seed >> 16) & 0x7fff`) e o `srand` usa o argumento `seed N` (por defeito 1), de
+modo que os dados são sempre os mesmos. A ordem em que se avaliam as três chamadas de `rand() * rand() + rand()` é escolha
+nossa (o C++ não a fixa); não tem importância para a conta, porque `a * b + c` não depende dela, só dos três valores sorteados.
+
+HLSL para GLSL: `groupshared uint shared_data[512]` é `shared uint shared_data[512]`; a condição
+`(shared_data[GI & ~j] <= shared_data[GI | j]) == (bool)(g_iLevelMask & DTid.x)` ficou igual; o `MatrixTranspose` escreve
+`Data[XY.y * g_iHeight + XY.x]` com `XY = DTid.yx - GTid.yx + GTid.xy`, tal e qual.
+
+### NBodyGravityCS11
+
+10000 corpos, atração gravítica de todos contra todos (N^2) em blocos de 128 com memória partilhada, passo fixo `0.1` e
+amortecimento 1, como no original. O desenho é uma nuvem de pontos: o vertex shader lê a posição do buffer de armazenamento
+(`SV_VERTEXID`), o **geometry shader** (`maxvertexcount(4)`) transforma cada ponto num quadrado virado para a câmara, e o pixel
+shader multiplica a textura `Particle.dds` pela cor; mistura aditiva (`SRC_ALPHA`, `ONE`), sem profundidade.
+O original cria a vista da textura com `D3DX11CreateShaderResourceViewFromFile` sem informação de carregamento, o que gera a cadeia
+completa de mips, e o sampler é `MIN_MAG_MIP_LINEAR`; nós criamos a textura com todos os níveis e chamamos
+`zp_texture_generate_mipmaps` depois de carregar (`Dds.LoadWithMips`).
+
+| Direct3D 11 | ZPrisma |
+|---|---|
+| dois buffers `PARTICLE` (`float4 pos; float4 velo`, 32 bytes) com SRV e UAV, trocados a cada passo (`SWAP`) | dois buffers de armazenamento; trocamos os handles; `oldPosVelo` é o binding 0 e `newPosVelo` o 1 |
+| `g_pParticleBuffer` (10000 `float4` de cor, `COLOR`) e o input layout | buffer de vértices de 160 KB, `zp_pipeline_vertex_buffer(0, 16, ...)` e `zp_pipeline_attribute(0, ZP_VERTEX_FLOAT4, 0, 0)` |
+| `CB_CS` (`param[4]`, `paramf[4]`) com `Map` | `zp_buffer_update_i32` num buffer de constantes dinâmico (32 bytes) |
+| `CB_GS` (`mWorldViewProj`, `mInvView`) | buffer de constantes de 128 bytes ligado ao slot 0 (lido pelo geometry shader) |
+| `GSSetShader` | `zp_pipeline_geometry(shader)` |
+| `IASetPrimitiveTopology(POINTLIST)` e `Draw(MAX_PARTICLES, 0)` | `zp_pipeline_topology(ZP_TOPOLOGY_POINTS)` e `zp_draw(10000, 0, 1, 0)` |
+| `VSSetShaderResources(0, ...)` (o SRV das posições) | `zp_bind_storage_buffer(0, ...)` no passe de desenho (precisa de `zp_caps_storage_buffers_in_graphics()`) |
+| `OMSetBlendState` (`SRC_ALPHA`, `ONE`, alfa `ZERO`) | `zp_pipeline_blend(0, true, SRC_ALPHA, ONE, ADD, ZERO, ZERO, ADD, 0xF)` |
+| `OMSetDepthStencilState` com a profundidade desligada | `zp_pipeline_depth(false, false, ...)` |
+| câmara `CModelViewerCamera`: olho `(-800, 1600, -1200)`, ponto `(0, 0, 0)`, `SetProjParams(pi/4, ..., 10, 500000)`, `SetButtonMasks(0, MOUSE_WHEEL, LEFT\|MIDDLE\|RIGHT)` | `ModelViewerCamera` (`Camera.cs`) com os mesmos números |
+| `D3DXMatrixMultiply(&WorldViewProj, &mView, &mProj)`, `D3DXMatrixInverse` | `DxMath.XMMatrixMultiply(mView, mProj)`, `DxMath.XMMatrixInverse(mView)` |
+
+HLSL para GLSL, o que merece nota:
+
+* O `cb0` do geometry shader é `row_major float4x4` e o CPU manda as matrizes **sem transpor**, como o original. No GLSL isso
+  é `layout(std140, row_major) uniform`, e `mul(v, M)` fica `v * M`, `mul(position, (float3x3)g_mInvView)` fica
+  `position * mat3(g_mInvView)`.
+* O vertex shader devolve a posição como `POSITION` (não é `SV_Position`): no GLSL é um `out vec3` que o geometry shader lê em
+  `gPos[0]`, e não o `gl_Position`.
+* As constantes `static float` (`softeningSquared`, `g_fG`, `g_fParticleMass`) passam a `const float` com as mesmas contas.
+  O compilador de GLSL dobra-as como entender, pelo que o último bit pode diferir do FXC.
+* **Leituras fora do buffer.** O CS lê `oldPosVelo[tile * 128 + GI]` até ao índice 10111 (79 blocos de 128), mas o buffer só
+  tem 10000 elementos; o HLSL devolve 0 nessas leituras ("out of bound reads always return 0 in CS", diz o original) e o GLSL
+  não garante nada. Nós alocamos os dois buffers com `79 * 128 = 10112` elementos, os últimos 112 a zero, e o shader fica igual
+  ao original (o `tooManyParticles` desconta justamente esses fantasmas). É a única diferença de tamanho em relação ao original.
+
+Números aleatórios: `RPercent()` usa `rand() % 10000`, e o original faz `srand(GetTickCount())`; usamos o `rand()` do MSVC e o
+argumento `seed N` (por defeito 1), como no `ComputeShaderSort11`. A inicialização é a "Disk Galaxy Formation" (`#if 1`) do original: dois grupos de 5000 em
+`(±200, 0, 0)`, velocidade `(0, 0, ∓20)`, raio 400. Os pontos da terceira opção (`#else`, três grupos) não os portámos.
+
+Controlos: `R` repõe as partículas (o botão "Reset particles" do original; ele usa a tecla F2, que é também a do botão "Change
+device"). Ao repor, continuamos a mesma sequência aleatória (o original volta a semear com `GetTickCount()`), por isso cada
+reposição dá uma galáxia diferente da anterior mas sempre a mesma sequência para um dado `seed`. O rato (qualquer botão) roda a vista, a roda aproxima, `Home` volta à vista inicial. Não há botões, texto nem
+estatísticas no ecrã. Em modo sem janela: `frames N` faz N passos de simulação com o desenho no fim de cada um, `time T` é aceite e
+ignorado (o passo de 0,1 é fixo, como no original), `dump ficheiro.bin` grava o buffer de partículas (10000 x 8 `float`) e
+a linha `CHECKSUM:` imprime o hash FNV-1a dele.
+
+### FluidCS11
+
+Hidrodinâmica de partículas suavizadas (SPH, Müller 2003) em 2D com 8K a 64K partículas. Cada passo calcula, com compute
+shaders, a densidade e as forças (pressão e viscosidade) de cada partícula, soma gravidade e as paredes, e integra. Há as três
+variantes do original: **Simple** (N^2), **Shared** (N^2 com memória partilhada) e **Grid + Sort** (grelha de células do tamanho do
+raio de suavização, ordenação bitónica das partículas por célula, índices de início e fim por célula, partículas reordenadas;
+só se visitam as 9 células vizinhas). O desenho é uma partícula por ponto, com o geometry shader a fazer o quadrado, e a cor
+mostra a densidade (arco-íris entre 1000 e 2000).
+
+| Direct3D 11 | ZPrisma |
+|---|---|
+| `CreateStructuredBuffer<T>` com SRV e UAV (7 buffers: `Particles`, `Sorted`, `Forces`, `Density`, `Grid`, `GridPingPong`, `GridIndices`) | 7 buffers de armazenamento, limpos com `zp_fill_buffer` (o D3D11 põe-nos a zero) |
+| as 13 `CreateComputeShader` (11 do `FluidCS11.hlsl`, 2 do `ComputeShaderSort11.hlsl`) | 13 `.comp` (um por ponto de entrada) e 13 pipelines; o `BitonicSort.comp` e o `MatrixTranspose.comp` são cópias dos do `ComputeShaderSort11` (o original também tem a sua cópia do `.hlsl`) |
+| `CBSimulationConstants` (144 bytes) com `UpdateSubresource` | buffer de constantes dinâmico de 144 bytes, `zp_buffer_update_i32` antes do passe |
+| `SortCB` com `UpdateSubresource` entre dispatches (`GPUSort`) | um buffer só com todos os conjuntos de constantes da ordenação, com deslocamentos, como no `ComputeShaderSort11` |
+| `SimulateFluid_Simple`/`_Shared`: densidade, força, `CopyResource(Sorted, Particles)`, integração | dois passes de compute com um `zp_copy_buffer` entre eles |
+| `SimulateFluid_Grid`: `BuildGridCS`, `GPUSort`, `ClearGridIndicesCS`, `BuildGridIndicesCS`, `RearrangeParticlesCS`, densidade, força, integração | um só passe de compute com 7 dispatches mais os da ordenação (25 com 8K, 29 com 16K, 37 com 64K), pela mesma ordem |
+| `RenderFluid`: `XMMatrixTranslation`, `XMMatrixOrthographicLH(w, h, 0, 1)`, `Draw(N, 0)` com `POINTLIST` e sem buffer de vértices | `DxMath.XMMatrixOrthographicLH` (acrescentado ao `DxMath.cs`), `zp_pipeline_topology(ZP_TOPOLOGY_POINTS)`, `zp_draw(N, 0, 1, 0)` |
+| estado de profundidade por defeito do D3D11 (teste `LESS`, escrita ligada) | `zp_pipeline_depth(true, true, ZP_COMPARE_LESS)` |
+| `ClearRenderTargetView(0.05, 0.05, 0.05, 0)` | a cor de limpeza de `SrgbTarget.BeginPass` |
+| combo "8K ... 64K Particles", combo "Gravity ...", botões de rádio "Simple N^2" / "Shared Memory N^2" / "Grid + Sort", botão "Reset Particles" | argumentos `particles`, `gravity`, `mode` e as teclas `N`, `G`, `M`, `R` |
+
+* A grelha usa a chave `y * 256 + x` (8 bits cada) e o par chave-valor `(y << 24) | (x << 16) | id` de 32 bits: por isso o
+  original limita-se a 64K partículas e a uma grelha de 256 x 256.
+* **Passo de tempo.** O original usa `min(0.005, fElapsedTime)`. Com janela, `fElapsedTime` é o tempo real entre
+  imagens; sem janela, é o argumento `time T` (por defeito 1/60 s), e o `min` faz com que o passo seja sempre 0,005.
+* **Constantes.** `fDensityCoef`, `fGradPressureCoef` e `fLapViscosityCoef` usam `pow(g_fSmoothlen, 9)` e `pow(..., 6)`: no
+  C++11 `pow(float, int)` é `pow(double, double)`, e nós fazemos as contas como ele (a divisão final em `double`, guardada em
+  `float`). Um compilador antigo (Visual C++ 2010) fazia-as em `float` e o último bit de três constantes pode diferir.
+* O HLSL tem `pow(density / g_fRestDensity, 3)`; escrevemos `pow(x, 3.0)`. Testámos se a diferença do d3d12 ao primeiro passo vem daqui (o FXC expande `pow(x, 3)` para `x * x * x`): trocámos o `pow` por `x * x * x`
+  em `ForceCS_Grid.comp` e repetimos `--drift 1,10` no d3d12 contra o vulkan; os números não mudaram (40468 de 65536 `float` iguais ao bit
+  ao passo 1 com desvio 3,3e-8; 33071 ao passo 10 com 0,009), e o gl e o vulkan continuam iguais ao bit. Por isso a causa é outra (não investigada)
+  e o `pow` fica como no HLSL.
+* Controlos: `R` repõe, `N` passa ao número de partículas seguinte, `G` à gravidade seguinte, `M` ao modo seguinte; o valor atual
+  escreve-se no terminal. Em modo sem janela: `frames N` faz N passos, `time T` é o passo, `dump ficheiro.bin` grava o buffer
+  `Particles` (`float2` posição e `float2` velocidade por partícula) e escreve o `CHECKSUM:`.
+
+### Resultados (compute)
+
+`compare.py` corre cada exemplo nos três backends (`--tutorials BasicCompute11,ComputeShaderSort11,NBodyGravityCS11,FluidCS11`;
+`--sim-frames` e `--sim-time` escolhem os passos das simulações; `--drift 1,2,3,5,10,...` compara o buffer de partículas
+depois de cada número de passos). Medimos numa AMD Radeon Lucienne (integrada), com o Mesa no gl e no vulkan e o vkd3d-proton no d3d12:
+
+| Exemplo | gl | vulkan | d3d12 |
+|---|---|---|---|
+| BasicCompute11 (estruturado e `raw`) | PASS | PASS | PASS |
+| BasicCompute11 `double` | SKIP | SKIP | SKIP |
+| ComputeShaderSort11 | PASS | PASS | PASS |
+| NBodyGravityCS11, 100 passos, desenho | corre | corre | corre |
+| FluidCS11, 100 e 300 passos, desenho, os três modos | corre | corre | corre |
+
+Tempos de GPU (consulta `ZP_QUERY_TIME`; acrescento nosso, o original não mede):
+
+| Exemplo | gl | vulkan | d3d12 |
+|---|---|---|---|
+| BasicCompute11, 1 dispatch de 1024 grupos | 0,017 ms | 0,021 ms | 0,008 ms |
+| ComputeShaderSort11, 45 dispatches | 16,2 ms | 18,3 ms | 18,1 ms |
+| NBodyGravityCS11, um passo (média de 100) | 4,2 ms | 3,6 ms | 5,1 ms |
+| FluidCS11, Grid + Sort, 16K, um passo (média de 200) | 0,34 ms | 0,74 ms | 0,79 ms |
+| FluidCS11, Simple N^2, 16K (média de 20) | 16,6 ms | 15,1 ms | 14,2 ms |
+| FluidCS11, Shared N^2, 16K (média de 20) | 15,5 ms | 16,6 ms | 12,3 ms |
+| NBodyGravityCS11, desenho (média de 300) | 0,36 ms | 0,38 ms | 0,56 ms |
+| FluidCS11, desenho, 16K (média de 300) | 0,45 a 0,49 ms | 0,43 a 0,53 ms | 0,59 ms |
+
+Imagens do `NBodyGravityCS11` e do `FluidCS11` (800x600 e 1024x768) comparadas entre os backends: as imagens dos três mostram a mesma
+simulação, mas os pixels diferem muito, porque as simulações são caóticas e as contas em vírgula flutuante não dão os mesmos
+bits (ver a seguir). Nos 100 passos: NBody gl / vulkan 46822 pixels, gl / d3d12 45538, vulkan / d3d12 37044; Fluid gl / vulkan 89
+(só o arredondamento do desenho: o buffer é idêntico), gl / d3d12 5281.
+
+**Deriva do buffer de partículas** (`--drift`, `FluidCS11` modo `grid`, 16K, `time 0.005`; `NBodyGravityCS11`, 10000), em
+números de `float` iguais ao bit, e o maior desvio absoluto:
+
+| Passos | NBody gl / vulkan | NBody gl / d3d12 | NBody vulkan / d3d12 | Fluid gl / vulkan | Fluid gl / d3d12 |
+|---|---|---|---|---|---|
+| 1 | 84,8 % e 3e-5 | 84,5 % e 3e-5 | 82,5 % e 3e-5 | 100 % e 0 | 61,7 % e 3e-8 |
+| 3 | 84,9 % e 2e-5 | 84,6 % e 8e-5 | 82,8 % e 7e-5 | 100 % e 0 | 56,1 % e 1e-7 |
+| 10 | 84,9 % e 3,5 | 84,1 % e 3,5 | 82,5 % e 0,014 | 100 % e 0 | 50,5 % e 0,009 |
+| 50 | 18,8 % e 327 | 19,0 % e 207 | 30,3 % e 534 | 100 % e 0 | 17,9 % e 0,06 |
+| 100 | 12,9 % e 2087 | 12,9 % e 969 | 13,0 % e 1236 | 100 % e 0 | 5,5 % e 0,65 |
+
+Em palavras: **o NBody não tem nenhum passo igual ao bit entre backends** (já ao primeiro passo só 85 % dos `float` coincidem,
+com desvio de 3e-5 em posições da ordem de 400, ou seja, o último bit) e a diferença cresce depressa quando dois corpos passam
+perto um do outro (a 10 passos, 3,5 de desvio máximo, e a 100 as posições já não se parecem). No **Fluid, gl e vulkan são
+iguais ao bit em todos os passos que medimos** (1 a 300), mas o d3d12 já difere ao primeiro passo (3e-8, uns 40 % dos `float`
+diferem no último bit; não investigámos a causa) e, a partir dos 10 passos, a diferença de 0,009 vem de uma
+partícula que muda de célula, ou seja, de ordem no buffer ordenado, e não de uma soma.
+
+Imagens: comparámos uma imagem de cada exemplo com a captura do SDK (`NBodyGravityCS11.jpg`, `FluidCS11.jpg`). O NBody aos
+300 passos mostra três aglomerados brilhantes com poeira vermelha à volta, como na captura. O Fluid aos 300 passos mostra a
+massa de fluido amarela e verde a deslizar da esquerda para a direita, com a superfície a vermelho (menos vizinhos, densidade
+perto de 1000), como na captura. Não são idênticas (os dados iniciais, o tempo e a resolução são outros).
+
+### O que não é igual ao original (compute)
+
+* O texto, os botões e as estatísticas (`CDXUTTextHelper`, `g_HUD`, `g_SampleUI`) não se desenham; cada controlo é uma tecla e um argumento.
+* `srand(GetTickCount())` passou a `seed N` (por defeito 1) no `ComputeShaderSort11` e no `NBodyGravityCS11` (o `rand()` do MSVC está portado).
+* Os buffers do NBody têm 10112 elementos em vez de 10000 (ver acima).
+* O `Particle.dds` tem um só mip no ficheiro; o D3DX do original gera os outros ao carregar, e nós geramos com `zp_texture_generate_mipmaps`
+  (os níveis não têm de ser iguais ao bit aos do D3DX). Antes de gerar mips, entre os passos 300 e 301 o desvio médio por píxel era 11,52 e havia 62401 píxeis com diferença acima de 32; depois, 10,64 e 58434
+  (o grosso é movimento real, o passo é 0,1). A imagem dos 300 passos muda em 131244 píxeis, com diferença máxima de 133, porque os
+  quadrados são pequenos e o nível de mip muda a cor de cada um.
+* O `R` do NBody continua a mesma sequência aleatória (o original volta a semear com `GetTickCount()`).
+* O `FluidCS11` recria os buffers (teclas `R`, `N`, `G`, `M`) antes de `zp_frame_begin`, fora do quadro: a documentação do prisma não diz que
+  `destroy()` espera pelo GPU, por isso não confiamos nisso e recriamos entre quadros.
+* Tempos de GPU do desenho do `NBodyGravityCS11` e do `FluidCS11` com `ZP_QUERY_TIME`: acrescento nosso.
+* `TEST_DOUBLE` do `BasicCompute11` escreve `SKIP:`.
+* O `UpdateSubresource` entre dispatches passou para um buffer de constantes com deslocamentos.
+* O `CopyResource` do `FluidCS11` (modos Simple e Shared) parte o trabalho em dois passes de compute.
+* O `NBodyGravityCS11` "Reset particles" tem a tecla `R` em vez de um botão.
+* O terceiro arranjo de partículas do `NBodyGravityCS11` (`#else`) não foi portado.
+* O desenho usa o alvo `RGBA8_SRGB` do `SrgbTarget` (como os Tutoriais 8 a 14); o `SrgbTarget.Create` recebe a pasta `compute/` através de `dir + "/.."`.
 
 ## Controlos (DXUT) e argumentos
 
@@ -406,7 +672,7 @@ Resultado que nós medimos (800x600, uma imagem, `time 1.0`):
 | 10 | 176 e 948 | 195 e 972 | 195 e 27 |
 | 11 | 177 e 917 | 177 e 917 | 0 e 0 |
 | 12 | 147 e 4990 | 147 e 4987 | 5 e 14 |
-| 13 | 168 e 984 | sem imagem | sem imagem |
+| 13 | 168 e 984 | 220 e 1016 | 220 e 34 |
 | 14 | 177 e 1145 | 177 e 1144 | 1 e 1 |
 
 (maior desvio e pixels diferentes.) Nos Tutoriais 1 a 7 a diferença máxima é de uma unidade num canal: arredondamento
@@ -414,8 +680,7 @@ da interpolação, ou do filtro de textura no Tutorial 7. Nos 8 a 14 os pixels d
 (filtro de textura e arredondamento); os desvios grandes são meia dúzia de pixels de contorno do modelo ou do cubo, onde
 um lado cobre o pixel e o outro não. Nós confirmámos isto nos pares gl / vulkan dos Tutoriais 8 a 14: com desvio acima de 12 ficam
 entre 1 (Tutorial 8) e 9 (Tutorial 14) pixels por imagem, nos Tutoriais 8, 9, 12 e 14 que contámos. O par vulkan / d3d12 do Tutorial 10 tem 27 pixels com desvio
-grande, numa faixa estreita do corpo do modelo, e não os analisámos mais. O Tutorial 13 não corre no d3d12 (ver acima), por isso só tem o par
-gl / vulkan.
+grande, numa faixa estreita do corpo do modelo, e não os analisámos mais. O par vulkan / d3d12 do Tutorial 13 tem 34 pixels diferentes, todos de contorno (desvio máximo 220); com `explode 5` são 98 pixels.
 
 Também comparámos com valores diferentes do defeito: `puffiness 10 spin 0` (Tutorial 10) dá uma imagem diferente
 da por defeito nos três backends, e `waviness 5` e `explode 5` (Tutoriais 11 e 13) mudam o modelo como no original.
@@ -440,7 +705,6 @@ dão imagens iguais salvo 0 a 1 pixel. Isto mostra que o buffer de profundidade 
   mundo, velocidades do teclado e do comando) está parado. Sem janela fica a vista inicial.
 * Os controlos do DXUT (barras, caixas, listas) não têm desenho: não há texto nem widgets na janela. Cada um é uma tecla
   mais um argumento, e o valor atual é escrito no terminal.
-* No Tutorial 13 o d3d12 não corre: o backend Direct3D 12 do prisma ainda não implementa o geometry shader (o Direct3D 12 em si suporta-o).
 * A captura original do SDK só existe para o Tutorial 7; os Tutoriais 8 a 14 estão descritos a partir do código.
 * Não tratamos o redimensionamento da janela, tal como o original (a janela dele também não se redimensiona).
 * O tempo vem de `zp_time`, que conta desde que o dispositivo abre (o original conta desde o primeiro

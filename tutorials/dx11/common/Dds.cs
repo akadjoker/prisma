@@ -50,6 +50,16 @@ static class Dds
 
     public static int Load(string path, bool forceSrgb)
     {
+        return Load(path, forceSrgb, false);
+    }
+
+    public static int LoadWithMips(string path)
+    {
+        return Load(path, false, true);
+    }
+
+    static int Load(string path, bool forceSrgb, bool generateMips)
+    {
         byte[] data = File.ReadAllBytes(path);
         if (data == null || data.Length < 128 || Read32(data, 0) != 0x20534444 || Read32(data, 4) != 124)
         {
@@ -137,7 +147,8 @@ static class Dds
             format = MakeSrgb(format);
         }
 
-        int texture = ZP.zp_texture_create(cube ? ZP.ZP_TEXTURE_CUBE : ZP.ZP_TEXTURE_2D, format, width, height, 1, mipCount, 1, ZP.ZP_TEXTURE_SAMPLED);
+        bool buildChain = generateMips && mipCount == 1 && layers == 1 && !IsBlock(format);
+        int texture = ZP.zp_texture_create(cube ? ZP.ZP_TEXTURE_CUBE : ZP.ZP_TEXTURE_2D, format, width, height, 1, buildChain ? 0 : mipCount, 1, ZP.ZP_TEXTURE_SAMPLED);
         if (texture == 0)
         {
             return 0;
@@ -177,6 +188,10 @@ static class Dds
                 w = w > 1 ? w / 2 : 1;
                 h = h > 1 ? h / 2 : 1;
             }
+        }
+        if (buildChain)
+        {
+            ZP.zp_texture_generate_mipmaps(texture);
         }
         return texture;
     }

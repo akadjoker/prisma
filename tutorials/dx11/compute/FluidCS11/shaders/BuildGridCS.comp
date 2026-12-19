@@ -1,0 +1,82 @@
+#version 450
+
+#define SIMULATION_BLOCK_SIZE 256
+layout(local_size_x = SIMULATION_BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+struct Particle
+{
+    vec2 position;
+    vec2 velocity;
+};
+
+struct ParticleForces
+{
+    vec2 acceleration;
+};
+
+struct ParticleDensity
+{
+    float density;
+};
+
+layout(set = 0, binding = 0, std140) uniform cbSimulationConstants
+{
+    uint g_iNumParticles;
+    float g_fTimeStep;
+    float g_fSmoothlen;
+    float g_fPressureStiffness;
+    float g_fRestDensity;
+    float g_fDensityCoef;
+    float g_fGradPressureCoef;
+    float g_fLapViscosityCoef;
+    float g_fWallStiffness;
+
+    vec4 g_vGravity;
+    vec4 g_vGridDim;
+    vec3 g_vPlanes[4];
+};
+
+layout(set = 2, binding = 0, std430) readonly buffer ParticlesROBlock
+{
+    Particle ParticlesRO[];
+};
+
+layout(set = 2, binding = 5, std430) writeonly buffer GridRWBlock
+{
+    uint GridRW[];
+};
+
+vec2 GridCalculateCell(vec2 position)
+{
+    return clamp(position * g_vGridDim.xy + g_vGridDim.zw, vec2(0.0, 0.0), vec2(255.0, 255.0));
+}
+
+uint GridConstuctKey(uvec2 xy)
+{
+    return xy.y * 256u + xy.x;
+}
+
+uint GridConstuctKeyValuePair(uvec2 xy, uint value)
+{
+    return xy.y * (256u * 256u * 256u) + xy.x * (256u * 256u) + value;
+}
+
+uint GridGetKey(uint keyvaluepair)
+{
+    return (keyvaluepair >> 16);
+}
+
+uint GridGetValue(uint keyvaluepair)
+{
+    return (keyvaluepair & 0xFFFFu);
+}
+
+void main()
+{
+    const uint P_ID = gl_GlobalInvocationID.x;
+
+    vec2 position = ParticlesRO[P_ID].position;
+    vec2 grid_xy = GridCalculateCell(position);
+
+    GridRW[P_ID] = GridConstuctKeyValuePair(uvec2(grid_xy), P_ID);
+}
