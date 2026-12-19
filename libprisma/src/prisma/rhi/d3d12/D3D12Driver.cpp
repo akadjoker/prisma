@@ -20,7 +20,7 @@
 #include <cstring>
 
 #ifdef _WIN32
-#include <dxgi1_4.h>
+#include <dxgi1_5.h>
 #include <windows.h>
 #else
 #include <dlfcn.h>
@@ -677,6 +677,7 @@ public:
         device_.reset();
 #ifdef _WIN32
         adapter_.reset();
+        factory_.reset();
         if (dxgiModule_) FreeLibrary(dxgiModule_);
 #endif
         if (module_)
@@ -1920,9 +1921,27 @@ public:
         if (windowReady_ &&
                 (!window_.color[0] || width != window_.width || height != window_.height))
         {
-            if (!rebuildWindow(width, height)) return;
+            if (width == failedWidth_ && height == failedHeight_) windowReady_ = false;
+            else if (!rebuildWindow(width, height))
+            {
+                failedWidth_ = width;
+                failedHeight_ = height;
+                return;
+            }
+            else
+            {
+                failedWidth_ = 0;
+                failedHeight_ = 0;
+            }
         }
-        if (windowReady_) windowIndex_ = (windowIndex_ + 1) % kFrames;
+        if (windowReady_)
+        {
+#ifdef _WIN32
+            if (window_.swapChain) windowIndex_ = window_.swapChain->GetCurrentBackBufferIndex();
+            else
+#endif
+                windowIndex_ = (windowIndex_ + 1) % kFrames;
+        }
         frameOpen_ = true;
         framePending_ = true;
     }
@@ -2365,8 +2384,19 @@ public:
         if (frameOpen_) endFrame();
         if (!framePending_) return;
         framePending_ = false;
+#ifdef _WIN32
+        presentWindow();
+#endif
         frameIndex_ = (frameIndex_ + 1) % kFrames;
     }
+
+#ifdef _WIN32
+    void setVSync(bool enabled, bool mailbox) override
+    {
+        vsync_ = enabled;
+        mailbox_ = mailbox;
+    }
+#endif
 
     bool readPixels(const RenderTarget& source, const Rect& rect, void* rgba) override
     {
@@ -2421,6 +2451,9 @@ private:
         D3D12_CPU_DESCRIPTOR_HANDLE dsv = {};
         std::uint32_t width = 0;
         std::uint32_t height = 0;
+#ifdef _WIN32
+        ComPtr<IDXGISwapChain3> swapChain;
+#endif
     };
 
     static std::uint32_t mipSize(std::uint32_t size, std::uint32_t mip)
@@ -4188,10 +4221,10 @@ private:
             return false;
         }
 #ifdef _WIN32
-        createDevice_ = reinterpret_cast<PFN_D3D12_CREATE_DEVICE>(
-                GetProcAddress(static_cast<HMODULE>(module_), "D3D12CreateDevice"));
-        serialize_ = reinterpret_cast<PFN_D3D12_SERIALIZE_ROOT_SIGNATURE>(
-                GetProcAddress(static_cast<HMODULE>(module_), "D3D12SerializeRootSignature"));
+        createDevice_ = reinterpret_cast<PFN_D3D12_CREATE_DEVICE>(reinterpret_cast<void*>(
+                GetProcAddress(static_cast<HMODULE>(module_), "D3D12CreateDevice")));
+        serialize_ = reinterpret_cast<PFN_D3D12_SERIALIZE_ROOT_SIGNATURE>(reinterpret_cast<void*>(
+                GetProcAddress(static_cast<HMODULE>(module_), "D3D12SerializeRootSignature")));
 #else
         createDevice_ =
                 reinterpret_cast<PFN_D3D12_CREATE_DEVICE>(dlsym(module_, "D3D12CreateDevice"));
@@ -4316,21 +4349,23 @@ private:
             log("d3d12: the device has resource binding tier 1; the root signature has 24 UAV "
                 "descriptors, more than tier 1 allows, and the driver is untested on it");
         D3D12_FEATURE_DATA_SHADER_MODEL shaderModel = {};
-        shaderModel.HighestShaderModel = static_cast<D3D_SHADER_MODEL>(0x68);
-        if (FAILED(device_->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &shaderModel,
-                    sizeof(shaderModel))))
+        shaderModel.HighestShaderModel = D3D_SHADER_MODEL_6_0;
+        for (int model = 0x68; model >= 0x60; --model)
         {
-            shaderModel.HighestShaderModel = D3D_SHADER_MODEL_6_7;
-            if (FAILED(device_->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &shaderModel,
-                        sizeof(shaderModel))))
-                shaderModel.HighestShaderModel = D3D_SHADER_MODEL_6_0;
+            D3D12_FEATURE_DATA_SHADER_MODEL query = {};
+            query.HighestShaderModel = static_cast<D3D_SHADER_MODEL>(model);
+            if (SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &query,
+                        sizeof(query))))
+            {
+                shaderModel = query;
+                break;
+            }
         }
-        D3D12_FEATURE_DATA_D3D12_OPTIONS14 options14 = {};
-        compiler_.setShaderModel67(
-                shaderModel.HighestShaderModel >= D3D_SHADER_MODEL_6_7 &&
-                SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS14, &options14,
-                        sizeof(options14))) &&
-                options14.AdvancedTextureOpsSupported);
+        FeatureOptions14 options14 = {};
+        compiler_.setShaderModel67(shaderModel.HighestShaderModel >= kShaderModel67 &&
+                                   SUCCEEDED(device_->CheckFeatureSupport(kFeatureOptions14,
+                                           &options14, sizeof(options14))) &&
+                                   options14.AdvancedTextureOpsSupported);
         shaderModel68_ = shaderModel.HighestShaderModel >= static_cast<D3D_SHADER_MODEL>(0x68);
         compiler_.setShaderModel68(shaderModel68_);
 
@@ -4466,13 +4501,29 @@ private:
     void createAdapter()
     {
         dxgiModule_ = LoadLibraryA("dxgi.dll");
-        if (!dxgiModule_) return;
-        typedef HRESULT(WINAPI * CreateFactory)(REFIID, void**);
-        CreateFactory create =
-                reinterpret_cast<CreateFactory>(GetProcAddress(dxgiModule_, "CreateDXGIFactory1"));
-        ComPtr<IDXGIFactory4> factory;
-        if (!create || FAILED(create(IID_IDXGIFactory4, factory.put()))) return;
-        if (FAILED(factory->EnumAdapterByLuid(device_->GetAdapterLuid(), IID_IDXGIAdapter3,
+        if (!dxgiModule_)
+        {
+            log("d3d12: could not load dxgi.dll");
+            return;
+        }
+        typedef HRESULT(WINAPI * CreateFactory)(UINT, REFIID, void**);
+        CreateFactory create = reinterpret_cast<CreateFactory>(
+                reinterpret_cast<void*>(GetProcAddress(dxgiModule_, "CreateDXGIFactory2")));
+        if (!create || FAILED(create(0, IID_IDXGIFactory4, factory_.put())))
+        {
+            log("d3d12: CreateDXGIFactory2 failed");
+            return;
+        }
+        {
+            BOOL allowTearing = FALSE;
+            ComPtr<IDXGIFactory5> factory5;
+            HRESULT supported = factory_->QueryInterface(IID_IDXGIFactory5, factory5.put());
+            if (SUCCEEDED(supported))
+                supported = factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                        &allowTearing, sizeof(allowTearing));
+            tearing_ = SUCCEEDED(supported) && allowTearing;
+        }
+        if (FAILED(factory_->EnumAdapterByLuid(device_->GetAdapterLuid(), IID_IDXGIAdapter3,
                     adapter_.put())))
             return;
         DXGI_ADAPTER_DESC adapterDesc = {};
@@ -4702,6 +4753,96 @@ private:
         return true;
     }
 
+#ifdef _WIN32
+    bool createSwapchain(Window* window, std::uint32_t width, std::uint32_t height)
+    {
+        if (!factory_)
+        {
+            log("d3d12: no DXGI factory, the window cannot get a swapchain");
+            return false;
+        }
+        UINT flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
+        if (tearing_) flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+        if (!window->swapChain)
+        {
+            DXGI_SWAP_CHAIN_DESC1 swapChainDesc = {};
+            swapChainDesc.Width = width;
+            swapChainDesc.Height = height;
+            swapChainDesc.Format = kWindowFormat;
+            swapChainDesc.Stereo = FALSE;
+            swapChainDesc.SampleDesc.Count = 1;
+            swapChainDesc.SampleDesc.Quality = 0;
+            swapChainDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT;
+            swapChainDesc.BufferCount = kFrames;
+            swapChainDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+            swapChainDesc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+            swapChainDesc.Flags = flags;
+            swapChainDesc.Scaling = DXGI_SCALING_STRETCH;
+            DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreenDesc = {};
+            fullscreenDesc.Windowed = TRUE;
+            ComPtr<IDXGISwapChain1> created;
+            HRESULT result = factory_->CreateSwapChainForHwnd(queue_.get(),
+                    static_cast<HWND>(platform_.window), &swapChainDesc, &fullscreenDesc, nullptr,
+                    reinterpret_cast<IDXGISwapChain1**>(created.put()));
+            if (FAILED(result))
+            {
+                logResult("CreateSwapChainForHwnd", result);
+                return false;
+            }
+            factory_->MakeWindowAssociation(static_cast<HWND>(platform_.window),
+                    DXGI_MWA_NO_ALT_ENTER);
+            result = created->QueryInterface(IID_IDXGISwapChain3, window->swapChain.put());
+            if (FAILED(result))
+            {
+                logResult("IDXGISwapChain3", result);
+                return false;
+            }
+        }
+        else
+        {
+            const HRESULT result =
+                    window->swapChain->ResizeBuffers(kFrames, width, height, kWindowFormat, flags);
+            if (FAILED(result))
+            {
+                logResult("ResizeBuffers", result);
+                return false;
+            }
+        }
+        const DXGI_COLOR_SPACE_TYPE colorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        UINT colorSpaceSupport = 0;
+        if (SUCCEEDED(window->swapChain->CheckColorSpaceSupport(colorSpace, &colorSpaceSupport)) &&
+                (colorSpaceSupport & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT))
+            window->swapChain->SetColorSpace1(colorSpace);
+        for (std::uint32_t i = 0; i < kFrames; ++i)
+        {
+            const HRESULT result =
+                    window->swapChain->GetBuffer(i, IID_ID3D12Resource, window->color[i].put());
+            if (FAILED(result))
+            {
+                logResult("IDXGISwapChain::GetBuffer", result);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void presentWindow()
+    {
+        if (!window_.swapChain || !windowReady_) return;
+        UINT flags = 0;
+        if (!vsync_ && !mailbox_ && tearing_) flags = DXGI_PRESENT_ALLOW_TEARING;
+        const HRESULT result = window_.swapChain->Present(vsync_ ? 1 : 0, flags);
+        if (result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET)
+        {
+            lost_ = true;
+            logResult("Present", result);
+            if (device_) logResult("the device was removed", device_->GetDeviceRemovedReason());
+        }
+        else if (FAILED(result))
+            logResult("Present", result);
+    }
+#endif
+
     bool rebuildWindow(std::uint32_t width, std::uint32_t height)
     {
         waitIdle();
@@ -4722,10 +4863,21 @@ private:
         }
         window.rtv = window.rtvHeap->GetCPUDescriptorHandleForHeapStart();
         window.dsv = window.dsvHeap->GetCPUDescriptorHandleForHeapStart();
+        bool swapchain = false;
+#ifdef _WIN32
+        if (platform_.window)
+        {
+            swapchain = true;
+            window.swapChain = window_.swapChain;
+            for (std::uint32_t i = 0; i < kFrames; ++i) window_.color[i].reset();
+            if (!createSwapchain(&window, width, height)) return false;
+        }
+#endif
         for (std::uint32_t i = 0; i < kFrames; ++i)
         {
-            if (!createImage(kWindowFormat, width, height, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-                        D3D12_RESOURCE_STATE_COMMON, &window.color[i]))
+            if (!swapchain && !createImage(kWindowFormat, width, height,
+                                      D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                      D3D12_RESOURCE_STATE_COMMON, &window.color[i]))
             {
                 log("d3d12: could not create the off-screen image");
                 return false;
@@ -5714,9 +5866,13 @@ private:
     std::uint64_t memoryOwn_ = 0;
     bool lost_ = false;
 #ifdef _WIN32
+    ComPtr<IDXGIFactory4> factory_;
     ComPtr<IDXGIAdapter3> adapter_;
     HMODULE dxgiModule_ = nullptr;
     std::uint64_t memoryCapacity_ = 0;
+    bool tearing_ = false;
+    bool vsync_ = true;
+    bool mailbox_ = false;
 #endif
 
     Window window_;
@@ -5768,6 +5924,8 @@ private:
     ComPtr<ID3D12DescriptorHeap> immediateHeap_;
     std::uint32_t immediateUsed_ = kNullUavViews;
     bool windowReady_ = false;
+    std::uint32_t failedWidth_ = 0;
+    std::uint32_t failedHeight_ = 0;
     bool shaderModel68_ = false;
 };
 

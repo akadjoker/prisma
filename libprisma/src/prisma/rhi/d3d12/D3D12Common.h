@@ -12,10 +12,44 @@
 
 #include <cstdint>
 
+#ifdef _WIN32
+typedef HRESULT(__stdcall* PFN_D3D12_SERIALIZE_ROOT_SIGNATURE)(
+        const D3D12_ROOT_SIGNATURE_DESC* root_signature_desc, D3D_ROOT_SIGNATURE_VERSION version,
+        ID3DBlob** blob, ID3DBlob** error_blob);
+
+#ifndef D3D12_CS_THREAD_GROUP_MAX_THREADS_PER_GROUP
+#define D3D12_CS_THREAD_GROUP_MAX_THREADS_PER_GROUP 1024
+#endif
+#ifndef D3D12_ENCODE_BASIC_FILTER
+#define D3D12_ENCODE_BASIC_FILTER(min, mag, mip, reduction)                                        \
+    ((D3D12_FILTER) ((((min) & D3D12_FILTER_TYPE_MASK) << D3D12_MIN_FILTER_SHIFT) |                \
+                     (((mag) & D3D12_FILTER_TYPE_MASK) << D3D12_MAG_FILTER_SHIFT) |                \
+                     (((mip) & D3D12_FILTER_TYPE_MASK) << D3D12_MIP_FILTER_SHIFT) |                \
+                     (((reduction) & D3D12_FILTER_REDUCTION_TYPE_MASK)                             \
+                             << D3D12_FILTER_REDUCTION_TYPE_SHIFT)))
+#endif
+#ifndef D3D12_ENCODE_ANISOTROPIC_FILTER
+#define D3D12_ENCODE_ANISOTROPIC_FILTER(reduction)                                                 \
+    ((D3D12_FILTER) (D3D12_ANISOTROPIC_FILTERING_BIT |                                             \
+                     D3D12_ENCODE_BASIC_FILTER(D3D12_FILTER_TYPE_LINEAR, D3D12_FILTER_TYPE_LINEAR, \
+                             D3D12_FILTER_TYPE_LINEAR, reduction)))
+#endif
+#endif
+
 namespace prisma
 {
 namespace d3d12
 {
+
+const D3D_SHADER_MODEL kShaderModel67 = static_cast<D3D_SHADER_MODEL>(0x67);
+const D3D12_FEATURE kFeatureOptions14 = static_cast<D3D12_FEATURE>(43);
+
+struct FeatureOptions14
+{
+    BOOL AdvancedTextureOpsSupported;
+    BOOL WriteableMSAATexturesSupported;
+    BOOL IndependentFrontAndBackStencilRefMaskSupported;
+};
 
 template<typename T>
 class ComPtr

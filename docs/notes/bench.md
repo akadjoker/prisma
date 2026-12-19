@@ -13,7 +13,7 @@ example_bench <gl|vulkan|d3d12> [window] [frames N] [warmup N] [scene NAME|all] 
 
 - Default: offscreen, 1280x720, 300 frames after 20 warm-up frames, every scene (`draws instanced fill compute upload
   deferred`). Every scene draws into an RGBA8 texture (`window`: into the window, whose size it takes).
-- `d3d12 window` prints a message and exits 2 (no DXGI swapchain yet).
+- `d3d12 window` works on Windows (DXGI swapchain); on Linux it prints a message and exits 2.
 - Scenes whose caps are missing print `skipped: <reason>`.
 - `--csv file` appends one line per scene (header written when the file is new), so the runs of the three APIs go into
   one table. `--save prefix` writes the final image of each scene as `<prefix>-<scene>.ppm`; `--compare prefix` reads
@@ -68,10 +68,9 @@ opens on screen. (`window` opens a real window for gl and vulkan; do not use it 
 
 Nothing was built or run on Windows yet (no Windows machine here); the code path is written but untested.
 
-Build: the repo's CMake only adds `examples/` when `test_driver` is configured, and `tests/` insists on finding libEGL.
-On Windows configure with `-DPRISMA_D3D12=ON -DPRISMA_D3D12_HEADERS=<MinGW's or the SDK's d3d12.h folder plus the folder
-with vkd3d_dxcapi.h>` and `-DPRISMA_EGL=NONE` (any value that is not "not found"; nothing links it on Windows), then build
-only `--target example_bench`. On Windows `example_bench` does not use EGL: for gl and vulkan it opens a small (64x64)
+Build: cross build with MinGW in `build-windows`, exact commands in docs/notes/d3d12/d3d12-stage-6.md; the zip
+`build-windows/prisma-bench-win64.zip` has the exes, the dxc DLLs and a README. `tests/` and `examples/` no longer need
+libEGL on Windows. On Windows `example_bench` does not use EGL: for gl and vulkan it opens a small (64x64)
 zen_plataform window and still renders into its own textures; d3d12 needs no window at all.
 
 Files to copy next to `example_bench.exe` (shaders and everything else are inside it):
@@ -90,8 +89,8 @@ example_bench d3d12  frames 300 --csv bench.csv --compare ref
 
 `bench.csv` then holds the three APIs in one table (`backend,scene,frames,width,height,cpu_p50_ms,cpu_p95_ms,
 frame_p50_ms,gpu_p50_ms,gpu_p95_ms,triangles,items,unit,messages,checksum,diff_pixels`). Run each API twice and keep
-the second run (the first fills the shader and driver caches). To see it on screen on Windows: `example_bench gl window`
-and `vulkan window` (D3D12 window mode waits for the DXGI swapchain).
+the second run (the first fills the shader and driver caches). To see it on screen on Windows: `example_bench gl window`,
+`vulkan window` and `d3d12 window`.
 
 ## Reading the results
 

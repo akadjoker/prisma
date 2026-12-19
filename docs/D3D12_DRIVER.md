@@ -35,7 +35,7 @@ so there are no copies of files, only two clones of one git history.
   So the tests run on the real card, hidden (no window: D3D12 renders offscreen and reads back), with
   `RADV_PERFTEST=emulate_rt`; mesh shaders cannot be tested here. Set `VKD3D_SHADER_CACHE_PATH=0` (it writes
   `vkd3d-proton.cache` in the working folder otherwise) and `VKD3D_DEBUG=none` to quiet it.
-- Windows (MinGW has `d3d12.h`): the same code loads `d3d12.dll`, `dxcompiler.dll`. `dxil.dll` must sit next to
+- Windows (MinGW has `d3d12.h`; cross build with `cmake/mingw-w64.cmake`, see docs/notes/d3d12/d3d12-stage-6.md): the same code loads `d3d12.dll`, `dxcompiler.dll`. `dxil.dll` must sit next to
   `dxcompiler.dll` (on Linux `libdxil.so` next to `libdxcompiler.so`): without it dxc still produces DXIL but unsigned,
   and the runtime refuses unsigned shaders outside developer mode. The dxc IIDs come from `vkd3d_dxcapi.h` with `INITGUID`
   in `D3D12Driver.cpp` on every platform, so `PRISMA_D3D12_HEADERS` must hold that header on Windows too. The final check
@@ -95,7 +95,9 @@ so there are no copies of files, only two clones of one git history.
   through READBACK-heap buffers.
 - **Y**: prisma's Vulkan driver flips the viewport (negative height) to get GL's y-up clip space; D3D12's clip space is
   already y-up, so its viewport is not flipped. Readback rows: as the Vulkan driver (the test checks it).
-- **Window**: DXGI swapchain only on Windows; on Linux the driver works offscreen (headless tests, `readPixels`).
+- **Window**: DXGI swapchain only on Windows (stage 6, `D3D12Platform::window` = HWND, flip-discard, two buffers,
+  resize on `framebufferSize`, `setVSync`); on Linux, and on Windows with a null window, the driver renders into its own
+  images (headless tests, `readPixels`).
 
 ## Decided by the user
 
@@ -145,7 +147,8 @@ Each stage is checked by `tests/test_driver.cpp` in a new `d3d12` mode (as `head
 4. Parity with Vulkan: command lists on queues, async readbacks, memory usage, deferred pipelines, device lost.
 5. Ray queries (DXR 1.1 inline), bindless (SM 6.6), dual-source and constant blending, transform feedback (stream output).
    Mesh shaders written but untestable here.
-6. Windows: DXGI swapchain with zen_plataform's HWND; prisma examples (triangle_window) on D3D12. (zengine stopped on
+6. Windows: DXGI swapchain with zen_plataform's HWND; prisma examples (triangle_window, bench) on D3D12. DONE as code on
+   2026-12-19, built with MinGW, not run (no Windows here). (zengine stopped on
    2026-12-19: no zengine stage; validation is prisma's own examples and test_driver.)
 7. A real Windows machine: debug layer, GPU-based validation, `samples/all`.
 
@@ -157,3 +160,6 @@ Each stage is checked by `tests/test_driver.cpp` in a new `d3d12` mode (as `head
 - 2026-12-19: stage 4 done on branch `d3d12` (uncommitted): command lists on direct, compute and copy queues,
   memoryUsage, specialization constants, shader (DXIL) cache, dual-source blending, deviceLost. Sample shading, multiple
   windows, geometry shaders and tessellation stay off; see docs/notes/d3d12/d3d12-stage-4.md.
+- 2026-12-19: stage 6 done as code on branch `d3d12` (uncommitted): DXGI swapchain (Windows), `d3d12 window` in
+  `example_bench` and `example_window`, MinGW cross build in `build-windows` and `prisma-bench-win64.zip`. Compiled and
+  linked with MinGW, never run on Windows; see docs/notes/d3d12/d3d12-stage-6.md.

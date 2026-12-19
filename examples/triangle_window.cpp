@@ -1,5 +1,6 @@
-// The triangle in a real window, turning, on Vulkan, OpenGL or the WebGL 2 profile:
-//   example_window [vulkan|gl|web] [frames N] [save]
+// The triangle in a real window, turning, on Vulkan, OpenGL, the WebGL 2 profile or, on
+// Windows, Direct3D 12:
+//   example_window [vulkan|gl|web|d3d12] [frames N] [save]
 // Escape or closing the window ends it; "frames N" stops after N frames and "save" writes the
 // last one to window-<backend>.ppm.
 #include "platform.h"
@@ -66,6 +67,14 @@ int main(int argc, char** argv)
             backend = argv[i];
     }
     const bool vulkan = strcmp(backend, "vulkan") == 0;
+    const bool d3d12 = strcmp(backend, "d3d12") == 0;
+#ifndef _WIN32
+    if (d3d12)
+    {
+        printf("d3d12 window mode needs a DXGI swapchain, which exists on Windows only\n");
+        return 2;
+    }
+#endif
 
     if (!platform_init())
     {
@@ -79,7 +88,7 @@ int main(int argc, char** argv)
     config.x = WINDOW_POS_CENTERED;
     config.y = WINDOW_POS_CENTERED;
     config.monitor = MONITOR_CURRENT;
-    config.render = vulkan ? RENDER_VULKAN : RENDER_GL;
+    config.render = vulkan || d3d12 ? RENDER_VULKAN : RENDER_GL;
 #ifdef PRISMA_GLES
     config.gl.profile = GL_PROFILE_ES;
     config.gl.major = 3;
@@ -109,10 +118,16 @@ int main(int argc, char** argv)
     vk.createSurface = createSurface;
     vk.framebufferSize = framebufferSize;
 
+    D3D12Platform d3d;
+    d3d.user = window;
+    d3d.window = window_native_handle(window, NATIVE_WINDOW);
+    d3d.framebufferSize = framebufferSize;
+
     DriverDesc desc;
-    desc.type = vulkan ? DriverType::Vulkan : DriverType::OpenGL;
+    desc.type = vulkan ? DriverType::Vulkan : d3d12 ? DriverType::D3D12 : DriverType::OpenGL;
     desc.gl = &gl;
     desc.vulkan = &vk;
+    desc.d3d12 = &d3d;
     desc.webProfile = strcmp(backend, "web") == 0;
     desc.log = [](const char* message) { printf("prisma: %s\n", message); };
     Driver* driver = createDriver(desc);

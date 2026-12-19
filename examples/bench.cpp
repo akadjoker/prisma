@@ -1431,12 +1431,14 @@ int main(int argc, char** argv)
         printf("unknown backend '%s'\n", options.backend);
         return 1;
     }
+#ifndef _WIN32
     if (d3d12 && options.window)
     {
-        printf("d3d12 window mode needs a DXGI swapchain, which the driver does not have yet; "
+        printf("d3d12 window mode needs a DXGI swapchain, which exists on Windows only; "
                "run d3d12 without 'window'\n");
         return 2;
     }
+#endif
 
 #ifdef PRISMA_BENCH_HEADLESS
     const bool platformWindow = options.window;
@@ -1474,7 +1476,7 @@ int main(int argc, char** argv)
         config.x = WINDOW_POS_CENTERED;
         config.y = WINDOW_POS_CENTERED;
         config.monitor = MONITOR_CURRENT;
-        config.render = vulkan ? RENDER_VULKAN : RENDER_GL;
+        config.render = vulkan || d3d12 ? RENDER_VULKAN : RENDER_GL;
         config.vsync = false;
         config.gl.profile = GL_PROFILE_CORE;
         config.gl.major = 4;
@@ -1512,8 +1514,17 @@ int main(int argc, char** argv)
 #endif
     }
 #endif
-    d3d.user = &hiddenSize;
-    d3d.framebufferSize = fixedSize;
+    if (host.window && d3d12)
+    {
+        d3d.user = host.window;
+        d3d.window = window_native_handle(host.window, NATIVE_WINDOW);
+        d3d.framebufferSize = windowSize;
+    }
+    else
+    {
+        d3d.user = &hiddenSize;
+        d3d.framebufferSize = fixedSize;
+    }
 
     DriverDesc desc;
     desc.type = vulkan ? DriverType::Vulkan : d3d12 ? DriverType::D3D12 : DriverType::OpenGL;
