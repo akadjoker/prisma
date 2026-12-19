@@ -6,3 +6,4 @@ docs/notes/**/*.ppm
 CLAUDE.md
 models/
 docs/notes/tutorials/*.png
+docs/notes/dx9ports/
