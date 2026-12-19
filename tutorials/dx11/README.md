@@ -1,22 +1,30 @@
 # Tutoriais Direct3D 11 em C# sobre o prisma
 
-Nós pegámos nos sete primeiros tutoriais do DirectX SDK (Direct3D 11) e escrevemo-los como scripts C# que correm na
+Nós pegámos nos catorze tutoriais do DirectX SDK (Direct3D 11) e escrevemo-los como scripts C# que correm na
 máquina virtual do zenc, por cima da camada gráfica do prisma. O mesmo script corre em OpenGL, Vulkan e Direct3D 12.
 
 A grande vantagem: compilamos o programa de C++ **uma vez** e, depois disso, mudar um tutorial é editar um `.cs` e
 voltar a correr. Não há mais builds.
 
-Os tutoriais seguem os originais (`Tutorial01.cpp` a `Tutorial07.cpp`, licença MIT da Microsoft, ver
+Os tutoriais seguem os originais (`Tutorial01.cpp` a `Tutorial14.cpp`, licença MIT da Microsoft, ver
 `LICENSE-DirectX-SDK`): mesmos dados, mesmas matrizes, mesma ordem de chamadas, sempre que o prisma o permite.
 
 ## O que há aqui
 
 ```
 tutorials/dx11/
-  Tutorial01 ... Tutorial07/   um script por tutorial (TutorialNN.cs) e os shaders em GLSL (shaders/)
-  common/DxMath.cs             as matrizes do DirectXMath (XMMatrixLookAtLH, XMMatrixPerspectiveFovLH, ...)
-  common/Dds.cs                leitor de ficheiros .dds (faz o papel de CreateDDSTextureFromFile)
+  Tutorial01 ... Tutorial14/   um script por tutorial (TutorialNN.cs) e os shaders em GLSL (shaders/)
+  common/DxMath.cs             as matrizes, vetores e quaterniões do DirectXMath (XMMatrixLookAtLH, XMMatrixInverse, ...)
+  common/Dds.cs                leitor de ficheiros .dds (faz o papel de CreateDDSTextureFromFile): 2D, cubos, DXT1-5, float32
+  common/SdkMesh.cs            a parte do SDKmesh do DXUT que o tiny.sdkmesh precisa
+  common/Camera.cs             CModelViewerCamera (e o arcball) do DXUT
+  common/Controls.cs           as caixas de seleção, listas e barras deslizantes do DXUT, ligadas ao teclado
+  common/SrgbTarget.cs         o alvo sRGB com profundidade e stencil e a cópia para a janela (Tutoriais 8 a 14)
+  common/shaders/              os dois shaders dessa cópia
   media/seafloor.dds           a textura do Tutorial 7
+  media/misc/                  seafloor.dds (DXT1, Tutorial 8), MarbleClouds.dds e NormTest.dds (Tutorial 14)
+  media/Tiny/                  tiny.sdkmesh e Tiny_skin.dds (Tutoriais 9 a 14)
+  media/Lobby/LobbyCube.dds    o mapa de ambiente em cubo (Tutorial 12)
   tools/build_shaders.sh       compila todos os shaders (um comando)
   tools/run.sh                 corre um tutorial
   tools/compare.py             corre tudo nos três backends e compara as imagens
@@ -54,7 +62,7 @@ Precisa do `glslangValidator` no PATH (pacote `glslang-tools`) e do `spirv-cross
 ## 3. Correr um tutorial
 
 ```
-sh tutorials/dx11/tools/run.sh <1-7> <gl|vulkan|d3d12> [frames N] [time T] [--shot ficheiro.png]
+sh tutorials/dx11/tools/run.sh <1-14> <gl|vulkan|d3d12> [frames N] [time T] [argumentos do tutorial] [--shot ficheiro.png]
 ```
 
 | Argumento | O que faz |
@@ -63,6 +71,7 @@ sh tutorials/dx11/tools/run.sh <1-7> <gl|vulkan|d3d12> [frames N] [time T] [--sh
 | `frames N` | desenha N imagens e sai; **sem janela** (offscreen), só no Linux por enquanto |
 | `time T` | fixa o tempo da animação em T segundos (o original usa o relógio) |
 | `--shot ficheiro.png` | grava a última imagem em PNG |
+| argumentos do tutorial | os controlos dos Tutoriais 10 a 14, ver a secção "Controlos" |
 
 Sem `frames`, abre uma janela de 800x600 e anima até a fechares. Por exemplo, sem janela:
 
@@ -82,7 +91,8 @@ script, e é daí que ele vai buscar os shaders):
 
 ```
 prisma_cs run --lib bindings/zenc/ZPrisma.cs --lib tutorials/dx11/common/DxMath.cs --lib tutorials/dx11/common/Dds.cs \
-    tutorials/dx11/Tutorial07/Tutorial07.cs gl frames 1
+    --lib tutorials/dx11/common/SdkMesh.cs --lib tutorials/dx11/common/Camera.cs --lib tutorials/dx11/common/Controls.cs \
+    --lib tutorials/dx11/common/SrgbTarget.cs tutorials/dx11/Tutorial07/Tutorial07.cs gl frames 1
 ```
 
 As `--lib` vêm antes do script; os argumentos do tutorial vêm depois.
@@ -109,7 +119,16 @@ Regras do prisma que se notam nos tutoriais:
   matrizes do `DxMath.cs` seguem para os shaders tal como estão, sem conversões. Este é o único sítio onde o dizemos.
 * **A janela já traz o buffer de profundidade.** O `CreateTexture2D(D24S8)` mais `CreateDepthStencilView` do
   original não precisa de equivalente: `zp_pass_window(r, g, b, a, clearDepth)` limpa cor e profundidade.
-* **Sem conversão sRGB** no passe da janela, como num swap chain `R8G8B8A8_UNORM`.
+* **Sem conversão sRGB** no passe da janela, como num swap chain `R8G8B8A8_UNORM`. Isto vale para os Tutoriais 1 a 7.
+  Os Tutoriais 8 a 14 usam o DXUT, que cria sempre um swap chain `R8G8B8A8_UNORM_SRGB` (`DXUT.cpp`,
+  `DXUTApplyDefaultDeviceSettings`) e os tutoriais não o mudam. Por isso desenham para um alvo `RGBA8_SRGB` com
+  profundidade e stencil `D24S8` (`common/SrgbTarget.cs`, um só auxiliar para os sete) e, no fim, um passe a ecrã
+  inteiro copia-o para a janela. A cor de limpeza, o blend do Tutorial 14 e as texturas sem sRGB comportam-se como no
+  original: o fundo `MidnightBlue` (0.098, 0.098, 0.439 em linear) sai com os bytes `(88, 88, 177)`. O passe de cópia
+  lê o alvo com `texelFetch` (a leitura do alvo `SRGB` devolve o valor linear) e **volta a codificar** com a fórmula
+  sRGB antes de escrever na janela `UNORM`; ler e escrever sem recodificar daria os bytes lineares (`(25, 25, 112)`). O
+  alvo tem o tamanho da janela e é refeito se ela mudar de tamanho. Os alvos do prisma lêem-se com a origem em baixo
+  (v = 0 em baixo, nos três backends), por isso o passe de cópia usa `uv = canto` sem inverter o eixo.
 * Faces: o D3D11 trata por defeito o sentido horário como frente e corta as traseiras. Em todos os pipelines
   usamos `zp_pipeline_raster(ZP_CULL_BACK, ZP_FRONT_CW, false)`.
 
@@ -244,6 +263,126 @@ HLSL para GLSL: a textura e o amostrador separados do HLSL são um só `sampler2
 O `seafloor.dds` é RGBA de 8 bits, 256x256, com um só mip. `Dds.cs` lê o cabeçalho e escolhe `ZP_FORMAT_RGBA8`
 (máscaras `ff`, `ff00`, `ff0000`, `ff000000`); entende também DXT1 a DXT5, e recusa cubos e volumes.
 
+## Tutorial 8: índices de 32 bits e DXUT
+
+O cubo do Tutorial 7 com três diferenças: os índices são de 32 bits, a textura é `misc/seafloor.dds` (DXT1, 256x256, 9
+mips; **não** é o ficheiro do Tutorial 7) e o plano de corte distante passa a 100. O resto (cor que muda com o tempo) é igual, mas tem **um** buffer de constantes (`cbChangesEveryFrame`: mundo vezes vista vezes projeção, mundo e a cor) em vez dos três do Tutorial 7. A janela do DXUT (`DXUTInit`, `DXUTCreateWindow`, ...) é o `zp_open`.
+
+| Direct3D 11 / DXUT | ZPrisma |
+|---|---|
+| `IASetIndexBuffer(R32_UINT)` | `zp_buffer_update_i32` no buffer de índices; `zp_bind_index_buffer` |
+| `DXUTCreateShaderResourceViewFromFile` (DXT1) | `Dds.Load` (BC1; recusa-se com uma mensagem clara se `zp_caps_texture_bc()` for falso) |
+| `XMMatrixRotationY(60 * XMConvertToRadians(t))` | `DxMath.XMConvertToRadians` |
+
+## Tutorial 9: ficheiros SDKMESH
+
+Desenha o `tiny.sdkmesh` (4432 vértices de 32 bytes: posição, normal, texcoord; 20523 índices de 32 bits; uma
+malha, um subconjunto, um material com `Tiny_skin.dds`). A luz é `(-0.577, 0.577, -0.577)`; o cálculo da luz é no
+vertex shader, como no original. Câmara parada em `(0, 3, -500)`.
+
+| Direct3D 11 / DXUT | ZPrisma |
+|---|---|
+| `CDXUTSDKMesh::Create` | `SdkMesh.Create` (lê o ficheiro, cria os buffers e as texturas) |
+| `GetVB11`, `GetIB11`, `GetIBFormat11`, `GetVertexStride` | `GetVB`, `GetIB`, `GetVertexStride` |
+| `GetNumSubsets`, `GetSubset`, `GetPrimitiveType11`, `GetMaterial` | os mesmos nomes (a topologia sai em `ZP_TOPOLOGY_...`) |
+| `IASetInputLayout` com `POSITION` em 0, `NORMAL` em 12 e `TEXCOORD` em 24 (o layout escrito em cada tutorial) | `zp_pipeline_vertex_buffer(0, GetVertexStride, ...)` e três `zp_pipeline_attribute`, escritos em cada tutorial com os mesmos desvios 0, 12 e 24 |
+| `DrawIndexed(IndexCount, 0, VertexStart)` por subconjunto | `zp_draw_indexed(IndexCount, 0, 1, VertexStart, 0)`; um pipeline por subconjunto (cada um com a sua topologia) |
+
+Nós **não** portámos `RenderMesh`/`Render` do SDKmesh: os tutoriais desenham o seu próprio ciclo de subconjuntos, e nós
+fazemos o mesmo. Não há quadros nem animação, nem texturas de normais ou de especular (o `tiny.sdkmesh` não usa).
+As texturas difusas da malha são carregadas **forçadas a sRGB** (o `CreateTextureFromFile(..., true)` do original é
+`DDS_LOADER_FORCE_SRGB`), por isso a textura é descodificada para linear antes de iluminar. Como o alvo é sRGB (ver acima), a imagem final tem o mesmo brilho que no original.
+O `Tiny_skin.dds` é `B8G8R8X8` e nós convertemos para RGBA8 no CPU (alfa 255). Se uma textura do material não carregar, o original guarda `ERROR_RESOURCE_VALUE` e o `RenderMesh` não liga nada; os tutoriais passariam esse valor tal como está ao shader. Aqui o `SdkMesh` escreve a falha, guarda `ERROR_RESOURCE_VALUE` e `GetDiffuseRV` devolve uma textura branca de 1x1.
+
+## Tutorial 10: a câmara e o primeiro controlo
+
+Tutorial 9 com o `CModelViewerCamera` (olho `(0, 3, -800)`, ponto `(0, 1, 0)`, campo de visão pi/4, planos 0.1 e 1000),
+o modelo rodado `-90` graus em x, e dois controlos DXUT: a barra "Puffiness" (0 a 20, `Pos + Norm * Puffiness` no vertex
+shader) e a caixa "Toggle Spinning".
+
+| Direct3D 11 / DXUT | ZPrisma |
+|---|---|
+| `CModelViewerCamera` (`SetViewParams`, `SetProjParams`, `SetWindow`, `SetButtonMasks`, `FrameMove`) | `ModelViewerCamera` em `Camera.cs` |
+| `CDXUTSlider` | `Slider` em `Controls.cs` |
+| `CDXUTCheckBox` | `CheckBox` em `Controls.cs` |
+| `g_World = XMMatrixRotationX(-pi/2) * (spin ? RotationY(60 t) : RotationY(pi))` | igual, com `DxMath` |
+
+## Tutorial 11: efeitos (FX) e a onda
+
+O original usa um ficheiro `.fx` (Effects11) com três buffers de constantes: `cbConstant` (a luz), `cbChangesEveryFrame`
+(mundo, vista, projeção e `Time`) e `cbUserChanges` (`Waviness`). O vertex shader ondula o modelo em x com
+`Pos.x += sin(Pos.y * 0.1 + Time) * Waviness`. O plano distante é 5000 e o teste de profundidade é `LESS_EQUAL`.
+
+| Effects11 | ZPrisma |
+|---|---|
+| `ID3DX11Effect`, `GetTechniqueByName`, `Apply` | o pipeline (`zp_pipeline_make`); a técnica só traz os estados que nomeia |
+| `GetVariableByName(...)->SetMatrix/SetFloat` | `zp_buffer_update_f32` nos três buffers (um por `cbuffer`) |
+| `cbuffer cbUserChanges { float Waviness; }` | buffer próprio, `Waviness` mais 12 bytes de enchimento |
+
+## Tutorial 12: mapa de ambiente
+
+Tutorial 11 sem o controlo de ondulação (o original nunca escreve `Time` nem `Waviness`, ficam a 0) mais uma textura em cubo
+(`Lobby/LobbyCube.dds`, DXT1 256x256, 6 faces) refletida no modelo: `reflect(normalNaVista, (0, 0, -1))`.
+
+| Direct3D 11 / DXUT | ZPrisma |
+|---|---|
+| `TextureCube` + `samplerLinearClamp` | `samplerCube` em `set = 1, binding = 1` + `zp_sampler_create(..., CLAMP, CLAMP, CLAMP, ...)` (o `samLinearClamp` do `.fx` só define U e V, e o resto do estado por defeito do D3D11 é `CLAMP`) |
+| `DXUTCreateShaderResourceViewFromFile` (cubo) | `Dds.Load` (6 camadas com `zp_texture_update`, uma por face) |
+
+## Tutorial 13: geometry shader
+
+Um geometry shader transforma cada triângulo numa pirâmide (12 vértices de saída) e afasta-a segundo `Explode`.
+
+| Direct3D 11 | ZPrisma |
+|---|---|
+| `GSSetShader`, `SetGeometryShader(CompileShader(gs_4_0, GS()))` | `zp_pipeline_geometry(shader)`; ficheiro `Tutorial13.geom` com `triangle_strip`, `max_vertices = 12` |
+
+O backend Direct3D 12 do prisma ainda não implementa o estágio de geometry shader (é uma lacuna em aberto do prisma; o Direct3D 12 em si suporta-o). O script pergunta `zp_caps_geometry_shaders()` logo a seguir ao
+`zp_open` (não olha para o nome do driver): se for falso, escreve uma linha `SKIP: ...`, fecha e sai com 0, **sem imagem** (o `compare.py` só aceita a falta de imagem quando vê a linha `SKIP:`; qualquer outra saída sem imagem é uma falha). No `gl`
+e no `vulkan` corre.
+
+## Tutorial 14: estados de blend, rasterizador e depth-stencil
+
+O Tutorial 14 desenha o modelo, um quadrado com `MarbleClouds.dds` (DXT5; escala 150x150, cinco modos de blend) e um quadrado
+a ecrã inteiro com `NormTest.dds` (float32, FourCC 116) só onde o stencil é diferente de 0. Os 330 pipelines (6 rasterizadores x 9 depth-stencil x (1 da cena e 5 do quadrado), mais 6 do quadrado com stencil) são todos construídos no início, fora de qualquer passe. A aplicação escolhe 6 rasterizadores
+(cull nenhum/frente/trás x sólido/linhas) e 9 depth-stencil (profundidade desligada/`LESS`/`GREATER` x stencil desligado/
+incremento ao falhar a profundidade/incremento ao passar). Os estados de blend e os do `RenderWithStencil` vêm das
+técnicas do `.fx`.
+
+| Direct3D 11 / Effects11 | ZPrisma |
+|---|---|
+| `RSSetState(g_pRasterStates[i])` | `zp_pipeline_raster(cull, ZP_FRONT_CW, wireframe)` num pipeline por modo |
+| `OMSetDepthStencilState(state, 0)` | `zp_pipeline_depth` + `zp_pipeline_stencil` + `zp_set_stencil_reference(0)` |
+| `STENCIL_OP_INCR` | `ZP_STENCIL_INCREMENT_CLAMP` |
+| `BlendState SrcAlphaBlendingAdd ...` (as quatro técnicas) | `zp_pipeline_blend(0, true, SRC_ALPHA ou SRC_COLOR, ONE, ADD ou SUBTRACT, ZERO, ZERO, ADD, 0xF)` |
+| `RenderWithStencilState` | `zp_pipeline_stencil(true, NOT_EQUAL, ZERO, KEEP, KEEP, 0xFF, 0x00)`, profundidade desligada |
+| `technique11 RenderScene / RenderQuad* / RenderWithStencil` | um pipeline por combinação, criado quando é preciso e guardado numa tabela |
+
+Os pipelines usam o rasterizador e o depth-stencil do modo escolhido pelo utilizador; só o `RenderWithStencil` traz o
+seu (a técnica do `.fx` sobrepõe-se ao da aplicação, tal como no original). `Puffiness` (declarada na aplicação) não
+existe no `.fx`, por isso não tem efeito, como no original. Os modos de linhas precisam de `zp_caps_wireframe()`: sem
+essa capacidade só há os três primeiros modos de rasterizador (um pedido de modo 3 a 5 imprime uma linha `SKIP:` e sai com 0, sem imagem).
+
+## Controlos (DXUT) e argumentos
+
+Cada controlo do DXUT tem uma tecla **e** um argumento da linha de comandos com o valor por defeito do original. Em
+cada alteração, o programa escreve o valor atual. Nas imagens sem janela (`frames N`) usa-se o argumento.
+
+| Tutorial | Controlo do original | Tecla | Argumento (por defeito) |
+|---|---|---|---|
+| 10 | barra "Puffiness" (0 a 20) | setas (Esquerda/Baixo -0.01, Direita/Cima +0.01), PgDn/PgUp -/+ 2.00, Home/End mín./máx. | `puffiness V` (0) |
+| 10 a 14 | caixa "Toggle Spinning" | Espaço | `spin 0\|1` (1) |
+| 11 | barra "Waviness" (0 a 20) | as mesmas da barra | `waviness V` (0) |
+| 13 | barra "Explode Amount" (0 a 20) | as mesmas da barra | `explode V` (0) |
+| 14 | lista "(Q)uad Render Mode" (5) | Q (avança e volta ao início) | `quad 0-4` (0) |
+| 14 | lista "Scene (R)asterizer Mode" (6) | R | `raster 0-5` (0) |
+| 14 | lista "Scene Depth/(S)tencil Mode" (9) | S | `depthstencil 0-8` (0) |
+| 10 a 14 | `CModelViewerCamera` | roda do rato aproxima/afasta; botão do meio roda a vista; `CAM_RESET` volta à vista inicial: Home nos Tutoriais 12 e 14 (a tecla do original), Backspace nos 10, 11 e 13 (Home é da barra) | sem janela, fica a vista inicial |
+
+A barra do DXUT vai de 0 a 2000 e o valor é `posição * 0.01`; as teclas de repetição (meio segundo e depois 30 vezes por
+segundo) são as do Windows. A caixa muda quando se solta o Espaço. O botão esquerdo do rato roda o arcball do mundo, que
+os tutoriais nunca usam; nós não o ligamos. O Tutorial 12 só tem a caixa "Toggle Spinning". No original, o Home da barra só actua se ela tiver o foco; aqui o controlo tem sempre o foco, por isso nos tutoriais com barra o `CAM_RESET` passa para Backspace.
+
 ## 5. Comparar os backends
 
 ```
@@ -262,15 +401,47 @@ Resultado que nós medimos (800x600, uma imagem, `time 1.0`):
 | 4 | 1 e 20 | 1 e 20 | 0 e 0 |
 | 5 | 1 e 65 | 1 e 65 | 0 e 0 |
 | 7 | 1 e 2986 | 1 e 2989 | 1 e 15 |
+| 8 | 149 e 1355 | 149 e 1347 | 1 e 8 |
+| 9 | 177 e 1014 | 194 e 1015 | 194 e 13 |
+| 10 | 176 e 948 | 195 e 972 | 195 e 27 |
+| 11 | 177 e 917 | 177 e 917 | 0 e 0 |
+| 12 | 147 e 4990 | 147 e 4987 | 5 e 14 |
+| 13 | 168 e 984 | sem imagem | sem imagem |
+| 14 | 177 e 1145 | 177 e 1144 | 1 e 1 |
 
-(maior desvio e pixels diferentes.) A diferença máxima é de uma unidade num canal: arredondamento da
-interpolação, ou do filtro de textura no Tutorial 7.
+(maior desvio e pixels diferentes.) Nos Tutoriais 1 a 7 a diferença máxima é de uma unidade num canal: arredondamento
+da interpolação, ou do filtro de textura no Tutorial 7. Nos 8 a 14 os pixels diferem em quase todos por 1 a 3 unidades
+(filtro de textura e arredondamento); os desvios grandes são meia dúzia de pixels de contorno do modelo ou do cubo, onde
+um lado cobre o pixel e o outro não. Nós confirmámos isto nos pares gl / vulkan dos Tutoriais 8 a 14: com desvio acima de 12 ficam
+entre 1 (Tutorial 8) e 9 (Tutorial 14) pixels por imagem, nos Tutoriais 8, 9, 12 e 14 que contámos. O par vulkan / d3d12 do Tutorial 10 tem 27 pixels com desvio
+grande, numa faixa estreita do corpo do modelo, e não os analisámos mais. O Tutorial 13 não corre no d3d12 (ver acima), por isso só tem o par
+gl / vulkan.
+
+Também comparámos com valores diferentes do defeito: `puffiness 10 spin 0` (Tutorial 10) dá uma imagem diferente
+da por defeito nos três backends, e `waviness 5` e `explode 5` (Tutoriais 11 e 13) mudam o modelo como no original.
+No Tutorial 14 vimos quatro modos no gl. Linhas com `SrcAlphaAdd` desenha o contorno do modelo e do quadrado.
+`DepthLess/StencilIncOnPass` com cull atrás mostra o `NormTest` só onde o modelo e o quadrado escreveram stencil.
+`DepthGreater/StencilIncOnPass` dá o ecrã vazio: o buffer de profundidade foi limpo a 1.0 e nada passa `GREATER`, nem o
+quadrado, nem o stencil. `DepthOff/StencilIncOnFail` não incrementa nada (sem teste de profundidade não há falha) e dá a
+mesma imagem do modo 0. É o que o código original faz. Comparámos entre backends `depthstencil 7 raster 2` (gl difere em 1 pixel, desvio 99), `quad 1 raster 3` (350 pixels
+de linhas, desvio 184), `quad 2` (3969 pixels, desvio 177) e `quad 3` (1155 pixels, desvio 177); nos quatro, vulkan e d3d12
+dão imagens iguais salvo 0 a 1 pixel. Isto mostra que o buffer de profundidade da janela traz stencil nos três backends.
 
 ## 6. Diferenças em relação aos originais
 
 * Os shaders são GLSL, compilados antes para `.zps`; os originais são HLSL compilados em tempo de execução com o
   `D3DCompileFromFile`.
-* O `seafloor.dds` é lido por `Dds.cs` (o original usa a `DDSTextureLoader`).
+* O `seafloor.dds` e os outros ficheiros `.dds` são lidos por `Dds.cs` (o original usa a `DDSTextureLoader`). O `Dds.cs`
+  converte no CPU o `B8G8R8X8` e o `B8G8R8A8` para RGBA8, e recusa volumes e formatos que a capacidade do backend não
+  permite (BC sem `zp_caps_texture_bc`, float32 sem `zp_caps_float_linear_filtering`).
+* O `SdkMesh.cs` só faz o que o `tiny.sdkmesh` precisa: uma malha, buffers de vértices e índices, subconjuntos e
+  materiais com a textura difusa. Não faz quadros, animação nem `RenderMesh`.
+* O `Camera.cs` só tem o que os tutoriais usam: o botão do meio roda a vista, a roda aproxima, e o resto (arcball do
+  mundo, velocidades do teclado e do comando) está parado. Sem janela fica a vista inicial.
+* Os controlos do DXUT (barras, caixas, listas) não têm desenho: não há texto nem widgets na janela. Cada um é uma tecla
+  mais um argumento, e o valor atual é escrito no terminal.
+* No Tutorial 13 o d3d12 não corre: o backend Direct3D 12 do prisma ainda não implementa o geometry shader (o Direct3D 12 em si suporta-o).
+* A captura original do SDK só existe para o Tutorial 7; os Tutoriais 8 a 14 estão descritos a partir do código.
 * Não tratamos o redimensionamento da janela, tal como o original (a janela dele também não se redimensiona).
 * O tempo vem de `zp_time`, que conta desde que o dispositivo abre (o original conta desde o primeiro
   `GetTickCount64`). `time T` fixa-o.

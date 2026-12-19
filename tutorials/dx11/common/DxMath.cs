@@ -223,4 +223,285 @@ static class DxMath
         m[14] = -fRange * nearZ;
         return m;
     }
+
+    public static float XMConvertToRadians(float degrees)
+    {
+        return degrees * (XM_PI / 180.0f);
+    }
+    public static float[] XMVectorAdd(float[] a, float[] b)
+    {
+        return XMVectorSet(a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]);
+    }
+    public static float[] XMVectorSubtract(float[] a, float[] b)
+    {
+        return XMVectorSet(a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]);
+    }
+    public static float[] XMVectorMultiply(float[] a, float[] b)
+    {
+        return XMVectorSet(a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]);
+    }
+    public static float[] XMVectorMultiplyAdd(float[] a, float[] b, float[] c)
+    {
+        return XMVectorSet(a[0] * b[0] + c[0], a[1] * b[1] + c[1], a[2] * b[2] + c[2], a[3] * b[3] + c[3]);
+    }
+    public static float[] XMVectorNegativeMultiplySubtract(float[] a, float[] b, float[] c)
+    {
+        return XMVectorSet(c[0] - (a[0] * b[0]), c[1] - (a[1] * b[1]), c[2] - (a[2] * b[2]), c[3] - (a[3] * b[3]));
+    }
+    public static float[] XMVectorDivide(float[] a, float[] b)
+    {
+        return XMVectorSet(a[0] / b[0], a[1] / b[1], a[2] / b[2], a[3] / b[3]);
+    }
+    public static float[] XMVectorReciprocal(float[] v)
+    {
+        return XMVectorSet(1.0f / v[0], 1.0f / v[1], 1.0f / v[2], 1.0f / v[3]);
+    }
+    public static float[] XMVectorSplatX(float[] v)
+    {
+        return XMVectorSet(v[0], v[0], v[0], v[0]);
+    }
+    public static float[] XMVectorSplatY(float[] v)
+    {
+        return XMVectorSet(v[1], v[1], v[1], v[1]);
+    }
+    public static float[] XMVectorSplatZ(float[] v)
+    {
+        return XMVectorSet(v[2], v[2], v[2], v[2]);
+    }
+    public static float[] XMVectorSplatW(float[] v)
+    {
+        return XMVectorSet(v[3], v[3], v[3], v[3]);
+    }
+    public static float[] XMVectorPermute(float[] a, float[] b, int x, int y, int z, int w)
+    {
+        return XMVectorSet(x < 4 ? a[x] : b[x - 4], y < 4 ? a[y] : b[y - 4], z < 4 ? a[z] : b[z - 4], w < 4 ? a[w] : b[w - 4]);
+    }
+    public static float[] XMVectorSwizzle(float[] v, int x, int y, int z, int w)
+    {
+        return XMVectorSet(v[x], v[y], v[z], v[w]);
+    }
+    public static float[] XMVectorSelect(float[] a, float[] b, int c0, int c1, int c2, int c3)
+    {
+        return XMVectorSet(c0 != 0 ? b[0] : a[0], c1 != 0 ? b[1] : a[1], c2 != 0 ? b[2] : a[2], c3 != 0 ? b[3] : a[3]);
+    }
+    public static float[] XMVector4Dot(float[] a, float[] b)
+    {
+        float value = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+        return XMVectorSet(value, value, value, value);
+    }
+    public static float[] XMVector3LengthSq(float[] v)
+    {
+        return XMVector3Dot(v, v);
+    }
+    public static float[] XMVector3Length(float[] v)
+    {
+        float length = MathF.Sqrt(XMVector3LengthSq(v)[0]);
+        return XMVectorSet(length, length, length, length);
+    }
+    public static float[] XMVector3TransformCoord(float[] v, float[] m)
+    {
+        float[] z = XMVectorSplatZ(v);
+        float[] y = XMVectorSplatY(v);
+        float[] x = XMVectorSplatX(v);
+
+        float[] result = XMVectorMultiplyAdd(z, XMMatrixRow(m, 2), XMMatrixRow(m, 3));
+        result = XMVectorMultiplyAdd(y, XMMatrixRow(m, 1), result);
+        result = XMVectorMultiplyAdd(x, XMMatrixRow(m, 0), result);
+
+        float[] w = XMVectorSplatW(result);
+        return XMVectorDivide(result, w);
+    }
+    public static float[] XMMatrixRow(float[] m, int row)
+    {
+        return XMVectorSet(m[row * 4], m[row * 4 + 1], m[row * 4 + 2], m[row * 4 + 3]);
+    }
+    public static float[] XMMatrixFromRows(float[] r0, float[] r1, float[] r2, float[] r3)
+    {
+        float[] m = new float[16];
+        for (int i = 0; i < 4; i++)
+        {
+            m[i] = r0[i];
+            m[4 + i] = r1[i];
+            m[8 + i] = r2[i];
+            m[12 + i] = r3[i];
+        }
+        return m;
+    }
+    public static float[] XMQuaternionMultiply(float[] q1, float[] q2)
+    {
+        return XMVectorSet((q2[3] * q1[0]) + (q2[0] * q1[3]) + (q2[1] * q1[2]) - (q2[2] * q1[1]),
+                           (q2[3] * q1[1]) - (q2[0] * q1[2]) + (q2[1] * q1[3]) + (q2[2] * q1[0]),
+                           (q2[3] * q1[2]) + (q2[0] * q1[1]) - (q2[1] * q1[0]) + (q2[2] * q1[3]),
+                           (q2[3] * q1[3]) - (q2[0] * q1[0]) - (q2[1] * q1[1]) - (q2[2] * q1[2]));
+    }
+    public static float[] XMQuaternionRotationMatrix(float[] m)
+    {
+        float[] q = new float[4];
+        float r22 = m[10];
+        if (r22 <= 0.0f)
+        {
+            float dif10 = m[5] - m[0];
+            float omr22 = 1.0f - r22;
+            if (dif10 <= 0.0f)
+            {
+                float fourXSqr = omr22 - dif10;
+                float inv4x = 0.5f / MathF.Sqrt(fourXSqr);
+                q[0] = fourXSqr * inv4x;
+                q[1] = (m[1] + m[4]) * inv4x;
+                q[2] = (m[2] + m[8]) * inv4x;
+                q[3] = (m[6] - m[9]) * inv4x;
+            }
+            else
+            {
+                float fourYSqr = omr22 + dif10;
+                float inv4y = 0.5f / MathF.Sqrt(fourYSqr);
+                q[0] = (m[1] + m[4]) * inv4y;
+                q[1] = fourYSqr * inv4y;
+                q[2] = (m[6] + m[9]) * inv4y;
+                q[3] = (m[8] - m[2]) * inv4y;
+            }
+        }
+        else
+        {
+            float sum10 = m[5] + m[0];
+            float opr22 = 1.0f + r22;
+            if (sum10 <= 0.0f)
+            {
+                float fourZSqr = opr22 - sum10;
+                float inv4z = 0.5f / MathF.Sqrt(fourZSqr);
+                q[0] = (m[2] + m[8]) * inv4z;
+                q[1] = (m[6] + m[9]) * inv4z;
+                q[2] = fourZSqr * inv4z;
+                q[3] = (m[1] - m[4]) * inv4z;
+            }
+            else
+            {
+                float fourWSqr = opr22 + sum10;
+                float inv4w = 0.5f / MathF.Sqrt(fourWSqr);
+                q[0] = (m[6] - m[9]) * inv4w;
+                q[1] = (m[8] - m[2]) * inv4w;
+                q[2] = (m[1] - m[4]) * inv4w;
+                q[3] = fourWSqr * inv4w;
+            }
+        }
+        return q;
+    }
+    public static float[] XMMatrixRotationQuaternion(float[] quaternion)
+    {
+        float[] constant1110 = XMVectorSet(1.0f, 1.0f, 1.0f, 0.0f);
+
+        float[] q0 = XMVectorAdd(quaternion, quaternion);
+        float[] q1 = XMVectorMultiply(quaternion, q0);
+
+        float[] v0 = XMVectorPermute(q1, constant1110, 1, 0, 0, 7);
+        float[] v1 = XMVectorPermute(q1, constant1110, 2, 2, 1, 7);
+        float[] r0 = XMVectorSubtract(constant1110, v0);
+        r0 = XMVectorSubtract(r0, v1);
+
+        v0 = XMVectorSwizzle(quaternion, 0, 0, 1, 3);
+        v1 = XMVectorSwizzle(q0, 2, 1, 2, 3);
+        v0 = XMVectorMultiply(v0, v1);
+
+        v1 = XMVectorSplatW(quaternion);
+        float[] v2 = XMVectorSwizzle(q0, 1, 2, 0, 3);
+        v1 = XMVectorMultiply(v1, v2);
+
+        float[] r1 = XMVectorAdd(v0, v1);
+        float[] r2 = XMVectorSubtract(v0, v1);
+
+        v0 = XMVectorPermute(r1, r2, 1, 4, 5, 2);
+        v1 = XMVectorPermute(r1, r2, 0, 6, 0, 6);
+
+        return XMMatrixFromRows(XMVectorPermute(r0, v0, 0, 4, 5, 3),
+                                XMVectorPermute(r0, v0, 6, 1, 7, 3),
+                                XMVectorPermute(r0, v1, 4, 5, 2, 3),
+                                XMVectorSet(0.0f, 0.0f, 0.0f, 1.0f));
+    }
+    public static float[] XMMatrixInverse(float[] m)
+    {
+        float[] mt = XMMatrixTranspose(m);
+        float[] mt0 = XMMatrixRow(mt, 0);
+        float[] mt1 = XMMatrixRow(mt, 1);
+        float[] mt2 = XMMatrixRow(mt, 2);
+        float[] mt3 = XMMatrixRow(mt, 3);
+
+        float[] a0 = XMVectorSwizzle(mt2, 0, 0, 1, 1);
+        float[] b0 = XMVectorSwizzle(mt3, 2, 3, 2, 3);
+        float[] a1 = XMVectorSwizzle(mt0, 0, 0, 1, 1);
+        float[] b1 = XMVectorSwizzle(mt1, 2, 3, 2, 3);
+        float[] a2 = XMVectorPermute(mt2, mt0, 0, 2, 4, 6);
+        float[] b2 = XMVectorPermute(mt3, mt1, 1, 3, 5, 7);
+
+        float[] d0 = XMVectorMultiply(a0, b0);
+        float[] d1 = XMVectorMultiply(a1, b1);
+        float[] d2 = XMVectorMultiply(a2, b2);
+
+        a0 = XMVectorSwizzle(mt2, 2, 3, 2, 3);
+        b0 = XMVectorSwizzle(mt3, 0, 0, 1, 1);
+        a1 = XMVectorSwizzle(mt0, 2, 3, 2, 3);
+        b1 = XMVectorSwizzle(mt1, 0, 0, 1, 1);
+        a2 = XMVectorPermute(mt2, mt0, 1, 3, 5, 7);
+        b2 = XMVectorPermute(mt3, mt1, 0, 2, 4, 6);
+
+        d0 = XMVectorNegativeMultiplySubtract(a0, b0, d0);
+        d1 = XMVectorNegativeMultiplySubtract(a1, b1, d1);
+        d2 = XMVectorNegativeMultiplySubtract(a2, b2, d2);
+
+        a0 = XMVectorSwizzle(mt1, 1, 2, 0, 1);
+        b0 = XMVectorPermute(d0, d2, 5, 1, 3, 0);
+        a1 = XMVectorSwizzle(mt0, 2, 0, 1, 0);
+        b1 = XMVectorPermute(d0, d2, 3, 5, 1, 2);
+        a2 = XMVectorSwizzle(mt3, 1, 2, 0, 1);
+        b2 = XMVectorPermute(d1, d2, 7, 1, 3, 0);
+        float[] a3 = XMVectorSwizzle(mt2, 2, 0, 1, 0);
+        float[] b3 = XMVectorPermute(d1, d2, 3, 7, 1, 2);
+
+        float[] c0 = XMVectorMultiply(a0, b0);
+        float[] c2 = XMVectorMultiply(a1, b1);
+        float[] c4 = XMVectorMultiply(a2, b2);
+        float[] c6 = XMVectorMultiply(a3, b3);
+
+        a0 = XMVectorSwizzle(mt1, 2, 3, 1, 2);
+        b0 = XMVectorPermute(d0, d2, 3, 0, 1, 4);
+        a1 = XMVectorSwizzle(mt0, 3, 2, 3, 1);
+        b1 = XMVectorPermute(d0, d2, 2, 1, 4, 0);
+        a2 = XMVectorSwizzle(mt3, 2, 3, 1, 2);
+        b2 = XMVectorPermute(d1, d2, 3, 0, 1, 6);
+        a3 = XMVectorSwizzle(mt2, 3, 2, 3, 1);
+        b3 = XMVectorPermute(d1, d2, 2, 1, 6, 0);
+
+        c0 = XMVectorNegativeMultiplySubtract(a0, b0, c0);
+        c2 = XMVectorNegativeMultiplySubtract(a1, b1, c2);
+        c4 = XMVectorNegativeMultiplySubtract(a2, b2, c4);
+        c6 = XMVectorNegativeMultiplySubtract(a3, b3, c6);
+
+        a0 = XMVectorSwizzle(mt1, 3, 0, 3, 0);
+        b0 = XMVectorPermute(d0, d2, 2, 5, 4, 2);
+        a1 = XMVectorSwizzle(mt0, 1, 3, 0, 2);
+        b1 = XMVectorPermute(d0, d2, 5, 0, 3, 4);
+        a2 = XMVectorSwizzle(mt3, 3, 0, 3, 0);
+        b2 = XMVectorPermute(d1, d2, 2, 7, 6, 2);
+        a3 = XMVectorSwizzle(mt2, 1, 3, 0, 2);
+        b3 = XMVectorPermute(d1, d2, 7, 0, 3, 6);
+
+        float[] c1 = XMVectorNegativeMultiplySubtract(a0, b0, c0);
+        c0 = XMVectorMultiplyAdd(a0, b0, c0);
+        float[] c3 = XMVectorMultiplyAdd(a1, b1, c2);
+        c2 = XMVectorNegativeMultiplySubtract(a1, b1, c2);
+        float[] c5 = XMVectorNegativeMultiplySubtract(a2, b2, c4);
+        c4 = XMVectorMultiplyAdd(a2, b2, c4);
+        float[] c7 = XMVectorMultiplyAdd(a3, b3, c6);
+        c6 = XMVectorNegativeMultiplySubtract(a3, b3, c6);
+
+        float[] r0 = XMVectorSelect(c0, c1, 0, 1, 0, 1);
+        float[] r1 = XMVectorSelect(c2, c3, 0, 1, 0, 1);
+        float[] r2 = XMVectorSelect(c4, c5, 0, 1, 0, 1);
+        float[] r3 = XMVectorSelect(c6, c7, 0, 1, 0, 1);
+
+        float[] determinant = XMVector4Dot(r0, mt0);
+        float[] reciprocal = XMVectorReciprocal(determinant);
+
+        return XMMatrixFromRows(XMVectorMultiply(r0, reciprocal), XMVectorMultiply(r1, reciprocal),
+                                XMVectorMultiply(r2, reciprocal), XMVectorMultiply(r3, reciprocal));
+    }
 }

@@ -7,7 +7,7 @@ import sys
 import zlib
 
 BACKENDS = ["gl", "vulkan", "d3d12"]
-COMMON = ["../common/DxMath.cs", "../common/Dds.cs"]
+COMMON = ["../common/DxMath.cs", "../common/Dds.cs", "../common/SdkMesh.cs", "../common/Camera.cs", "../common/Controls.cs", "../common/SrgbTarget.cs"]
 
 
 def read_png(path):
@@ -81,7 +81,7 @@ def main():
     parser.add_argument("--out", required=True, help="folder for the screenshots")
     parser.add_argument("--wrapper", default="", help="command put in front of the host, e.g. 'sh docs/notes/d3d12/run-d3d12.sh'")
     parser.add_argument("--time", default="1.0")
-    parser.add_argument("--tutorials", default="1,2,3,4,5,6,7")
+    parser.add_argument("--tutorials", default="1,2,3,4,5,6,7,8,9,10,11,12,13,14")
     parser.add_argument("--backends", default=",".join(BACKENDS))
     args = parser.parse_args()
 
@@ -104,6 +104,10 @@ def main():
                 command += ["--lib", str((here / "tools" / common).resolve())]
             command += [str(script), backend, "frames", "1", "time", args.time, "--shot", str(shot)]
             run = subprocess.run(command, capture_output=True, text=True)
+            skipped = [line for line in run.stdout.splitlines() if line.startswith("SKIP:")]
+            if run.returncode == 0 and not shot.exists() and skipped:
+                print("%-10s %-16s %s" % (name, backend, skipped[0]))
+                continue
             if run.returncode != 0 or not shot.exists():
                 print("%-10s %-16s FAILED %s" % (name, backend, (run.stdout + run.stderr).strip()))
                 failed = True
