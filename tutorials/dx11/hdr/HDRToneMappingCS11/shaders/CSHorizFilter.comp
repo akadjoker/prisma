@@ -1,0 +1,46 @@
+// Ported from DirectX SDK Samples FilterCS.hlsl (MIT, Microsoft)
+#version 450
+
+layout(set = 0, binding = 0, std140) uniform cb0
+{
+    vec4 g_avSampleWeights[15];
+    ivec2 g_outputsize;
+    ivec2 g_inputsize;
+};
+
+layout(set = 1, binding = 1) uniform sampler2D InputTex;
+layout(set = 2, binding = 2, std430) writeonly buffer ResultBlock
+{
+    vec4 Result[];
+};
+
+#define kernelhalf 7
+#define groupthreads 128
+shared vec4 temp[groupthreads];
+
+layout(local_size_x = groupthreads, local_size_y = 1, local_size_z = 1) in;
+
+void main()
+{
+    uvec3 Gid = gl_WorkGroupID;
+    uint GI = gl_LocalInvocationIndex;
+
+    ivec2 coord = ivec2(int(GI) - kernelhalf + (groupthreads - kernelhalf * 2) * int(Gid.x), int(Gid.y));
+    coord = clamp(coord, ivec2(0, 0), ivec2(g_inputsize.x - 1, g_inputsize.y - 1));
+    temp[GI] = texelFetch(InputTex, coord, 0);
+
+    memoryBarrierShared();
+    barrier();
+
+    if (GI >= kernelhalf &&
+        GI < (groupthreads - kernelhalf) &&
+        (int(Gid.x) * (groupthreads - 2 * kernelhalf) + int(GI) - kernelhalf) < g_outputsize.x)
+    {
+        vec4 vOut = vec4(0);
+
+        for (int i = -kernelhalf; i <= kernelhalf; ++i)
+            vOut += temp[int(GI) + i] * g_avSampleWeights[i + kernelhalf];
+
+        Result[int(GI) - kernelhalf + (groupthreads - kernelhalf * 2) * int(Gid.x) + int(Gid.y) * g_outputsize.x] = vec4(vOut.rgb, 1.0f);
+    }
+}

@@ -1,0 +1,50 @@
+// Ported from DirectX SDK Samples FilterCS.hlsl (MIT, Microsoft)
+#version 450
+
+layout(set = 0, binding = 0, std140) uniform cb0
+{
+    vec4 g_avSampleWeights[15];
+    ivec2 g_outputsize;
+    ivec2 g_inputsize;
+};
+
+layout(set = 2, binding = 0, std430) readonly buffer InputBufBlock
+{
+    vec4 InputBuf[];
+};
+layout(set = 2, binding = 2, std430) writeonly buffer ResultBlock
+{
+    vec4 Result[];
+};
+
+#define kernelhalf 7
+#define groupthreads 128
+shared vec4 temp[groupthreads];
+
+layout(local_size_x = groupthreads, local_size_y = 1, local_size_z = 1) in;
+
+void main()
+{
+    uvec3 Gid = gl_WorkGroupID;
+    uint GI = gl_LocalInvocationIndex;
+
+    int offsety = int(GI) - kernelhalf + (groupthreads - kernelhalf * 2) * int(Gid.y);
+    offsety = clamp(offsety, 0, g_inputsize.y - 1);
+    int offset = int(Gid.x) + offsety * g_inputsize.x;
+    temp[GI] = InputBuf[offset];
+
+    memoryBarrierShared();
+    barrier();
+
+    if (GI >= kernelhalf &&
+        GI < (groupthreads - kernelhalf) &&
+        (int(GI) - kernelhalf + (groupthreads - kernelhalf * 2) * int(Gid.y)) < g_outputsize.y)
+    {
+        vec4 vOut = vec4(0);
+
+        for (int i = -kernelhalf; i <= kernelhalf; ++i)
+            vOut += temp[int(GI) + i] * g_avSampleWeights[i + kernelhalf];
+
+        Result[int(Gid.x) + (int(GI) - kernelhalf + (groupthreads - kernelhalf * 2) * int(Gid.y)) * g_outputsize.x] = vec4(vOut.rgb, 1.0f);
+    }
+}

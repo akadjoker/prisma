@@ -1,6 +1,6 @@
 // Ported from DDSTextureLoader.cpp (MIT, Microsoft): loads a .dds file into a prisma texture, with all its mip levels. It reads the DX9 style header: uncompressed
-// 32-bit RGBA and BGRA/BGRX, the DXT1 to DXT5 block formats, D3DFMT_A32B32G32R32F, and cube maps with six faces.
-// The DX10 header and volumes are refused. forceSrgb is DDS_LOADER_FORCE_SRGB.
+// 32-bit RGBA and BGRA/BGRX, the DXT1 to DXT5 block formats, the D3DFMT float formats (R16F to A32B32G32R32F), and cube maps with six faces;
+// and the DX10 header (DXGI formats that prisma has, 2D texture arrays and cube maps). Volumes and cube map arrays are refused. forceSrgb is DDS_LOADER_FORCE_SRGB.
 // The stand-in for CreateDDSTextureFromFile of the DirectX SDK samples.
 
 static class Dds
@@ -10,28 +10,95 @@ static class Dds
         return data[at] | (data[at + 1] << 8) | (data[at + 2] << 16) | (data[at + 3] << 24);
     }
 
+    static int BlockBytes(int format)
+    {
+        if (format == ZP.ZP_FORMAT_BC1 || format == ZP.ZP_FORMAT_BC1_SRGB || format == ZP.ZP_FORMAT_BC4)
+        {
+            return 8;
+        }
+        if (format == ZP.ZP_FORMAT_BC2 || format == ZP.ZP_FORMAT_BC2_SRGB || format == ZP.ZP_FORMAT_BC3 || format == ZP.ZP_FORMAT_BC3_SRGB ||
+            format == ZP.ZP_FORMAT_BC5 || format == ZP.ZP_FORMAT_BC6H || format == ZP.ZP_FORMAT_BC7 || format == ZP.ZP_FORMAT_BC7_SRGB)
+        {
+            return 16;
+        }
+        return 0;
+    }
+
     static bool IsBlock(int format)
     {
-        return format == ZP.ZP_FORMAT_BC1 || format == ZP.ZP_FORMAT_BC1_SRGB || format == ZP.ZP_FORMAT_BC2 ||
-               format == ZP.ZP_FORMAT_BC2_SRGB || format == ZP.ZP_FORMAT_BC3 || format == ZP.ZP_FORMAT_BC3_SRGB;
+        return BlockBytes(format) != 0;
+    }
+
+    static int PixelBytes(int format)
+    {
+        if (format == ZP.ZP_FORMAT_R8) return 1;
+        if (format == ZP.ZP_FORMAT_RG8 || format == ZP.ZP_FORMAT_R16F) return 2;
+        if (format == ZP.ZP_FORMAT_RGBA16F || format == ZP.ZP_FORMAT_RG32F) return 8;
+        if (format == ZP.ZP_FORMAT_RGBA32F) return 16;
+        return 4;
     }
 
     static int MipSize(int format, int width, int height)
     {
-        if (format == ZP.ZP_FORMAT_RGBA8 || format == ZP.ZP_FORMAT_RGBA8_SRGB)
+        int blockBytes = BlockBytes(format);
+        if (blockBytes == 0)
         {
-            return width * height * 4;
+            return width * height * PixelBytes(format);
         }
-        if (format == ZP.ZP_FORMAT_RGBA32F)
-        {
-            return width * height * 16;
-        }
-        int blockBytes = format == ZP.ZP_FORMAT_BC1 || format == ZP.ZP_FORMAT_BC1_SRGB ? 8 : 16;
         int blocksX = (width + 3) / 4;
         int blocksY = (height + 3) / 4;
         if (blocksX < 1) blocksX = 1;
         if (blocksY < 1) blocksY = 1;
         return blocksX * blocksY * blockBytes;
+    }
+
+    static bool dxgiBgr = false;
+    static bool dxgiOpaque = false;
+
+    static int FormatFromDxgi(int dxgi)
+    {
+        dxgiBgr = false;
+        dxgiOpaque = false;
+        if (dxgi == 2) return ZP.ZP_FORMAT_RGBA32F;
+        if (dxgi == 10) return ZP.ZP_FORMAT_RGBA16F;
+        if (dxgi == 16) return ZP.ZP_FORMAT_RG32F;
+        if (dxgi == 34) return ZP.ZP_FORMAT_RG16F;
+        if (dxgi == 41) return ZP.ZP_FORMAT_R32F;
+        if (dxgi == 54) return ZP.ZP_FORMAT_R16F;
+        if (dxgi == 61) return ZP.ZP_FORMAT_R8;
+        if (dxgi == 49) return ZP.ZP_FORMAT_RG8;
+        if (dxgi == 24) return ZP.ZP_FORMAT_RGB10A2;
+        if (dxgi == 26) return ZP.ZP_FORMAT_R11G11B10F;
+        if (dxgi == 28) return ZP.ZP_FORMAT_RGBA8;
+        if (dxgi == 29) return ZP.ZP_FORMAT_RGBA8_SRGB;
+        if (dxgi == 87)
+        {
+            dxgiBgr = true;
+            return ZP.ZP_FORMAT_RGBA8;
+        }
+        if (dxgi == 91)
+        {
+            dxgiBgr = true;
+            return ZP.ZP_FORMAT_RGBA8_SRGB;
+        }
+        if (dxgi == 88)
+        {
+            dxgiBgr = true;
+            dxgiOpaque = true;
+            return ZP.ZP_FORMAT_RGBA8;
+        }
+        if (dxgi == 71) return ZP.ZP_FORMAT_BC1;
+        if (dxgi == 72) return ZP.ZP_FORMAT_BC1_SRGB;
+        if (dxgi == 74) return ZP.ZP_FORMAT_BC2;
+        if (dxgi == 75) return ZP.ZP_FORMAT_BC2_SRGB;
+        if (dxgi == 77) return ZP.ZP_FORMAT_BC3;
+        if (dxgi == 78) return ZP.ZP_FORMAT_BC3_SRGB;
+        if (dxgi == 80) return ZP.ZP_FORMAT_BC4;
+        if (dxgi == 83) return ZP.ZP_FORMAT_BC5;
+        if (dxgi == 95) return ZP.ZP_FORMAT_BC6H;
+        if (dxgi == 98) return ZP.ZP_FORMAT_BC7;
+        if (dxgi == 99) return ZP.ZP_FORMAT_BC7_SRGB;
+        return 0;
     }
 
     static int MakeSrgb(int format)
@@ -40,6 +107,7 @@ static class Dds
         if (format == ZP.ZP_FORMAT_BC1) return ZP.ZP_FORMAT_BC1_SRGB;
         if (format == ZP.ZP_FORMAT_BC2) return ZP.ZP_FORMAT_BC2_SRGB;
         if (format == ZP.ZP_FORMAT_BC3) return ZP.ZP_FORMAT_BC3_SRGB;
+        if (format == ZP.ZP_FORMAT_BC7) return ZP.ZP_FORMAT_BC7_SRGB;
         return format;
     }
 
@@ -87,8 +155,43 @@ static class Dds
         }
 
         int layers = 1;
+        int arraySize = 1;
+        int headerSize = 128;
         bool cube = false;
-        if ((caps2 & 0x200) != 0)
+        bool dx10 = (pixelFlags & 4) != 0 && fourCC == 0x30315844;
+        int dxgiFormat = 0;
+        if (dx10)
+        {
+            if (data.Length < 148)
+            {
+                Console.WriteLine("Dds: " + path + " is cut short");
+                return 0;
+            }
+            headerSize = 148;
+            dxgiFormat = Read32(data, 128);
+            int resourceDimension = Read32(data, 132);
+            int miscFlag = Read32(data, 136);
+            arraySize = Read32(data, 140);
+            if (resourceDimension != 3)
+            {
+                Console.WriteLine("Dds: " + path + " is not a 2D texture, which is all this loader reads");
+                return 0;
+            }
+            if (arraySize < 1)
+            {
+                arraySize = 1;
+            }
+            if ((miscFlag & 4) != 0)
+            {
+                cube = true;
+                layers = arraySize * 6;
+            }
+            else
+            {
+                layers = arraySize;
+            }
+        }
+        else if ((caps2 & 0x200) != 0)
         {
             if ((caps2 & 0xfe00) != 0xfe00)
             {
@@ -102,11 +205,22 @@ static class Dds
         int format = 0;
         bool bgr = false;
         bool opaque = false;
-        if ((pixelFlags & 4) != 0)
+        if (dx10)
+        {
+            format = FormatFromDxgi(dxgiFormat);
+            bgr = dxgiBgr;
+            opaque = dxgiOpaque;
+        }
+        else if ((pixelFlags & 4) != 0)
         {
             if (fourCC == 0x31545844) format = ZP.ZP_FORMAT_BC1;
             else if (fourCC == 0x32545844 || fourCC == 0x33545844) format = ZP.ZP_FORMAT_BC2;
             else if (fourCC == 0x34545844 || fourCC == 0x35545844) format = ZP.ZP_FORMAT_BC3;
+            else if (fourCC == 111) format = ZP.ZP_FORMAT_R16F;
+            else if (fourCC == 112) format = ZP.ZP_FORMAT_RG16F;
+            else if (fourCC == 113) format = ZP.ZP_FORMAT_RGBA16F;
+            else if (fourCC == 114) format = ZP.ZP_FORMAT_R32F;
+            else if (fourCC == 115) format = ZP.ZP_FORMAT_RG32F;
             else if (fourCC == 116) format = ZP.ZP_FORMAT_RGBA32F;
         }
         else if ((pixelFlags & 64) != 0 && bitCount == 32)
@@ -134,12 +248,7 @@ static class Dds
         }
         if (IsBlock(format) && !ZP.zp_caps_texture_bc())
         {
-            Console.WriteLine("Dds: " + path + " is block compressed (BC1 to BC3) and this device does not support BC textures");
-            return 0;
-        }
-        if (format == ZP.ZP_FORMAT_RGBA32F && !ZP.zp_caps_float_linear_filtering())
-        {
-            Console.WriteLine("Dds: " + path + " is 32-bit float and this device cannot filter 32-bit float textures");
+            Console.WriteLine("Dds: " + path + " is block compressed and this device does not support BC textures");
             return 0;
         }
         if (forceSrgb)
@@ -148,13 +257,29 @@ static class Dds
         }
 
         bool buildChain = generateMips && mipCount == 1 && layers == 1 && !IsBlock(format);
-        int texture = ZP.zp_texture_create(cube ? ZP.ZP_TEXTURE_CUBE : ZP.ZP_TEXTURE_2D, format, width, height, 1, buildChain ? 0 : mipCount, 1, ZP.ZP_TEXTURE_SAMPLED);
+        int type = ZP.ZP_TEXTURE_2D;
+        int count = 1;
+        if (cube && arraySize > 1)
+        {
+            Console.WriteLine("Dds: " + path + " is a cube map array, which this loader does not read");
+            return 0;
+        }
+        if (cube)
+        {
+            type = ZP.ZP_TEXTURE_CUBE;
+        }
+        else if (layers > 1)
+        {
+            type = ZP.ZP_TEXTURE_2D_ARRAY;
+            count = layers;
+        }
+        int texture = ZP.zp_texture_create(type, format, width, height, count, buildChain ? 0 : mipCount, 1, ZP.ZP_TEXTURE_SAMPLED);
         if (texture == 0)
         {
             return 0;
         }
 
-        int at = 128;
+        int at = headerSize;
         for (int layer = 0; layer < layers; layer++)
         {
             int w = width;

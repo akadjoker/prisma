@@ -517,4 +517,72 @@ static class DxMath
         return XMMatrixFromRows(XMVectorMultiply(r0, reciprocal), XMVectorMultiply(r1, reciprocal),
                                 XMVectorMultiply(r2, reciprocal), XMVectorMultiply(r3, reciprocal));
     }
+
+    public static float[] XMVector4Transform(float[] v, float[] m)
+    {
+        float x = (m[0] * v[0]) + (m[4] * v[1]) + (m[8] * v[2]) + (m[12] * v[3]);
+        float y = (m[1] * v[0]) + (m[5] * v[1]) + (m[9] * v[2]) + (m[13] * v[3]);
+        float z = (m[2] * v[0]) + (m[6] * v[1]) + (m[10] * v[2]) + (m[14] * v[3]);
+        float w = (m[3] * v[0]) + (m[7] * v[1]) + (m[11] * v[2]) + (m[15] * v[3]);
+        return XMVectorSet(x, y, z, w);
+    }
+    public static float[] XMVectorMin(float[] a, float[] b)
+    {
+        return XMVectorSet(a[0] < b[0] ? a[0] : b[0], a[1] < b[1] ? a[1] : b[1], a[2] < b[2] ? a[2] : b[2], a[3] < b[3] ? a[3] : b[3]);
+    }
+    public static float[] XMVectorMax(float[] a, float[] b)
+    {
+        return XMVectorSet(a[0] > b[0] ? a[0] : b[0], a[1] > b[1] ? a[1] : b[1], a[2] > b[2] ? a[2] : b[2], a[3] > b[3] ? a[3] : b[3]);
+    }
+    public static float[] XMVectorFloor(float[] v)
+    {
+        return XMVectorSet(MathF.Floor(v[0]), MathF.Floor(v[1]), MathF.Floor(v[2]), MathF.Floor(v[3]));
+    }
+    public static float[] XMVectorClamp(float[] v, float[] min, float[] max)
+    {
+        float[] result = XMVectorMax(min, v);
+        return XMVectorMin(max, result);
+    }
+    public static float[] XMQuaternionRotationRollPitchYawFromVector(float[] angles)
+    {
+        float[] sign = XMVectorSet(1.0f, -1.0f, -1.0f, 1.0f);
+        float[] halfAngles = XMVectorMultiply(angles, XMVectorSet(0.5f, 0.5f, 0.5f, 0.5f));
+
+        float[] sinAngles = XMVectorSet(MathF.Sin(halfAngles[0]), MathF.Sin(halfAngles[1]), MathF.Sin(halfAngles[2]), MathF.Sin(halfAngles[3]));
+        float[] cosAngles = XMVectorSet(MathF.Cos(halfAngles[0]), MathF.Cos(halfAngles[1]), MathF.Cos(halfAngles[2]), MathF.Cos(halfAngles[3]));
+
+        float[] p0 = XMVectorPermute(sinAngles, cosAngles, 0, 4, 4, 4);
+        float[] y0 = XMVectorPermute(sinAngles, cosAngles, 5, 1, 5, 5);
+        float[] r0 = XMVectorPermute(sinAngles, cosAngles, 6, 6, 2, 6);
+        float[] p1 = XMVectorPermute(cosAngles, sinAngles, 0, 4, 4, 4);
+        float[] y1 = XMVectorPermute(cosAngles, sinAngles, 5, 1, 5, 5);
+        float[] r1 = XMVectorPermute(cosAngles, sinAngles, 6, 6, 2, 6);
+
+        float[] q1 = XMVectorMultiply(p1, sign);
+        float[] q0 = XMVectorMultiply(p0, y0);
+        q1 = XMVectorMultiply(q1, y1);
+        q0 = XMVectorMultiply(q0, r0);
+        return XMVectorMultiplyAdd(q1, r1, q0);
+    }
+    public static float[] XMMatrixRotationRollPitchYaw(float pitch, float yaw, float roll)
+    {
+        float[] q = XMQuaternionRotationRollPitchYawFromVector(XMVectorSet(pitch, yaw, roll, 0.0f));
+        return XMMatrixRotationQuaternion(q);
+    }
+    public static float[] XMMatrixOrthographicOffCenterLH(float viewLeft, float viewRight, float viewBottom, float viewTop, float nearZ, float farZ)
+    {
+        float reciprocalWidth = 1.0f / (viewRight - viewLeft);
+        float reciprocalHeight = 1.0f / (viewTop - viewBottom);
+        float fRange = 1.0f / (farZ - nearZ);
+
+        float[] m = new float[16];
+        m[0] = reciprocalWidth + reciprocalWidth;
+        m[5] = reciprocalHeight + reciprocalHeight;
+        m[10] = fRange;
+        m[12] = -(viewLeft + viewRight) * reciprocalWidth;
+        m[13] = -(viewTop + viewBottom) * reciprocalHeight;
+        m[14] = -fRange * nearZ;
+        m[15] = 1.0f;
+        return m;
+    }
 }

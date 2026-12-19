@@ -1,0 +1,74 @@
+// Ported from DirectX SDK Samples ReduceTo1DCS.hlsl (MIT, Microsoft)
+#version 450
+
+layout(set = 0, binding = 0, std140) uniform cbCS
+{
+    uvec4 g_param;
+};
+
+layout(set = 1, binding = 0) uniform sampler2D Input;
+layout(set = 2, binding = 1, std430) writeonly buffer ResultBlock
+{
+    float Result[];
+};
+
+#define blocksize 8
+#define blocksizeY 8
+#define groupthreads (blocksize * blocksizeY)
+shared float accum[groupthreads];
+
+const vec4 LUM_VECTOR = vec4(.299, .587, .114, 0);
+
+layout(local_size_x = blocksize, local_size_y = blocksizeY, local_size_z = 1) in;
+
+void main()
+{
+    uvec3 Gid = gl_WorkGroupID;
+    uvec3 DTid = gl_GlobalInvocationID;
+    uint GI = gl_LocalInvocationIndex;
+
+    uvec2 coord = uvec2(float(DTid.x) / 81.0f * float(g_param.z), float(DTid.y) / 81.0f * float(g_param.w));
+    uvec2 size = uvec2(textureSize(Input, 0));
+    vec4 s = vec4(0.0);
+    if (coord.x < size.x && coord.y < size.y)
+    {
+        s = texelFetch(Input, ivec2(coord), 0);
+    }
+
+    accum[GI] = dot(s, LUM_VECTOR);
+
+    memoryBarrierShared();
+    barrier();
+    if (GI < 32)
+        accum[GI] += accum[32 + GI];
+
+    memoryBarrierShared();
+    barrier();
+    if (GI < 16)
+        accum[GI] += accum[16 + GI];
+
+    memoryBarrierShared();
+    barrier();
+    if (GI < 8)
+        accum[GI] += accum[8 + GI];
+
+    memoryBarrierShared();
+    barrier();
+    if (GI < 4)
+        accum[GI] += accum[4 + GI];
+
+    memoryBarrierShared();
+    barrier();
+    if (GI < 2)
+        accum[GI] += accum[2 + GI];
+
+    memoryBarrierShared();
+    barrier();
+    if (GI < 1)
+        accum[GI] += accum[1 + GI];
+
+    if (GI == 0)
+    {
+        Result[Gid.y * g_param.x + Gid.x] = accum[0];
+    }
+}

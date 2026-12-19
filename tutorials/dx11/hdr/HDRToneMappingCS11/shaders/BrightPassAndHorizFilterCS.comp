@@ -1,0 +1,65 @@
+// Ported from DirectX SDK Samples BrightPassAndHorizFilterCS.hlsl (MIT, Microsoft)
+#version 450
+
+const float MIDDLE_GRAY = 0.72f;
+const float LUM_WHITE = 1.5f;
+const float BRIGHT_THRESHOLD = 0.5f;
+
+layout(set = 0, binding = 0, std140) uniform cb0
+{
+    vec4 g_avSampleWeights[15];
+    uint g_outputwidth;
+    float g_inverse;
+    ivec2 g_inputsize;
+};
+
+layout(set = 1, binding = 0) uniform sampler2D Input;
+layout(set = 2, binding = 1, std430) readonly buffer LumBlock
+{
+    float lum[];
+};
+layout(set = 2, binding = 2, std430) writeonly buffer ResultBlock
+{
+    vec4 Result[];
+};
+
+#define kernelhalf 7
+#define groupthreads 128
+shared vec4 temp[groupthreads];
+
+layout(local_size_x = groupthreads, local_size_y = 1, local_size_z = 1) in;
+
+void main()
+{
+    uvec3 Gid = gl_WorkGroupID;
+    uint GI = gl_LocalInvocationIndex;
+
+    ivec2 coord = ivec2(int(GI) - kernelhalf + (groupthreads - kernelhalf * 2) * int(Gid.x), int(Gid.y));
+    coord = coord.xy * 8 + ivec2(4, 3);
+    coord = clamp(coord, ivec2(0, 0), ivec2(g_inputsize.x - 1, g_inputsize.y - 1));
+    vec4 vColor = texelFetch(Input, coord, 0);
+
+    float fLum = lum[0] * g_inverse;
+
+    vColor = max(vec4(0.0f), vColor - BRIGHT_THRESHOLD);
+    vColor *= MIDDLE_GRAY / (fLum + 0.001f);
+    vColor *= (1.0f + vColor / LUM_WHITE);
+    vColor /= (1.0f + vColor);
+
+    temp[GI] = vColor;
+
+    memoryBarrierShared();
+    barrier();
+
+    if (GI >= kernelhalf &&
+        GI < (groupthreads - kernelhalf) &&
+        ((Gid.x * (groupthreads - 2 * kernelhalf) + GI - kernelhalf) < g_outputwidth))
+    {
+        vec4 vOut = vec4(0);
+
+        for (int i = -kernelhalf; i <= kernelhalf; ++i)
+            vOut += temp[int(GI) + i] * g_avSampleWeights[i + kernelhalf];
+
+        Result[GI - kernelhalf + (groupthreads - kernelhalf * 2) * Gid.x + Gid.y * g_outputwidth] = vec4(vOut.rgb, 1.0f);
+    }
+}

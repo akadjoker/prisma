@@ -7,7 +7,7 @@ import sys
 import zlib
 
 BACKENDS = ["gl", "vulkan", "d3d12"]
-COMMON = ["../common/DxMath.cs", "../common/Dds.cs", "../common/SdkMesh.cs", "../common/Camera.cs", "../common/Controls.cs", "../common/SrgbTarget.cs"]
+COMMON = ["../common/DxMath.cs", "../common/Dds.cs", "../common/SdkMesh.cs", "../common/Camera.cs", "../common/Controls.cs", "../common/SrgbTarget.cs", "../common/XnaCollision.cs", "../common/Jpeg.cs"]
 
 
 def read_png(path):
@@ -77,6 +77,12 @@ def compare(a, b):
 
 CONSOLE = ["BasicCompute11", "ComputeShaderSort11"]
 SIMULATIONS = ["NBodyGravityCS11", "FluidCS11"]
+SCENES = {
+    "CascadedShadowMaps11": "shadows",
+    "VarianceShadows11": "shadows",
+    "ContactHardeningShadows11": "shadows",
+    "HDRToneMappingCS11": "hdr",
+}
 
 
 def read_floats(path):
@@ -118,11 +124,12 @@ def main():
     parser.add_argument("--wrapper", default="", help="command put in front of the host, e.g. 'sh docs/notes/d3d12/run-d3d12.sh'")
     parser.add_argument("--time", default="1.0")
     parser.add_argument("--tutorials", default="1,2,3,4,5,6,7,8,9,10,11,12,13,14",
-                        help="tutorial numbers and compute sample names (BasicCompute11, ComputeShaderSort11, NBodyGravityCS11, FluidCS11)")
+                        help="tutorial numbers and compute sample names (BasicCompute11, ComputeShaderSort11, NBodyGravityCS11, FluidCS11, CascadedShadowMaps11, VarianceShadows11, ContactHardeningShadows11, HDRToneMappingCS11)")
     parser.add_argument("--backends", default=",".join(BACKENDS))
     parser.add_argument("--sim-frames", default="100", help="steps of the NBodyGravityCS11 and FluidCS11 runs")
     parser.add_argument("--sim-time", default="0.005", help="time step of the FluidCS11 runs")
     parser.add_argument("--drift", default="", help="step counts, e.g. 1,2,3,5,10: compares the particle buffers of the simulations after each")
+    parser.add_argument("--scene-args", default="", help="extra arguments of the shadow and HDR samples, e.g. 'visualize 1 pcf 3'")
     parser.add_argument("--sim-args", default="", help="extra arguments of the simulations, e.g. 'mode simple'")
     args = parser.parse_args()
 
@@ -134,8 +141,8 @@ def main():
     print("%-18s %-16s %9s %9s" % ("sample", "pair", "max delta", "pixels"))
     failed = False
     for number in args.tutorials.split(","):
-        if number not in CONSOLE and number not in SIMULATIONS and not (number.isdigit() and 1 <= int(number) <= 14):
-            print("unknown sample '%s': use 1-14, %s" % (number, ", ".join(CONSOLE + SIMULATIONS)), file=sys.stderr)
+        if number not in CONSOLE and number not in SIMULATIONS and number not in SCENES and not (number.isdigit() and 1 <= int(number) <= 14):
+            print("unknown sample '%s': use 1-14, %s" % (number, ", ".join(CONSOLE + SIMULATIONS + list(SCENES))), file=sys.stderr)
             return 2
         if number in CONSOLE:
             name = number
@@ -156,6 +163,9 @@ def main():
         if simulation:
             name = number
             script = here / "compute" / name / (name + ".cs")
+        elif number in SCENES:
+            name = number
+            script = here / SCENES[number] / name / (name + ".cs")
         else:
             name = "Tutorial%02d" % int(number)
             script = here / name / (name + ".cs")
@@ -170,6 +180,8 @@ def main():
                 extra = ["frames", args.sim_frames, "time", args.sim_time, "dump", str(dump), "--shot", str(shot)] + shlex.split(args.sim_args)
             else:
                 extra = ["frames", "1", "time", args.time, "--shot", str(shot)]
+                if number in SCENES:
+                    extra += shlex.split(args.scene_args)
             run = run_script(args, here, lib, script, backend, extra)
             skipped = [line for line in run.stdout.splitlines() if line.startswith("SKIP:")]
             if run.returncode == 0 and not shot.exists() and skipped:

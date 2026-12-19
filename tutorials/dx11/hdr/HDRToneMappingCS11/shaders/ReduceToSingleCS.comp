@@ -1,0 +1,73 @@
+// Ported from DirectX SDK Samples ReduceToSingleCS.hlsl (MIT, Microsoft)
+#version 450
+
+layout(set = 0, binding = 0, std140) uniform cbCS
+{
+    uvec4 g_param;
+};
+
+layout(set = 2, binding = 0, std430) readonly buffer InputBlock
+{
+    float Input[];
+};
+layout(set = 2, binding = 1, std430) writeonly buffer ResultBlock
+{
+    float Result[];
+};
+
+#define groupthreads 128
+shared float accum[groupthreads];
+
+layout(local_size_x = groupthreads, local_size_y = 1, local_size_z = 1) in;
+
+void main()
+{
+    uvec3 Gid = gl_WorkGroupID;
+    uvec3 DTid = gl_GlobalInvocationID;
+    uint GI = gl_LocalInvocationIndex;
+
+    if (DTid.x < g_param.x)
+        accum[GI] = Input[DTid.x];
+    else
+        accum[GI] = 0;
+
+    memoryBarrierShared();
+    barrier();
+    if (GI < 64)
+        accum[GI] += accum[64 + GI];
+
+    memoryBarrierShared();
+    barrier();
+    if (GI < 32)
+        accum[GI] += accum[32 + GI];
+
+    memoryBarrierShared();
+    barrier();
+    if (GI < 16)
+        accum[GI] += accum[16 + GI];
+
+    memoryBarrierShared();
+    barrier();
+    if (GI < 8)
+        accum[GI] += accum[8 + GI];
+
+    memoryBarrierShared();
+    barrier();
+    if (GI < 4)
+        accum[GI] += accum[4 + GI];
+
+    memoryBarrierShared();
+    barrier();
+    if (GI < 2)
+        accum[GI] += accum[2 + GI];
+
+    memoryBarrierShared();
+    barrier();
+    if (GI < 1)
+        accum[GI] += accum[1 + GI];
+
+    if (GI == 0)
+    {
+        Result[Gid.x] = accum[0];
+    }
+}
