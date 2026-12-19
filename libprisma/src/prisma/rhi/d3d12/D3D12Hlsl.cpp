@@ -11,6 +11,106 @@ namespace prisma
 namespace d3d12
 {
 
+namespace
+{
+
+class HlslCompiler : public SPIRV_CROSS_NAMESPACE::CompilerHLSL
+{
+public:
+    HlslCompiler(const std::uint32_t* words, std::size_t count)
+            : CompilerHLSL(words, count)
+    {
+    }
+
+    void collect(spv::StorageClass storage, ct::Vector<std::uint32_t>* keys)
+    {
+        keys->clear();
+        ir.for_each_typed_id<SPIRV_CROSS_NAMESPACE::SPIRVariable>(
+                [&](std::uint32_t, SPIRV_CROSS_NAMESPACE::SPIRVariable& var)
+                {
+                    if (!linked(var, storage)) return;
+                    const SPIRV_CROSS_NAMESPACE::SPIRType& type =
+                            get<SPIRV_CROSS_NAMESPACE::SPIRType>(var.basetype);
+                    if (has_decoration(type.self, spv::DecorationBlock))
+                    {
+                        for (std::uint32_t i = 0; i < type.member_types.size(); ++i)
+                            keys->push_back(key(get_declared_member_location(var, i, false),
+                                    get_member_decoration(type.self, i, spv::DecorationComponent)));
+                    }
+                    else
+                        keys->push_back(variableKey(var));
+                });
+    }
+
+    void hideUnread(const ct::Vector<std::uint32_t>& inputs)
+    {
+        ir.for_each_typed_id<SPIRV_CROSS_NAMESPACE::SPIRVariable>(
+                [&](std::uint32_t, SPIRV_CROSS_NAMESPACE::SPIRVariable& var)
+                {
+                    if (!linked(var, spv::StorageClassOutput)) return;
+                    const SPIRV_CROSS_NAMESPACE::SPIRType& type =
+                            get<SPIRV_CROSS_NAMESPACE::SPIRType>(var.basetype);
+                    if (has_decoration(type.self, spv::DecorationBlock))
+                    {
+                        for (std::uint32_t i = 0; i < type.member_types.size(); ++i)
+                            if (found(inputs, key(get_declared_member_location(var, i, false),
+                                                      get_member_decoration(type.self, i,
+                                                              spv::DecorationComponent))))
+                                return;
+                    }
+                    else if (found(inputs, variableKey(var)))
+                        return;
+                    var.storage = spv::StorageClassPrivate;
+                });
+    }
+
+private:
+    static std::uint32_t key(std::uint32_t location, std::uint32_t component)
+    {
+        return location << 2 | (component & 3);
+    }
+
+    static bool found(const ct::Vector<std::uint32_t>& keys, std::uint32_t wanted)
+    {
+        for (std::size_t i = 0; i < keys.size(); ++i)
+            if (keys[i] == wanted) return true;
+        return false;
+    }
+
+    std::uint32_t variableKey(const SPIRV_CROSS_NAMESPACE::SPIRVariable& var) const
+    {
+        return key(get_decoration(var.self, spv::DecorationLocation),
+                get_decoration(var.self, spv::DecorationComponent));
+    }
+
+    bool linked(const SPIRV_CROSS_NAMESPACE::SPIRVariable& var, spv::StorageClass storage) const
+    {
+        const SPIRV_CROSS_NAMESPACE::SPIRType& type =
+                get<SPIRV_CROSS_NAMESPACE::SPIRType>(var.basetype);
+        const spv::ExecutionModel model = get_execution_model();
+        const bool external =
+                (model == spv::ExecutionModelVertex && storage == spv::StorageClassInput) ||
+                (model == spv::ExecutionModelFragment && storage == spv::StorageClassOutput);
+        return var.storage == storage && !var.remapped_variable && type.pointer &&
+               !is_builtin_variable(var) && interface_variable_exists_in_entry_point(var.self) &&
+               !(external && is_hidden_variable(var));
+    }
+};
+
+} // namespace
+
+bool interfaceRead(const ct::Vector<std::uint32_t>& outputs,
+        const ct::Vector<std::uint32_t>& inputs)
+{
+    for (std::size_t o = 0; o < outputs.size(); ++o)
+    {
+        bool read = false;
+        for (std::size_t i = 0; i < inputs.size() && !read; ++i) read = inputs[i] == outputs[o];
+        if (!read) return false;
+    }
+    return true;
+}
+
 bool spirvToHlsl(const ShaderDesc& desc, const HlslOptions& settings, std::uint32_t* model,
         ShaderReflection* reflection, ct::String* hlsl, ct::String* error)
 {
@@ -21,8 +121,7 @@ bool spirvToHlsl(const ShaderDesc& desc, const HlslOptions& settings, std::uint3
     }
     try
     {
-        SPIRV_CROSS_NAMESPACE::CompilerHLSL compiler(static_cast<const std::uint32_t*>(desc.spirv),
-                desc.spirvSize / 4);
+        HlslCompiler compiler(static_cast<const std::uint32_t*>(desc.spirv), desc.spirvSize / 4);
         const auto& capabilities = compiler.get_declared_capabilities();
         for (std::size_t i = 0; i < capabilities.size(); ++i)
         {
@@ -110,6 +209,10 @@ bool spirvToHlsl(const ShaderDesc& desc, const HlslOptions& settings, std::uint3
                     compiler.has_active_builtin(spv::BuiltInBaseVertex, spv::StorageClassInput) ||
                     compiler.has_active_builtin(spv::BuiltInBaseInstance, spv::StorageClassInput);
         }
+
+        compiler.collect(spv::StorageClassInput, &reflection->inputs);
+        compiler.collect(spv::StorageClassOutput, &reflection->outputs);
+        if (settings.readInputs) compiler.hideUnread(*settings.readInputs);
 
         const SPIRV_CROSS_NAMESPACE::SmallVector<SPIRV_CROSS_NAMESPACE::SpecializationConstant>
                 specialized = compiler.get_specialization_constants();

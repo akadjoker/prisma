@@ -912,8 +912,10 @@ public:
         for (int i = 0; i < 4; ++i)
         {
             if (!stages[i]) continue;
-            if (!stageCode(stages[i], flip && stages[i] == lastStage, desc.specializationConstants,
-                        desc.specializationConstantCount, &variants[i], outputs[i]))
+            const bool last = stages[i] == lastStage;
+            if (!stageCode(stages[i], flip && last, desc.specializationConstants,
+                        desc.specializationConstantCount, &variants[i], outputs[i],
+                        last && fragment ? &fragment->reflection.inputs : nullptr))
                 return PipelineHandle();
         }
         if (fragment && !stageCode(fragment, false, desc.specializationConstants,
@@ -4146,13 +4148,16 @@ private:
     }
 
     bool stageCode(const D3D12Shader* shader, bool flip, const SpecializationConstant* constants,
-            std::uint32_t count, ct::Vector<unsigned char>* storage, D3D12_SHADER_BYTECODE* out)
+            std::uint32_t count, ct::Vector<unsigned char>* storage, D3D12_SHADER_BYTECODE* out,
+            const ct::Vector<std::uint32_t>* readInputs = nullptr)
     {
         bool used = false;
         for (std::uint32_t c = 0; c < count && !used; ++c)
             for (std::size_t i = 0; i < shader->reflection.constantIds.size() && !used; ++i)
                 used = shader->reflection.constantIds[i] == constants[c].id;
-        if (!used)
+        if (readInputs && interfaceRead(shader->reflection.outputs, *readInputs))
+            readInputs = nullptr;
+        if (!used && !readInputs)
         {
             if (flip) return flippedBytecode(const_cast<D3D12Shader*>(shader), out);
             *out = bytecode(shader);
@@ -4166,13 +4171,13 @@ private:
         options.flipY = flip;
         options.constants = constants;
         options.constantCount = count;
+        options.readInputs = readInputs;
         ct::String hlsl;
         ct::String error;
         ShaderReflection reflection;
         if (!compiler_.compile(desc, options, &reflection, storage, &hlsl, &error))
         {
-            ct::String message =
-                    "d3d12: could not build a shader with the specialization constants: ";
+            ct::String message = "d3d12: could not build a shader variant for the pipeline: ";
             message += error;
             log(message.c_str());
             return false;

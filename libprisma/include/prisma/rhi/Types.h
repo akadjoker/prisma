@@ -721,6 +721,8 @@ struct PipelineDesc
     };
 
     ShaderHandle vertexShader;
+    // Optional: without one the pipeline writes only depth and stencil (shadow maps, depth
+    // pre-pass); colour targets are left undefined where it draws.
     ShaderHandle fragmentShader;
     ShaderHandle geometryShader;
     ShaderHandle tessControlShader;

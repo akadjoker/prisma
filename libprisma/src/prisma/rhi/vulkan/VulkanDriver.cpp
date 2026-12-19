@@ -1635,7 +1635,8 @@ public:
                                            : nullptr;
         const bool patches = desc.topology == Topology::Patches;
         const VulkanShader* first = mesh ? mesh : vertex;
-        bool valid = first && fragment && desc.attributeCount <= PipelineDesc::kMaxAttributes &&
+        bool valid = first && (fragment || !desc.fragmentShader.valid()) &&
+                     desc.attributeCount <= PipelineDesc::kMaxAttributes &&
                      desc.vertexBufferCount <= PipelineDesc::kMaxVertexBuffers &&
                      desc.targets.colorCount <= TargetFormats::kMaxColors &&
                      desc.uniformBlockCount <= PipelineDesc::kMaxUniformBlocks &&
@@ -1676,30 +1677,34 @@ public:
         }
 
         VkPipelineShaderStageCreateInfo stages[5] = {};
-        std::uint32_t stageCount = 2;
+        std::uint32_t stageCount = 1;
         stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         stages[0].stage = mesh ? VK_SHADER_STAGE_MESH_BIT_EXT : VK_SHADER_STAGE_VERTEX_BIT;
         stages[0].module = first->module;
         stages[0].pName = "main";
-        stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-        stages[1].module = fragment->module;
-        stages[1].pName = "main";
+        if (fragment)
+        {
+            stages[stageCount].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            stages[stageCount].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+            stages[stageCount].module = fragment->module;
+            stages[stageCount].pName = "main";
+            ++stageCount;
+        }
         if (task)
         {
-            stages[2].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-            stages[2].stage = VK_SHADER_STAGE_TASK_BIT_EXT;
-            stages[2].module = task->module;
-            stages[2].pName = "main";
-            stageCount = 3;
+            stages[stageCount].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            stages[stageCount].stage = VK_SHADER_STAGE_TASK_BIT_EXT;
+            stages[stageCount].module = task->module;
+            stages[stageCount].pName = "main";
+            ++stageCount;
         }
         if (geometry)
         {
-            stages[2].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-            stages[2].stage = VK_SHADER_STAGE_GEOMETRY_BIT;
-            stages[2].module = geometry->module;
-            stages[2].pName = "main";
-            stageCount = 3;
+            stages[stageCount].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            stages[stageCount].stage = VK_SHADER_STAGE_GEOMETRY_BIT;
+            stages[stageCount].module = geometry->module;
+            stages[stageCount].pName = "main";
+            ++stageCount;
         }
         if (control)
         {

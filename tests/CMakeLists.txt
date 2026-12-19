@@ -19,7 +19,7 @@ if(PRISMA_OPENGL AND TARGET platform AND PRISMA_SHADER_TOOLS AND NOT WIN32)
     shaders/lod.frag shaders/shadow.frag shaders/cube_array.frag
     shaders/fill.comp shaders/vertices.comp shaders/storage.frag
     shaders/limits.frag shaders/blocks.frag shaders/count.frag shaders/points.geom shaders/adjacency.geom shaders/notch.tesc shaders/notch.tese
-    shaders/unit_zero.frag shaders/uint_check.frag shaders/push.vert shaders/push.frag
+    shaders/unit_zero.frag shaders/uint_check.frag shaders/push.vert shaders/push.frag shaders/frag_coord.frag
     shaders/push.comp shaders/spec.vert shaders/spec.frag shaders/spec.comp
     shaders/chain.comp shaders/bindless.frag shaders/address.comp shaders/dual.frag
     shaders/halves.mesh shaders/tasked.mesh shaders/green.task shaders/mesh_color.frag shaders/ray.frag shaders/ray.comp)
