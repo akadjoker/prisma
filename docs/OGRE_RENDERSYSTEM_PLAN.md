@@ -26,13 +26,17 @@ buffer. No technique in this plan is new; each step names the Ogre file it comes
 | RenderSystems | Direct3D9, Direct3D11, GL, GL3Plus, GLES2, GLSupport, Metal, Tiny, Vulkan | prisma replaces them all; Vulkan is kept only as the porting source in the tarball |
 | Bites | `OgreApplicationContextSDL.cpp`, `SDLInputMapping.h`, the GLX/Win32/OSX config dialogs, the Qt context | replaced by zen_plataform |
 | `OgreWindowEventUtilities.cpp` | the X11/Win32/Cocoa message loops | zen_plataform pumps the events |
-| PlugIns | CgProgramManager, FreeImageCodec, EXRCodec, Assimp, RsImageCodec | Cg is dead; STBICodec covers images; meshes come in as `.mesh` |
+| PlugIns | CgProgramManager, FreeImageCodec, EXRCodec, RsImageCodec | Cg needs NVIDIA's Cg Toolkit, dead since 2012; STBICodec reads PNG, JPG, TGA, BMP, PSD, GIF and HDR, and OgreMain already has DDS, ETC, ASTC and PVRTC; RsImageCodec needs a Rust toolchain; OpenEXR is heavy and `.hdr` covers HDR |
 | Components | Python, Java, Csharp (SWIG), Bullet | no SWIG; physics is not the renderer's job |
-| CMake deps | FreeImage, Cg, OpenEXR, OpenGL, OpenGLES2, DirectX, DirectX11, X11, SDL2, Qt, SWIG, Python, Bullet, assimp, Softimage | `CMake/Dependencies.cmake` keeps only what is listed below |
+| CMake deps | FreeImage, Cg, OpenEXR, OpenGL, OpenGLES2, DirectX, DirectX11, X11, SDL2, Qt, SWIG, Python, Bullet, Softimage | `CMake/Dependencies.cmake` keeps only what is listed below |
 
 Kept: OgreMain, RTShaderSystem, Overlay (with its imgui and freetype), Terrain, Paging,
 MeshLodGenerator, Volume, Property; PlugIns STBICodec, ParticleFX, OctreeSceneManager,
 BSPSceneManager, PCZSceneManager, OctreeZone, DotScene, GLSLang.
+
+Optional, off by default: the Assimp plugin. It is Ogre's only way in for glTF, FBX and OBJ;
+without it only `.mesh` loads, which is enough for the samples but not for real projects. When
+turned on, assimp is built from source inside the repo like the rest.
 
 Third-party code that stays: zlib (zip archives in OgreMain), pugixml (DotScene), freetype
 (Overlay fonts), glslang (GLSLang plugin), spirv-cross (already inside prisma). Each is
