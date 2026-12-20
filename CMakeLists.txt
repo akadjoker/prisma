@@ -21,11 +21,11 @@ set(PRISMA_D3D12_HEADERS "" CACHE STRING "Include folders of the Direct3D 12 hea
 option(PRISMA_BUILD_TESTS "Build the prisma tests" ON)
 option(PRISMA_WINDOW_TESTS "Also run the GPU tests in a real window" OFF)
 option(PRISMA_ZENC "Build prisma_cs, zenc's command line with the zprisma natives (bindings/zenc)" OFF)
-set(ZENC_DIR ${CMAKE_SOURCE_DIR}/../zenc CACHE PATH "zenc checkout (PRISMA_ZENC)")
+set(ZENC_DIR ${PROJECT_SOURCE_DIR}/../zenc CACHE PATH "zenc checkout (PRISMA_ZENC)")
 
 if(PRISMA_ZENC)
   add_subdirectory(${ZENC_DIR} zenc EXCLUDE_FROM_ALL)
-  set_target_properties(ct PROPERTIES INTERFACE_INCLUDE_DIRECTORIES ${CMAKE_SOURCE_DIR}/external/containers/include)
+  set_target_properties(ct PROPERTIES INTERFACE_INCLUDE_DIRECTORIES ${PROJECT_SOURCE_DIR}/external/containers/include)
 endif()
 
 if(NOT TARGET ct)
