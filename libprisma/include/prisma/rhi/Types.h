@@ -11,7 +11,8 @@ enum class DriverType : std::uint8_t
 {
     Null,
     OpenGL,
-    Vulkan
+    Vulkan,
+    D3D12
 };
 
 enum class DriverError : std::uint8_t
@@ -45,6 +46,14 @@ struct VulkanPlatform
     void (*framebufferSize)(void* user, std::uint32_t* width, std::uint32_t* height) = nullptr;
 };
 
+struct D3D12Platform
+{
+    void* user = nullptr;
+    // The HWND of the window; null renders to an off-screen image of framebufferSize.
+    void* window = nullptr;
+    void (*framebufferSize)(void* user, std::uint32_t* width, std::uint32_t* height) = nullptr;
+};
+
 // Storage the application keeps between runs, for compiled pipelines: OpenGL program binaries
 // and the Vulkan pipeline cache. retrieve returns the size of the value stored for the key, 0 if
 // none, and copies it into value only when it fits in valueSize. insert is called on the render
@@ -74,6 +83,7 @@ struct DriverDesc
     DriverType type = DriverType::Null;
     const GLPlatform* gl = nullptr;
     const VulkanPlatform* vulkan = nullptr;
+    const D3D12Platform* d3d12 = nullptr;
     void (*log)(const char* message) = nullptr;
     bool debug = false;
     // Limits the capabilities to what WebGL 2 (OpenGL ES 3.0) offers, so a desktop build
@@ -711,6 +721,8 @@ struct PipelineDesc
     };
 
     ShaderHandle vertexShader;
+    // Optional: without one the pipeline writes only depth and stencil (shadow maps, depth
+    // pre-pass); colour targets are left undefined where it draws.
     ShaderHandle fragmentShader;
     ShaderHandle geometryShader;
     ShaderHandle tessControlShader;

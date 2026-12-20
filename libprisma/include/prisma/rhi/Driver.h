@@ -172,7 +172,9 @@ public:
     // finished before. An invalid handle sends the thread back to the frame's own list. Creating
     // resources, destroying them and updating buffers still happen on the frame's thread, while
     // no other thread records. A readback or readPixels inside the frame submits every list so
-    // far; they cannot be recorded after.
+    // far; they cannot be recorded after. The table of lists is not locked: the frame's thread
+    // creates the lists a worker uses before that worker calls setCommandList or waitCommandList,
+    // and creates no list while a worker is inside either call.
     virtual void setCommandList(CommandListHandle list) { (void) list; }
     // The calling thread's list starts its work only after every command of other, a list
     // created before it (on another queue this is what orders the two).
@@ -216,9 +218,8 @@ public:
             std::uint32_t drawCount, std::uint32_t stride = 0) = 0;
     // Like drawIndirect, with the number of draws read by the GPU from the uint32 at countOffset
     // (a multiple of 4) of count, and never more than maxDrawCount (Caps::indirectCount).
-    virtual void drawIndirectCount(BufferHandle arguments, std::uint32_t offset,
-            BufferHandle count, std::uint32_t countOffset, std::uint32_t maxDrawCount,
-            std::uint32_t stride = 0) = 0;
+    virtual void drawIndirectCount(BufferHandle arguments, std::uint32_t offset, BufferHandle count,
+            std::uint32_t countOffset, std::uint32_t maxDrawCount, std::uint32_t stride = 0) = 0;
     virtual void drawIndexedIndirectCount(BufferHandle arguments, std::uint32_t offset,
             BufferHandle count, std::uint32_t countOffset, std::uint32_t maxDrawCount,
             std::uint32_t stride = 0) = 0;

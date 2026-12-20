@@ -1,0 +1,25 @@
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 2, binding = 0, std430) buffer Particles
+{
+    vec4 uParticles[];
+};
+
+layout(push_constant) uniform Step
+{
+    float uDt;
+    uint uCount;
+} stepData;
+
+void main()
+{
+    const uint index = gl_GlobalInvocationID.x;
+    if (index >= stepData.uCount) return;
+    vec4 particle = uParticles[index];
+    const float spring = 4.0 + float(index & 7u) * 0.75;
+    particle.zw -= particle.xy * (spring * stepData.uDt);
+    particle.xy += particle.zw * stepData.uDt;
+    uParticles[index] = particle;
+}

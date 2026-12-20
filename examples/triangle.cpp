@@ -1,5 +1,5 @@
-// One coloured triangle with prisma, on Vulkan, OpenGL or the WebGL 2 profile:
-//   example_triangle [vulkan|gl|web]
+// One coloured triangle with prisma, on Vulkan, D3D12, OpenGL or the WebGL 2 profile:
+//   example_triangle [vulkan|d3d12|gl|web]
 // It runs without a screen and writes triangle-<backend>.ppm. In an application the window
 // library fills GLPlatform / VulkanPlatform instead of the headless helpers.
 #include "Headless.h"
@@ -28,10 +28,11 @@ int main(int argc, char** argv)
 {
     const char* backend = argc > 1 ? argv[1] : "gl";
     const bool vulkan = strcmp(backend, "vulkan") == 0;
+    const bool d3d12 = strcmp(backend, "d3d12") == 0;
     const int width = 320;
     const int height = 240;
 
-    // The window: here an offscreen EGL surface (OpenGL) or nothing at all (Vulkan).
+    // The window: here an offscreen EGL surface (OpenGL) or nothing at all (Vulkan, D3D12).
     headless::Context context;
     headless::Surface surface;
     surface.width = width;
@@ -41,8 +42,9 @@ int main(int argc, char** argv)
 #else
     const bool es = false;
 #endif
-    if (!vulkan && (!headless::openContext(&context, es, false) ||
-                           !headless::openSurface(&context, width, height, &surface)))
+    if (!vulkan && !d3d12 &&
+            (!headless::openContext(&context, es, false) ||
+                    !headless::openSurface(&context, width, height, &surface)))
     {
         printf("no OpenGL context\n");
         return 1;
@@ -53,16 +55,24 @@ int main(int argc, char** argv)
 #else
     VulkanPlatform vk;
 #endif
+    D3D12Platform d3d;
+    d3d.user = &surface;
+    d3d.framebufferSize = headless::framebufferSize;
 
     // 1. The driver: the backend is one field.
     DriverDesc desc;
-    desc.type = vulkan ? DriverType::Vulkan : DriverType::OpenGL;
+    desc.type = vulkan ? DriverType::Vulkan : d3d12 ? DriverType::D3D12 : DriverType::OpenGL;
     desc.gl = &gl;
     desc.vulkan = &vk;
+    desc.d3d12 = &d3d;
     desc.webProfile = strcmp(backend, "web") == 0;
     desc.log = [](const char* message) { printf("prisma: %s\n", message); };
     Driver* driver = createDriver(desc);
-    if (!driver) return 1;
+    if (!driver)
+    {
+        printf("%s: could not create the driver\n", backend);
+        return 1;
+    }
 
     // 2. The triangle: positions and colours, two shaders, one pipeline.
     const float vertices[] = {
@@ -131,7 +141,7 @@ int main(int argc, char** argv)
     driver->destroy(vertex);
     driver->destroy(buffer);
     destroyDriver(driver);
-    if (!vulkan)
+    if (!vulkan && !d3d12)
     {
         headless::closeSurface(&surface);
         headless::closeContext(&context);

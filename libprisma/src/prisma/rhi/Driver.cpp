@@ -10,6 +10,9 @@ Driver* createGLDriver(const DriverDesc& desc, DriverError* error);
 #ifdef PRISMA_HAS_VULKAN
 Driver* createVulkanDriver(const DriverDesc& desc, DriverError* error);
 #endif
+#ifdef PRISMA_HAS_D3D12
+Driver* createD3D12Driver(const DriverDesc& desc, DriverError* error);
+#endif
 
 bool isDriverSupported(DriverType type)
 {
@@ -25,6 +28,12 @@ bool isDriverSupported(DriverType type)
 #endif
         case DriverType::Vulkan:
 #ifdef PRISMA_HAS_VULKAN
+            return true;
+#else
+            return false;
+#endif
+        case DriverType::D3D12:
+#ifdef PRISMA_HAS_D3D12
             return true;
 #else
             return false;
@@ -51,6 +60,11 @@ Driver* createDriver(const DriverDesc& desc, DriverError* error)
         case DriverType::Vulkan:
 #ifdef PRISMA_HAS_VULKAN
             driver = createVulkanDriver(desc, &result);
+#endif
+            break;
+        case DriverType::D3D12:
+#ifdef PRISMA_HAS_D3D12
+            driver = createD3D12Driver(desc, &result);
 #endif
             break;
     }

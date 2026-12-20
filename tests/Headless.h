@@ -131,12 +131,14 @@ inline bool runShared(void* user, void (*job)(void* arg), void* arg)
         context->shared = eglCreateContext(context->display, context->config, context->context,
                 context->attributes);
     if (context->shared == EGL_NO_CONTEXT) return false;
-    ct::Thread worker([context, job, arg]() {
-        eglBindAPI(context->api);
-        eglMakeCurrent(context->display, EGL_NO_SURFACE, EGL_NO_SURFACE, context->shared);
-        job(arg);
-        eglMakeCurrent(context->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-    });
+    ct::Thread worker(
+            [context, job, arg]()
+            {
+                eglBindAPI(context->api);
+                eglMakeCurrent(context->display, EGL_NO_SURFACE, EGL_NO_SURFACE, context->shared);
+                job(arg);
+                eglMakeCurrent(context->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+            });
     worker.join();
     return true;
 }
@@ -201,5 +203,13 @@ inline prisma::VulkanPlatform vulkanPlatform(Surface* surface)
     return platform;
 }
 #endif
+
+inline prisma::D3D12Platform d3d12Platform(Surface* surface)
+{
+    prisma::D3D12Platform platform;
+    platform.user = surface;
+    platform.framebufferSize = framebufferSize;
+    return platform;
+}
 
 } // namespace headless

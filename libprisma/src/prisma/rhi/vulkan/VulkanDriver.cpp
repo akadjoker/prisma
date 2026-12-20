@@ -1635,7 +1635,8 @@ public:
                                            : nullptr;
         const bool patches = desc.topology == Topology::Patches;
         const VulkanShader* first = mesh ? mesh : vertex;
-        bool valid = first && fragment && desc.attributeCount <= PipelineDesc::kMaxAttributes &&
+        bool valid = first && (fragment || !desc.fragmentShader.valid()) &&
+                     desc.attributeCount <= PipelineDesc::kMaxAttributes &&
                      desc.vertexBufferCount <= PipelineDesc::kMaxVertexBuffers &&
                      desc.targets.colorCount <= TargetFormats::kMaxColors &&
                      desc.uniformBlockCount <= PipelineDesc::kMaxUniformBlocks &&
@@ -1676,30 +1677,34 @@ public:
         }
 
         VkPipelineShaderStageCreateInfo stages[5] = {};
-        std::uint32_t stageCount = 2;
+        std::uint32_t stageCount = 1;
         stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         stages[0].stage = mesh ? VK_SHADER_STAGE_MESH_BIT_EXT : VK_SHADER_STAGE_VERTEX_BIT;
         stages[0].module = first->module;
         stages[0].pName = "main";
-        stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-        stages[1].module = fragment->module;
-        stages[1].pName = "main";
+        if (fragment)
+        {
+            stages[stageCount].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            stages[stageCount].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+            stages[stageCount].module = fragment->module;
+            stages[stageCount].pName = "main";
+            ++stageCount;
+        }
         if (task)
         {
-            stages[2].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-            stages[2].stage = VK_SHADER_STAGE_TASK_BIT_EXT;
-            stages[2].module = task->module;
-            stages[2].pName = "main";
-            stageCount = 3;
+            stages[stageCount].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            stages[stageCount].stage = VK_SHADER_STAGE_TASK_BIT_EXT;
+            stages[stageCount].module = task->module;
+            stages[stageCount].pName = "main";
+            ++stageCount;
         }
         if (geometry)
         {
-            stages[2].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-            stages[2].stage = VK_SHADER_STAGE_GEOMETRY_BIT;
-            stages[2].module = geometry->module;
-            stages[2].pName = "main";
-            stageCount = 3;
+            stages[stageCount].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            stages[stageCount].stage = VK_SHADER_STAGE_GEOMETRY_BIT;
+            stages[stageCount].module = geometry->module;
+            stages[stageCount].pName = "main";
+            ++stageCount;
         }
         if (control)
         {
@@ -1722,8 +1727,16 @@ public:
                         shaders, kGraphicsStages);
         for (std::uint32_t i = 0; i < stageCount; ++i)
             stages[i].pSpecializationInfo = specializationInfo;
+        // The viewport is flipped to OpenGL's y-up, so the tessellator's domain is too: with a
+        // lower-left origin the vertex order of the evaluation shader means what it means in
+        // OpenGL.
+        VkPipelineTessellationDomainOriginStateCreateInfo domainOrigin = {};
+        domainOrigin.sType =
+                VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_DOMAIN_ORIGIN_STATE_CREATE_INFO;
+        domainOrigin.domainOrigin = VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT;
         VkPipelineTessellationStateCreateInfo tessellation = {};
         tessellation.sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO;
+        tessellation.pNext = &domainOrigin;
         tessellation.patchControlPoints = desc.patchControlPoints;
 
         VkVertexInputBindingDescription bindings[PipelineDesc::kMaxVertexBuffers] = {};
@@ -2115,7 +2128,9 @@ public:
                 !validCopy(source, destination, copy,
                         source ? layerCount(*source, copy.sourceMip) : 0,
                         destination ? layerCount(*destination, copy.destinationMip) : 0) ||
-                !destination->copyDestination || (source->usage & kTextureTransient))
+                !destination->copyDestination || (source->usage & kTextureTransient) ||
+                (source->image == destination->image && copy.sourceMip == copy.destinationMip &&
+                        copy.sourceLayer == copy.destinationLayer))
         {
             log("copyTexture: invalid textures, formats or rectangles, or called inside a render "
                 "pass");

@@ -18,8 +18,10 @@ if(NOT PRISMA_SPIRV_CROSS AND NOT CMAKE_CROSSCOMPILING
   set(SPIRV_CROSS_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
   set(SPIRV_CROSS_ENABLE_C_API OFF CACHE BOOL "" FORCE)
   set(SPIRV_CROSS_SHARED OFF CACHE BOOL "" FORCE)
-  add_subdirectory(${PRISMA_ROOT_DIR}/external/SPIRV-Cross
-                   ${PROJECT_BINARY_DIR}/spirv-cross EXCLUDE_FROM_ALL)
+  if(NOT TARGET spirv-cross)
+    add_subdirectory(${PRISMA_ROOT_DIR}/external/SPIRV-Cross
+                     ${PROJECT_BINARY_DIR}/spirv-cross EXCLUDE_FROM_ALL)
+  endif()
   set(PRISMA_SPIRV_CROSS_COMMAND $<TARGET_FILE:spirv-cross>)
   set(PRISMA_SPIRV_CROSS_DEPENDS spirv-cross)
 endif()
