@@ -57,6 +57,11 @@
 #include "two_targets.frag.h"
 #include "uint_check.frag.h"
 #include "unit_zero.frag.h"
+#include "vary.vert.h"
+#include "vary_quad.tesc.h"
+#include "vary_quad.tese.h"
+#include "vary_tri.tesc.h"
+#include "vary_tri.tese.h"
 #include "vertices.comp.h"
 #include "volume.frag.h"
 
@@ -6958,10 +6963,7 @@ int main(int argc, char** argv)
             driver->destroy(pointsGeometry);
         }
 
-        if (!skipIf(useD3D12, "tessellation",
-                    "SPIRV-Cross writes no HLSL hull or domain shaders, so caps.tessellation is "
-                    "false in the d3d12 driver"))
-            CHECK(driver->caps().tessellation || desc.webProfile);
+        CHECK(driver->caps().tessellation || desc.webProfile);
         if (driver->caps().tessellation)
         {
             CHECK(driver->caps().maxPatchControlPoints >= 3);
@@ -7058,6 +7060,198 @@ int main(int argc, char** argv)
             driver->destroy(triangleBuffer);
             driver->destroy(notchEvaluation);
             driver->destroy(notchControl);
+        }
+
+        if (driver->caps().tessellation)
+        {
+            // Patches against the same triangles drawn without tessellation, back faces culled, to
+            // the window and to a texture: the tessellated shapes must cover the same pixels
+            // (vertex order and the flip of texture targets) with the same interpolated colours.
+            // Outputs the next stage does not read: the vertex shader's, the quad control shader's
+            // and the triangle evaluation shader's.
+            const ShaderHandle varyVertex = makeShader(driver, vary_vert);
+            const ShaderHandle varyFragment = makeShader(driver, instanced_frag);
+            const ShaderHandle triControl = makeShader(driver, vary_tri_tesc);
+            const ShaderHandle triEvaluation = makeShader(driver, vary_tri_tese);
+            const ShaderHandle quadControl = makeShader(driver, vary_quad_tesc);
+            const ShaderHandle quadEvaluation = makeShader(driver, vary_quad_tese);
+            CHECK(varyVertex.valid() && varyFragment.valid());
+            CHECK(triControl.valid() && triEvaluation.valid());
+            CHECK(quadControl.valid() && quadEvaluation.valid());
+
+            // Left counter-clockwise (front), right clockwise (back); triangles above, quads below.
+            const float kTriangles[12] = { -0.9f, 0.1f, -0.1f, 0.1f, -0.5f, 0.9f, 0.1f, 0.1f, 0.5f,
+                0.9f, 0.9f, 0.1f };
+            const float kQuadPatches[16] = { -0.9f, -0.9f, -0.1f, -0.9f, -0.1f, -0.1f, -0.9f, -0.1f,
+                0.1f, -0.9f, 0.1f, -0.1f, 0.9f, -0.1f, 0.9f, -0.9f };
+            float quadTriangles[24];
+            for (int q = 0; q < 2; ++q)
+            {
+                const int corners[6] = { 0, 1, 2, 0, 2, 3 };
+                for (int c = 0; c < 6; ++c)
+                {
+                    quadTriangles[(q * 6 + c) * 2] = kQuadPatches[(q * 4 + corners[c]) * 2];
+                    quadTriangles[(q * 6 + c) * 2 + 1] = kQuadPatches[(q * 4 + corners[c]) * 2 + 1];
+                }
+            }
+            BufferDesc shapeDesc;
+            shapeDesc.size = sizeof(kTriangles);
+            shapeDesc.data = kTriangles;
+            const BufferHandle triangles = driver->createBuffer(shapeDesc);
+            shapeDesc.size = sizeof(kQuadPatches);
+            shapeDesc.data = kQuadPatches;
+            const BufferHandle quadPatches = driver->createBuffer(shapeDesc);
+            shapeDesc.size = sizeof(quadTriangles);
+            shapeDesc.data = quadTriangles;
+            const BufferHandle quadPlain = driver->createBuffer(shapeDesc);
+            CHECK(triangles.valid() && quadPatches.valid() && quadPlain.valid());
+
+            TextureDesc shapeTargetDesc;
+            shapeTargetDesc.width = 64;
+            shapeTargetDesc.height = 64;
+            shapeTargetDesc.usage = kTextureSampled | kTextureRenderTarget;
+            const TextureHandle shapeTexture = driver->createTexture(shapeTargetDesc);
+            CHECK(shapeTexture.valid());
+            RenderPassDesc texturePass;
+            texturePass.colors[0].texture = shapeTexture;
+            texturePass.colorCount = 1;
+
+            for (int onTexture = 0; onTexture < 2; ++onTexture)
+            {
+                PipelineDesc plainDesc;
+                plainDesc.vertexShader = varyVertex;
+                plainDesc.fragmentShader = varyFragment;
+                plainDesc.vertexBuffers[0].stride = sizeof(float) * 2;
+                plainDesc.vertexBufferCount = 1;
+                plainDesc.attributeCount = 1;
+                plainDesc.attributes[0].format = VertexFormat::Float2;
+                plainDesc.cullMode = CullMode::Back;
+                if (onTexture)
+                {
+                    plainDesc.targets.window = false;
+                    plainDesc.targets.colorCount = 1;
+                    plainDesc.targets.colors[0] = TextureFormat::RGBA8;
+                }
+                PipelineDesc triDesc = plainDesc;
+                triDesc.uniformBlockCount = 1;
+                triDesc.uniformBlocks[0].name = "Params";
+                triDesc.uniformBlocks[0].slot = 2;
+                triDesc.topology = Topology::Patches;
+                triDesc.patchControlPoints = 3;
+                triDesc.tessControlShader = triControl;
+                triDesc.tessEvalShader = triEvaluation;
+                PipelineDesc quadDesc = triDesc;
+                quadDesc.patchControlPoints = 4;
+                quadDesc.tessControlShader = quadControl;
+                quadDesc.tessEvalShader = quadEvaluation;
+                const PipelineHandle plainPipeline = driver->createPipeline(plainDesc);
+                const PipelineHandle triPipeline = driver->createPipeline(triDesc);
+                const PipelineHandle quadPipeline = driver->createPipeline(quadDesc);
+                CHECK(plainPipeline.valid() && triPipeline.valid() && quadPipeline.valid());
+
+                const int width = onTexture ? 64 : 320;
+                const int height = onTexture ? 64 : 240;
+                RenderTarget target;
+                if (onTexture) target.texture = shapeTexture;
+                Rect rect;
+                rect.width = width;
+                rect.height = height;
+                ct::Vector<unsigned char> images[3];
+                messages = 0;
+                pump(window);
+                driver->beginFrame();
+                for (int image = 0; image < 3; ++image)
+                {
+                    driver->beginRenderPass(onTexture ? texturePass : black);
+                    if (image == 0)
+                    {
+                        driver->bindPipeline(plainPipeline);
+                        driver->bindVertexBuffer(0, triangles, 0);
+                        driver->draw(6, 0);
+                        driver->bindVertexBuffer(0, quadPlain, 0);
+                        driver->draw(12, 0);
+                    }
+                    else
+                    {
+                        const int level = image == 1 ? kParamLevelOne : kParamLevelTwo;
+                        driver->bindUniformBuffer(2, params, level * stride, sizeof(Params));
+                        driver->bindPipeline(triPipeline);
+                        driver->bindVertexBuffer(0, triangles, 0);
+                        driver->draw(6, 0);
+                        driver->bindPipeline(quadPipeline);
+                        driver->bindVertexBuffer(0, quadPatches, 0);
+                        driver->draw(8, 0);
+                    }
+                    driver->endRenderPass();
+                    images[image].resize(static_cast<std::size_t>(width) * height * 4);
+                    CHECK(driver->readPixels(target, rect, images[image].data()));
+                }
+                driver->endFrame();
+                driver->present();
+                CHECK(messages == 0);
+                if (messages) printf("unexpected: %s\n", lastMessage);
+
+                const unsigned char* plain = images[0].data();
+                auto covered = [&](int x, int y)
+                {
+                    const unsigned char* texel = plain + (y * width + x) * 4;
+                    return texel[0] + texel[1] + texel[2] > 0;
+                };
+                int left = 0;
+                int right = 0;
+                for (int y = 0; y < height; ++y)
+                    for (int x = 0; x < width; ++x)
+                        if (covered(x, y)) ++(x < width / 2 ? left : right);
+                CHECK(left > width * height / 8);
+                CHECK(right == 0);
+                for (int image = 1; image < 3; ++image)
+                {
+                    int wrong = 0;
+                    for (int y = 0; y < height; ++y)
+                    {
+                        for (int x = 0; x < width; ++x)
+                        {
+                            const unsigned char* a = plain + (y * width + x) * 4;
+                            const unsigned char* b = images[image].data() + (y * width + x) * 4;
+                            bool same = true;
+                            for (int c = 0; c < 3; ++c)
+                                same = same && a[c] - b[c] >= -2 && a[c] - b[c] <= 2;
+                            if (same) continue;
+                            // With level 2 the vertices on the outer edges are interpolated
+                            // positions, so pixels on the shape's edge may fall either way.
+                            const bool edge =
+                                    image == 2 &&
+                                    (x == 0 || y == 0 || x == width - 1 || y == height - 1 ||
+                                            covered(x - 1, y) != covered(x, y) ||
+                                            covered(x + 1, y) != covered(x, y) ||
+                                            covered(x, y - 1) != covered(x, y) ||
+                                            covered(x, y + 1) != covered(x, y));
+                            if (edge) continue;
+                            if (wrong++ < 4)
+                                printf("tessellation %s level %d: pixel (%d,%d) is %d,%d,%d, "
+                                       "without tessellation %d,%d,%d\n",
+                                        onTexture ? "texture" : "window", image, x, y, b[0], b[1],
+                                        b[2], a[0], a[1], a[2]);
+                        }
+                    }
+                    CHECK(wrong == 0);
+                }
+
+                driver->destroy(quadPipeline);
+                driver->destroy(triPipeline);
+                driver->destroy(plainPipeline);
+            }
+
+            driver->destroy(shapeTexture);
+            driver->destroy(quadPlain);
+            driver->destroy(quadPatches);
+            driver->destroy(triangles);
+            driver->destroy(quadEvaluation);
+            driver->destroy(quadControl);
+            driver->destroy(triEvaluation);
+            driver->destroy(triControl);
+            driver->destroy(varyFragment);
+            driver->destroy(varyVertex);
         }
 
         {

@@ -43,6 +43,8 @@ namespace d3d12
 
 const D3D_SHADER_MODEL kShaderModel67 = static_cast<D3D_SHADER_MODEL>(0x67);
 const D3D12_FEATURE kFeatureOptions14 = static_cast<D3D12_FEATURE>(43);
+// D3D12_IA_PATCH_MAX_CONTROL_POINT_COUNT, which MinGW's headers do not have.
+const std::uint32_t kMaxPatchControlPoints = 32;
 
 struct FeatureOptions14
 {
@@ -283,7 +285,8 @@ inline D3D_PRIMITIVE_TOPOLOGY toD3D(Topology topology, std::uint32_t controlPoin
         case Topology::TriangleStripAdjacency:
             return D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ;
         case Topology::Patches:
-            if (controlPoints == 0 || controlPoints > 32) return D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+            if (controlPoints == 0 || controlPoints > kMaxPatchControlPoints)
+                return D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
             return static_cast<D3D_PRIMITIVE_TOPOLOGY>(
                     D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST + (controlPoints - 1));
     }

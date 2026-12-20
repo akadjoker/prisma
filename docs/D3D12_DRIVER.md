@@ -166,9 +166,13 @@ Each stage is checked by `tests/test_driver.cpp` in a new `d3d12` mode (as `head
 - 2026-12-19: geometry shaders on (uncommitted): SPIRV-Cross bumped to upstream `41c2648c`, which resolves
   `gl_in[i].gl_Position`; `caps.geometryShaders` true; flip of texture targets before each `Append`. test_driver d3d12
   1165/0/2 (geometry runs), vulkan 1252/0/0, gl 1206/0/0; see docs/notes/d3d12/d3d12-geometry.md. Tessellation and
-  multiple windows stay off.
+  multiple windows stay off (tessellation on since 2026-12-20).
 - 2026-12-19: pipeline fixes (uncommitted): a fragment shader that reads fewer vertex outputs than the vertex shader
   writes no longer fails `CreateGraphicsPipelineState` (E_INVALIDARG): the last pre-raster stage is rebuilt with the
   unread outputs as private variables. The fragment shader is optional on gl, vulkan and d3d12 (depth-only pipelines).
   test_driver d3d12 1175/0/2, vulkan 1262/0/0, gl 1216/0/0, gl web 942/0/1, gles 1173/0/1; see
   docs/notes/d3d12/d3d12-pipeline-fixes.md.
+- 2026-12-20: tessellation on: hull and domain shaders written at pipeline creation with the other stage's
+  execution modes; unread outputs left out between every pair of stages; tessellator domain origin lower-left on d3d12
+  and Vulkan (Vulkan was wrong too). test_driver d3d12 1224/0/1, vulkan 1266/0/0, gl 1239/0/0, gl web 942/0/1, gles
+  1196/0/1; see docs/notes/d3d12/d3d12-tessellation.md. Multiple windows stay off.

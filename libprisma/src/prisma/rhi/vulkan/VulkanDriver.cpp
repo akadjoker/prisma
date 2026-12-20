@@ -1727,8 +1727,16 @@ public:
                         shaders, kGraphicsStages);
         for (std::uint32_t i = 0; i < stageCount; ++i)
             stages[i].pSpecializationInfo = specializationInfo;
+        // The viewport is flipped to OpenGL's y-up, so the tessellator's domain is too: with a
+        // lower-left origin the vertex order of the evaluation shader means what it means in
+        // OpenGL.
+        VkPipelineTessellationDomainOriginStateCreateInfo domainOrigin = {};
+        domainOrigin.sType =
+                VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_DOMAIN_ORIGIN_STATE_CREATE_INFO;
+        domainOrigin.domainOrigin = VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT;
         VkPipelineTessellationStateCreateInfo tessellation = {};
         tessellation.sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO;
+        tessellation.pNext = &domainOrigin;
         tessellation.patchControlPoints = desc.patchControlPoints;
 
         VkVertexInputBindingDescription bindings[PipelineDesc::kMaxVertexBuffers] = {};

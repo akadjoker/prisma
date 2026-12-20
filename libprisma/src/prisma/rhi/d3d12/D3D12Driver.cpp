@@ -221,11 +221,19 @@ struct D3D12Buffer
     PendingMap map;
 };
 
+struct D3D12ShaderVariant
+{
+    ct::Vector<std::uint32_t> key;
+    ct::Vector<unsigned char> code;
+};
+
 struct D3D12Shader
 {
     ShaderStage stage = ShaderStage::Vertex;
     ct::Vector<unsigned char> code;
     ct::Vector<unsigned char> flippedCode;
+    // Tessellation stages have no code of their own: each pairing of a pipeline writes one.
+    ct::Vector<D3D12ShaderVariant> variants;
     ShaderReflection reflection;
     ct::Vector<std::uint32_t> spirv;
 };
@@ -798,8 +806,9 @@ public:
         shader.stage = desc.stage;
         ct::String hlsl;
         ct::String error;
-        if (!compiler_.compile(desc, HlslOptions(), &shader.reflection, &shader.code, &hlsl,
-                    &error))
+        HlslOptions options;
+        options.reflectOnly = isTessellation(desc.stage);
+        if (!compiler_.compile(desc, options, &shader.reflection, &shader.code, &hlsl, &error))
         {
             ct::String message = "d3d12: createShader failed: ";
             message += error;
@@ -905,17 +914,22 @@ public:
                 geometryShader ? geometryShader : (tessEvalShader ? tessEvalShader : vertexShader);
         D3D12_GRAPHICS_PIPELINE_STATE_DESC state = {};
         state.pRootSignature = rootSignature_.get();
-        const D3D12Shader* stages[4] = { vertexShader, geometryShader, tessControlShader,
-            tessEvalShader };
-        D3D12_SHADER_BYTECODE* outputs[4] = { &state.VS, &state.GS, &state.HS, &state.DS };
+        // In pipeline order. D3D12 links the stages by register, so each stage leaves out the
+        // outputs the next one does not read.
+        const D3D12Shader* stages[5] = { vertexShader, tessControlShader, tessEvalShader,
+            geometryShader, fragment };
+        D3D12_SHADER_BYTECODE* outputs[4] = { &state.VS, &state.HS, &state.DS, &state.GS };
         ct::Vector<unsigned char> variants[5];
+        const D3D12Shader* partners[4] = { nullptr, tessEvalShader, tessControlShader, nullptr };
         for (int i = 0; i < 4; ++i)
         {
             if (!stages[i]) continue;
-            const bool last = stages[i] == lastStage;
-            if (!stageCode(stages[i], flip && last, desc.specializationConstants,
+            const D3D12Shader* next = nullptr;
+            for (int n = i + 1; n < 5 && !next; ++n) next = stages[n];
+            if (!stageCode(stages[i], flip && stages[i] == lastStage, desc.specializationConstants,
                         desc.specializationConstantCount, &variants[i], outputs[i],
-                        last && fragment ? &fragment->reflection.inputs : nullptr))
+                        next ? &next->reflection.inputs : nullptr, partners[i],
+                        desc.patchControlPoints))
                 return PipelineHandle();
         }
         if (fragment && !stageCode(fragment, false, desc.specializationConstants,
@@ -1014,7 +1028,7 @@ public:
         std::uint32_t storageImages = 0;
         for (int i = 0; i < 5; ++i)
         {
-            const D3D12Shader* stage = i < 4 ? stages[i] : fragment;
+            const D3D12Shader* stage = stages[i];
             if (!stage) continue;
             textureMask |= stage->reflection.textures;
             storageMask |= stage->reflection.storageBuffers;
@@ -4147,9 +4161,63 @@ private:
         return true;
     }
 
+    static bool isTessellation(ShaderStage stage)
+    {
+        return stage == ShaderStage::TessControl || stage == ShaderStage::TessEval;
+    }
+
+    bool variantBytecode(D3D12Shader* shader, bool flip, const D3D12Shader* partner,
+            std::uint32_t patchControlPoints, D3D12_SHADER_BYTECODE* out)
+    {
+        ct::Vector<std::uint32_t> key;
+        key.push_back(flip ? 1u : 0u);
+        key.push_back(patchControlPoints);
+        key.push_back(partner->reflection.tessellationVertices);
+        for (std::size_t i = 0; i < partner->reflection.tessellationModes.size(); ++i)
+            key.push_back(partner->reflection.tessellationModes[i]);
+        D3D12ShaderVariant* variant = nullptr;
+        for (std::size_t v = 0; v < shader->variants.size() && !variant; ++v)
+        {
+            const ct::Vector<std::uint32_t>& known = shader->variants[v].key;
+            bool same = known.size() == key.size();
+            for (std::size_t i = 0; same && i < key.size(); ++i) same = known[i] == key[i];
+            if (same) variant = &shader->variants[v];
+        }
+        if (!variant)
+        {
+            ShaderDesc desc;
+            desc.stage = shader->stage;
+            desc.spirv = shader->spirv.data();
+            desc.spirvSize = static_cast<std::uint32_t>(shader->spirv.size() * 4);
+            HlslOptions options;
+            options.flipY = flip;
+            options.tessellationPartner = &partner->reflection;
+            options.patchControlPoints = patchControlPoints;
+            D3D12ShaderVariant made;
+            made.key = key;
+            ct::String hlsl;
+            ct::String error;
+            ShaderReflection reflection;
+            if (!compiler_.compile(desc, options, &reflection, &made.code, &hlsl, &error))
+            {
+                ct::String message = "d3d12: createPipeline: could not build the tessellation "
+                                     "shader: ";
+                message += error;
+                log(message.c_str());
+                return false;
+            }
+            shader->variants.push_back(made);
+            variant = &shader->variants[shader->variants.size() - 1];
+        }
+        out->pShaderBytecode = variant->code.data();
+        out->BytecodeLength = variant->code.size();
+        return true;
+    }
+
     bool stageCode(const D3D12Shader* shader, bool flip, const SpecializationConstant* constants,
             std::uint32_t count, ct::Vector<unsigned char>* storage, D3D12_SHADER_BYTECODE* out,
-            const ct::Vector<std::uint32_t>* readInputs = nullptr)
+            const ct::Vector<std::uint32_t>* readInputs = nullptr,
+            const D3D12Shader* partner = nullptr, std::uint32_t patchControlPoints = 0)
     {
         bool used = false;
         for (std::uint32_t c = 0; c < count && !used; ++c)
@@ -4159,6 +4227,9 @@ private:
             readInputs = nullptr;
         if (!used && !readInputs)
         {
+            if (partner)
+                return variantBytecode(const_cast<D3D12Shader*>(shader), flip, partner,
+                        patchControlPoints, out);
             if (flip) return flippedBytecode(const_cast<D3D12Shader*>(shader), out);
             *out = bytecode(shader);
             return true;
@@ -4172,6 +4243,8 @@ private:
         options.constants = constants;
         options.constantCount = count;
         options.readInputs = readInputs;
+        options.tessellationPartner = partner ? &partner->reflection : nullptr;
+        options.patchControlPoints = patchControlPoints;
         ct::String hlsl;
         ct::String error;
         ShaderReflection reflection;
@@ -4436,6 +4509,8 @@ private:
         caps_.maxComputeOutputResources =
                 ComputePipelineDesc::kMaxStorageBuffers + ComputePipelineDesc::kMaxStorageTextures;
         caps_.geometryShaders = true;
+        caps_.tessellation = true;
+        caps_.maxPatchControlPoints = kMaxPatchControlPoints;
         caps_.baseVertex = true;
         caps_.baseInstance = true;
         caps_.pipelineCache = true;

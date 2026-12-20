@@ -97,6 +97,53 @@ private:
     }
 };
 
+// Execution modes that are one choice each: the domain, the spacing, the vertex order, point mode.
+const spv::ExecutionMode kTessellationGroups[4][3] = {
+    { spv::ExecutionModeTriangles, spv::ExecutionModeQuads, spv::ExecutionModeIsolines },
+    { spv::ExecutionModeSpacingEqual, spv::ExecutionModeSpacingFractionalEven,
+        spv::ExecutionModeSpacingFractionalOdd },
+    { spv::ExecutionModeVertexOrderCw, spv::ExecutionModeVertexOrderCcw, spv::ExecutionModeMax },
+    { spv::ExecutionModePointMode, spv::ExecutionModeMax, spv::ExecutionModeMax },
+};
+
+void reflectTessellation(const SPIRV_CROSS_NAMESPACE::CompilerHLSL& compiler,
+        ShaderReflection* reflection)
+{
+    const SPIRV_CROSS_NAMESPACE::Bitset& modes = compiler.get_execution_mode_bitset();
+    for (int g = 0; g < 4; ++g)
+        for (int m = 0; m < 3; ++m)
+            if (kTessellationGroups[g][m] != spv::ExecutionModeMax &&
+                    modes.get(kTessellationGroups[g][m]))
+                reflection->tessellationModes.push_back(kTessellationGroups[g][m]);
+    if (modes.get(spv::ExecutionModeOutputVertices))
+        reflection->tessellationVertices =
+                compiler.get_execution_mode_argument(spv::ExecutionModeOutputVertices);
+}
+
+// SPIR-V from GLSL puts the output control points on the control stage and the domain, spacing and
+// vertex order on the evaluation stage; the HLSL hull and domain shaders each need both. Each group
+// this stage leaves empty is taken from the other stage.
+void completeTessellation(SPIRV_CROSS_NAMESPACE::CompilerHLSL& compiler,
+        const ShaderReflection& partner)
+{
+    const SPIRV_CROSS_NAMESPACE::Bitset modes = compiler.get_execution_mode_bitset();
+    for (int g = 0; g < 4; ++g)
+    {
+        bool chosen = false;
+        for (int m = 0; m < 3 && !chosen; ++m)
+            chosen = kTessellationGroups[g][m] != spv::ExecutionModeMax &&
+                     modes.get(kTessellationGroups[g][m]);
+        if (chosen) continue;
+        for (std::size_t i = 0; i < partner.tessellationModes.size(); ++i)
+            for (int m = 0; m < 3; ++m)
+                if (partner.tessellationModes[i] ==
+                        static_cast<std::uint32_t>(kTessellationGroups[g][m]))
+                    compiler.set_execution_mode(kTessellationGroups[g][m]);
+    }
+    if (!modes.get(spv::ExecutionModeOutputVertices) && partner.tessellationVertices)
+        compiler.set_execution_mode(spv::ExecutionModeOutputVertices, partner.tessellationVertices);
+}
+
 } // namespace
 
 bool interfaceRead(const ct::Vector<std::uint32_t>& outputs,
@@ -130,13 +177,6 @@ bool spirvToHlsl(const ShaderDesc& desc, const HlslOptions& settings, std::uint3
                 *error = "ray queries are not supported by the d3d12 driver yet";
                 return false;
             }
-        }
-        if (compiler.get_execution_model() == spv::ExecutionModelTessellationControl ||
-                compiler.get_execution_model() == spv::ExecutionModelTessellationEvaluation)
-        {
-            *error = "tessellation shaders cannot be written as HLSL hull and domain shaders by "
-                     "SPIRV-Cross";
-            return false;
         }
         const SPIRV_CROSS_NAMESPACE::ShaderResources resources = compiler.get_shader_resources();
         const SPIRV_CROSS_NAMESPACE::SmallVector<SPIRV_CROSS_NAMESPACE::Resource>* lists[] = {
@@ -210,6 +250,11 @@ bool spirvToHlsl(const ShaderDesc& desc, const HlslOptions& settings, std::uint3
                     compiler.has_active_builtin(spv::BuiltInBaseInstance, spv::StorageClassInput);
         }
 
+        const bool tessellation =
+                compiler.get_execution_model() == spv::ExecutionModelTessellationControl ||
+                compiler.get_execution_model() == spv::ExecutionModelTessellationEvaluation;
+        if (tessellation) reflectTessellation(compiler, reflection);
+
         compiler.collect(spv::StorageClassInput, &reflection->inputs);
         compiler.collect(spv::StorageClassOutput, &reflection->outputs);
         if (settings.readInputs) compiler.hideUnread(*settings.readInputs);
@@ -230,6 +275,17 @@ bool spirvToHlsl(const ShaderDesc& desc, const HlslOptions& settings, std::uint3
                 }
             }
         }
+        if (settings.reflectOnly) return true;
+        if (tessellation)
+        {
+            if (!settings.tessellationPartner)
+            {
+                *error = "a tessellation shader is written as HLSL only with the other stage of "
+                         "its pipeline";
+                return false;
+            }
+            completeTessellation(compiler, *settings.tessellationPartner);
+        }
 
         SPIRV_CROSS_NAMESPACE::CompilerHLSL::Options options;
         options.shader_model = *model;
@@ -237,6 +293,9 @@ bool spirvToHlsl(const ShaderDesc& desc, const HlslOptions& settings, std::uint3
         options.point_size_compat = true;
         options.point_coord_compat = true;
         options.support_nonzero_base_vertex_base_instance = true;
+        options.tess_input_control_points = settings.patchControlPoints;
+        // prisma's clip space is OpenGL's (y up), and so is the tessellator's domain.
+        options.tess_domain_origin_lower_left = true;
         compiler.set_hlsl_options(options);
         compiler.set_hlsl_aux_buffer_binding(
                 SPIRV_CROSS_NAMESPACE::HLSL_AUX_BINDING_BASE_VERTEX_INSTANCE, kBaseRegister,

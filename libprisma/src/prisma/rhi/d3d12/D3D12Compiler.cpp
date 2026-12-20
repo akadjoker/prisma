@@ -230,6 +230,7 @@ bool ShaderCompiler::compile(const ShaderDesc& desc, const HlslOptions& options,
         error->clear();
         if (!spirvToHlsl(desc, options, &model, reflection, hlsl, error)) return false;
     }
+    if (options.reflectOnly) return true;
     if (model68_ && desc.stage == ShaderStage::Vertex && reflection->vertexBase)
     {
         model = 68;
