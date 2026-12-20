@@ -140,4 +140,4 @@ MIT. See [LICENSE](LICENSE).
 
 ## DirectX SDK samples
 
-[tutorials/dx11](tutorials/dx11) has 27 samples of Microsoft's DirectX SDK (MIT) ported to C# on zenc, with the shaders rewritten in GLSL: Tutorials 1 to 14, compute, shadows, HDR, order independent transparency, two Direct3D 9 samples and tessellation. Each runs on OpenGL, Vulkan and Direct3D 12, and `tutorials/dx11/tools/compare.py` compares the three pictures pixel by pixel.
+[prisma-samples](https://github.com/akadjoker/prisma-samples) (`dx11/`) has 28 samples of Microsoft's DirectX SDK (MIT) ported to C# on zenc, with the shaders rewritten in GLSL: Tutorials 1 to 14, compute, shadows, HDR, order independent transparency, two Direct3D 9 samples and tessellation. Each runs on OpenGL, Vulkan and Direct3D 12, and its `dx11/tools/compare.py` compares the three pictures pixel by pixel.
