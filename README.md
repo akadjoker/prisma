@@ -1,6 +1,6 @@
 # prisma
 
-A rendering backend library in C++14. It gives one interface over OpenGL 4.6, OpenGL ES 3 and Vulkan, and the backend is picked in code when the driver is created. It is the base for a renderer aimed at modern lighting and materials that still runs well on integrated GPUs.
+A rendering backend library in C++14. It gives one interface over OpenGL 4.6, OpenGL ES 3, Vulkan and Direct3D 12, and the backend is picked in code when the driver is created. It is the base for a renderer aimed at modern lighting and materials that still runs well on integrated GPUs.
 
 ## Features
 
@@ -30,11 +30,12 @@ A rendering backend library in C++14. It gives one interface over OpenGL 4.6, Op
 | OpenGL 4.6 | desktop | working |
 | OpenGL ES 3 | Android, web, desktop | working on desktop; Android and web not tested yet |
 | Vulkan 1.3 | desktop, Android | working on desktop; Android not tested yet |
+| Direct3D 12 | Windows; Linux through vkd3d-proton | working on Linux through vkd3d-proton; the Windows build compiles (MinGW) but has not run on Windows yet. See [docs/D3D12_DRIVER.md](docs/D3D12_DRIVER.md) |
 | Null | any | working; used by tests that need no GPU |
 
 Only core features of each API are required. Extensions are optional and reported through `Caps`.
 
-The same test, with checks made by reading pixels back, runs on OpenGL 4.6, OpenGL ES 3 and Vulkan. It runs without a window: OpenGL uses an EGL pixel buffer and Vulkan a headless surface, so `ctest` never opens anything on screen (`-DPRISMA_WINDOW_TESTS=ON` adds the same tests in a real window).
+The same test, with checks made by reading pixels back, runs on OpenGL 4.6, OpenGL ES 3, Vulkan and Direct3D 12. It runs without a window: OpenGL uses an EGL pixel buffer, Vulkan a headless surface and Direct3D 12 an offscreen image, so `ctest` never opens anything on screen (`-DPRISMA_WINDOW_TESTS=ON` adds the same tests in a real window).
 
 ## Build
 
@@ -55,6 +56,7 @@ ctest --test-dir build
 | `PRISMA_OPENGL` | `ON` | Build the OpenGL backend |
 | `PRISMA_GLES` | `OFF` | Build the OpenGL backend for OpenGL ES 3 instead of OpenGL 4.6 |
 | `PRISMA_VULKAN` | `ON` when Vulkan is found | Build the Vulkan backend |
+| `PRISMA_D3D12` | `OFF` | Build the Direct3D 12 backend; `PRISMA_D3D12_HEADERS` names the header folders. The D3D12 library and dxcompiler are loaded at run time |
 | `PRISMA_BUILD_TESTS` | `ON` | Build the tests |
 
 ## Shaders
@@ -135,3 +137,7 @@ The library never calls the window library. The application fills `GLPlatform` o
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## DirectX SDK samples
+
+[tutorials/dx11](tutorials/dx11) has 27 samples of Microsoft's DirectX SDK (MIT) ported to C# on zenc, with the shaders rewritten in GLSL: Tutorials 1 to 14, compute, shadows, HDR, order independent transparency, two Direct3D 9 samples and tessellation. Each runs on OpenGL, Vulkan and Direct3D 12, and `tutorials/dx11/tools/compare.py` compares the three pictures pixel by pixel.
