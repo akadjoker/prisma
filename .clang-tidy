@@ -1,5 +1,5 @@
 ---
-# Disabling EnumCastOutOfRange due to how Filament uses Enums as bitmasks (see utils/BitmaskEnum.h)
+# Disabling EnumCastOutOfRange due to enums used as bitmasks
 # Disabling NewDeleteLeaks due to many false positives
 Checks: >
   clang-diagnostic-*,

@@ -2102,7 +2102,7 @@ public:
     }
 
     // Before a texture is written: if another texture of its memory wrote last, everything
-    // before is made visible and the image starts from UNDEFINED, as Wicked's aliasing barrier.
+    // before is made visible and the image starts from UNDEFINED.
     void takeMemory(const VulkanTexture& texture, VkCommandBuffer commands)
     {
         if (!texture.aliasGroup) return;
@@ -5078,7 +5078,7 @@ private:
     // 80 % of the heap and the memory this driver holds, as VMA's vmaGetHeapBudgets does.
     ColorSpace windowColorSpace() const override { return colorSpace_; }
 
-    // The swapchain format of an HDR colour space, as Wicked's Vulkan backend pairs them.
+    // The swapchain format that goes with an HDR colour space.
     static VkSurfaceFormatKHR hdrFormat(ColorSpace space)
     {
         if (space == ColorSpace::HDR10)

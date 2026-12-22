@@ -1,9 +1,6 @@
 build/
 build-*/
 tmp/
-docs/notes/**/*.log
-docs/notes/**/*.ppm
+docs/_build/
 CLAUDE.md
 models/
-docs/notes/tutorials/*.png
-docs/notes/dx9ports/

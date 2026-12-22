@@ -1503,7 +1503,7 @@ public:
         return handleCast<TextureHandle>(textures_.insert(texture));
     }
 
-    // The memory the driver created, as Godot's GLES3 backend counts it: GL tells no budget.
+    // The memory the driver created, counted by the driver itself: GL tells no budget.
     MemoryUsage memoryUsage() const override
     {
         MemoryUsage usage;
