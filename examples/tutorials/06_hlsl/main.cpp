@@ -1,5 +1,4 @@
-// Tutorial 6: a textured quad with HLSL shaders, Direct3D 12 only:
-//   tutorial_06_hlsl d3d12
+// Tutorial 6: a textured quad with HLSL shaders, Direct3D 12 only.
 #include "Tutorial.h"
 
 #include "quad_hlsl.h"
@@ -9,7 +8,7 @@ using namespace prisma;
 int main(int argc, char** argv)
 {
     tutorial::App app;
-    if (!app.open(argc, argv, "tutorial_06_hlsl"))
+    if (!app.open(argc, argv, "tutorial_06_hlsl", "d3d12"))
     {
         app.close();
         return 1;
@@ -17,7 +16,7 @@ int main(int argc, char** argv)
     Driver* driver = app.driver;
     if (driver->type() != DriverType::D3D12)
     {
-        printf("HLSL shaders need the d3d12 backend: run with the argument d3d12\n");
+        printf("HLSL shaders need the d3d12 backend\n");
         app.close();
         return 1;
     }

@@ -1,8 +1,8 @@
 // What every tutorial needs and none of them is about: the window, the driver and saving a
 // picture. Each tutorial accepts
 //   [vulkan|gl|web|d3d12] [headless] [frames N] [save]
-// Tutorial 6 takes d3d12 only.
-// The backend is gl when not given. Escape or closing the window ends the program, "frames N"
+// Tutorial 6 takes no other.
+// The backend is gl when not given; tutorial 6 is d3d12. Escape or closing the window ends the program, "frames N"
 // stops after N frames and "save" writes the last one to <name>-<backend>.ppm. "headless"
 // opens no window: it draws N frames (1 by default) off screen and saves the last one.
 #pragma once
@@ -30,9 +30,10 @@ struct App
     std::uint32_t height = 480;
     int frame = -1;
 
-    bool open(int argc, char** argv, const char* programName)
+    bool open(int argc, char** argv, const char* programName, const char* defaultBackend = "gl")
     {
         name = programName;
+        backend = defaultBackend;
         for (int i = 1; i < argc; ++i)
         {
             if (strcmp(argv[i], "frames") == 0 && i + 1 < argc) frames = atoi(argv[++i]);

@@ -31,7 +31,8 @@ Every tutorial accepts the same arguments::
 
    tutorial_<name> [vulkan|gl|web|d3d12] [headless] [frames N] [save]
 
-The backend is ``gl`` when none is given. A ``d3d12`` window needs Windows.
+The backend is ``gl`` when none is given, and ``d3d12`` in tutorial 6, which takes
+no other. A ``d3d12`` window needs Windows.
 Escape or closing the window ends the program. ``frames N`` stops after ``N``
 frames and ``save`` writes the last one to ``<name>-<backend>.ppm``.
 

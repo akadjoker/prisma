@@ -97,6 +97,6 @@ The slot given to a bind call is the register number:
    driver->bindIndexBuffer(indexBuffer);
    driver->drawIndexed(6, 0);
 
-Run it::
+Run it (Direct3D 12 is its default backend)::
 
-   tutorial_06_hlsl d3d12
+   tutorial_06_hlsl
