@@ -19,8 +19,23 @@
 #include <cstdlib>
 #include <cstring>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 namespace tutorial
 {
+
+#ifdef _WIN32
+// A crash says so instead of ending without a word.
+inline LONG WINAPI reportCrash(EXCEPTION_POINTERS* exception)
+{
+    printf("crash: exception 0x%08lx at %p\n",
+            static_cast<unsigned long>(exception->ExceptionRecord->ExceptionCode),
+            exception->ExceptionRecord->ExceptionAddress);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
 
 struct App
 {
@@ -32,6 +47,11 @@ struct App
 
     bool open(int argc, char** argv, const char* programName, const char* defaultBackend = "gl")
     {
+        // Nothing is left in a buffer if the program ends badly.
+        setvbuf(stdout, nullptr, _IONBF, 0);
+#ifdef _WIN32
+        SetUnhandledExceptionFilter(reportCrash);
+#endif
         name = programName;
         backend = defaultBackend;
         for (int i = 1; i < argc; ++i)
@@ -66,6 +86,8 @@ struct App
         prisma::DriverError error = prisma::DriverError::None;
         driver = prisma::createDriver(desc, &error);
         if (!driver) printf("%s: %s\n", backend, prisma::driverErrorText(error));
+        else
+            printf("%s: driver created\n", backend);
         return driver != nullptr;
     }
 
@@ -77,9 +99,9 @@ struct App
             if (frames > 0 && frame + 1 >= frames) return false;
             if (window)
             {
-                if (window_should_close(window)) return false;
+                if (window_should_close(window)) return stopped("the window was closed");
                 window_begin_frame(window);
-                if (key_pressed(window, KEY_ESCAPE)) return false;
+                if (key_pressed(window, KEY_ESCAPE)) return stopped("Escape was pressed");
                 framebufferSize(window, &width, &height);
                 // A minimised window has no pixels to draw.
                 if (width == 0 || height == 0) continue;
@@ -138,6 +160,12 @@ private:
     headless::Context context;
     headless::Surface surface;
 #endif
+
+    bool stopped(const char* why) const
+    {
+        printf("%s: stopped after %d frames: %s\n", backend, frame + 1, why);
+        return false;
+    }
 
     bool openWindow(const prisma::DriverDesc& desc)
     {

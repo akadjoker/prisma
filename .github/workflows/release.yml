@@ -162,6 +162,18 @@ jobs:
           PRISMA_TEST_LOG: "1"
         run: ./test_hlsl.exe
 
+      - name: Tutorials in a window (reported, does not block the release)
+        continue-on-error: true
+        shell: cmd
+        working-directory: prisma-test-win64
+        run: |
+          for %%b in (d3d12 gl) do (
+              tutorial_01_triangle.exe %%b frames 30 save
+              call echo %%b exit %%errorlevel%%
+          )
+          tutorial_06_hlsl.exe d3d12 frames 30 save
+          echo tutorial 6 exit %errorlevel%
+
   publish:
     needs: [check, linux, windows-build, windows-test]
     if: needs.check.outputs.publish == 'true'
