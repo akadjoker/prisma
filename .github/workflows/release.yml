@@ -141,7 +141,7 @@ jobs:
           name: windows
       - name: Unpack
         shell: bash
-        run: unzip -q ./*-tutorials.zip
+        run: 7z x -bso0 ./*-tutorials.zip
       - name: Tests without a GPU
         shell: bash
         working-directory: prisma-test-win64
