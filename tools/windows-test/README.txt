@@ -11,4 +11,4 @@ A backend the machine does not have (no Vulkan driver, for example) ends its
 tutorials with a message and exit 1.
 
 dxcompiler.dll and dxil.dll are Microsoft's DirectX Shader Compiler; their
-licences are LICENSE.txt and LICENSE-LLVM.txt.
+licences are the LICENSE*.txt files.

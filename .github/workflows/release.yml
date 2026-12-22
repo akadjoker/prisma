@@ -1,0 +1,176 @@
+# Builds and publishes a release when the message of the pushed commit asks for it:
+#   [release v1.2.3]   on master: build, test and publish
+#   [dry-run v1.2.3]   on master or dev/**: the same without publishing
+# Only the last commit of a push is read. See docs/releasing.rst.
+name: release
+
+on:
+  push:
+    branches: [master, "dev/**"]
+
+permissions:
+  contents: read
+
+env:
+  VKD3D_PROTON_COMMIT: f5210c14b390d2d8000f5d234a3e4d97b3e6d415
+  DXC_VERSION: 1.10.2611.19
+  DXC_SHA256: df55c8830e00dbda9b43331bc9fded0c48f9429f5ca1a5349d8b5aac4bb22a9d
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.marker.outputs.version }}
+      publish: ${{ steps.marker.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: marker
+        # The message is data: it reaches the script only through the environment.
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          pattern='\[(release|dry-run) (v[0-9]+\.[0-9]+\.[0-9]+)\]'
+          if [[ ! "$MESSAGE" =~ $pattern ]]; then
+              echo "no release marker in the commit message"
+              exit 0
+          fi
+          kind=${BASH_REMATCH[1]}
+          version=${BASH_REMATCH[2]}
+          publish=false
+          if [[ "$kind" == release ]]; then
+              if [[ "$GITHUB_REF" != refs/heads/master ]]; then
+                  echo "::error::[release ...] only works on master; use [dry-run $version] here"
+                  exit 1
+              fi
+              if git ls-remote --exit-code --tags origin "refs/tags/$version" > /dev/null; then
+                  echo "::error::the tag $version already exists"
+                  exit 1
+              fi
+              publish=true
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
+  linux:
+    needs: check
+    if: needs.check.outputs.version != ''
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl-dev libegl-dev libx11-dev libxrandr-dev libvulkan-dev \
+              mesa-vulkan-drivers glslang-tools zip
+      - name: Build
+        run: |
+          cmake -S . -B build
+          cmake --build build -j"$(nproc)"
+      - name: Test (no GPU, and Vulkan in software)
+        run: ctest --test-dir build --output-on-failure -E '^gl_driver'
+      - name: Test OpenGL (reported, does not block the release yet)
+        continue-on-error: true
+        run: ctest --test-dir build --output-on-failure -R '^gl_driver'
+      - name: Package
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: tools/make-lib-package.sh build "prisma-$VERSION-linux-x64" dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*.zip
+          if-no-files-found: error
+
+  windows-build:
+    needs: check
+    if: needs.check.outputs.version != ''
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mingw-w64 wine64-tools libvulkan-dev glslang-tools zip unzip
+      - name: Direct3D headers for the cross build
+        run: |
+          git init -q vkd3d-proton
+          git -C vkd3d-proton fetch -q --depth 1 https://github.com/HansKristian-Work/vkd3d-proton "$VKD3D_PROTON_COMMIT"
+          git -C vkd3d-proton checkout -q FETCH_HEAD
+          mkdir headers
+          (cd vkd3d-proton && widl -h -o ../headers/vkd3d_dxcapi.h -I include include/vkd3d_dxcapi.idl)
+          cp vkd3d-proton/include/vkd3d_windows.h headers/
+      - name: DirectX Shader Compiler
+        run: |
+          curl -sfL -o dxc.nupkg "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.dxc/$DXC_VERSION/microsoft.direct3d.dxc.$DXC_VERSION.nupkg"
+          echo "$DXC_SHA256  dxc.nupkg" | sha256sum -c -
+          unzip -q dxc.nupkg -d dxc
+      - name: Build spirv-cross for this machine
+        run: |
+          cmake -S external/SPIRV-Cross -B build-host -DCMAKE_BUILD_TYPE=Release -DSPIRV_CROSS_ENABLE_TESTS=OFF
+          cmake --build build-host --target spirv-cross -j"$(nproc)"
+      - name: Cross build
+        run: |
+          cmake -S . -B build-windows -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/mingw-w64.cmake" \
+              -DPRISMA_D3D12=ON -DPRISMA_D3D12_HEADERS="$PWD/headers" \
+              -DPRISMA_SPIRV_CROSS="$PWD/build-host/spirv-cross"
+          cmake --build build-windows -j"$(nproc)"
+      - name: Package
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          tools/make-lib-package.sh build-windows "prisma-$VERSION-windows-x64-mingw" dist
+          DXC_WINDOWS="$PWD/dxc/build/native/bin/x64" DXC_LICENSES="$PWD/dxc" tools/make-windows-test-zip.sh
+          cp build-windows/prisma-test-win64.zip "dist/prisma-$VERSION-windows-x64-tutorials.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*.zip
+          if-no-files-found: error
+
+  # The runner has no GPU. Whether Direct3D 12 runs there is reported, not required.
+  windows-test:
+    needs: [check, windows-build]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+      - name: Unpack
+        shell: bash
+        run: unzip -q ./*-tutorials.zip
+      - name: Tests without a GPU
+        shell: bash
+        working-directory: prisma-test-win64
+        run: |
+          ./test_free_ranges.exe
+          ./test_null_driver.exe
+      - name: Direct3D 12 HLSL test (reported, does not block the release)
+        continue-on-error: true
+        shell: bash
+        working-directory: prisma-test-win64
+        env:
+          PRISMA_TEST_LOG: "1"
+        run: ./test_hlsl.exe
+
+  publish:
+    needs: [check, linux, windows-build, windows-test]
+    if: needs.check.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          gh release create "$VERSION" dist/*.zip --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" --title "prisma $VERSION" --generate-notes
