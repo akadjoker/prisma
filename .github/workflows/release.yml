@@ -1,7 +1,7 @@
 # Builds and publishes a release when the message of the pushed commit asks for it:
 #   [release v1.2.3]   on master: build, test and publish
 #   [dry-run v1.2.3]   on master or dev/**: the same without publishing
-# Only the last commit of a push is read. See docs/releasing.rst.
+# The marker ends the first line of the last commit of a push. See docs/releasing.rst.
 name: release
 
 on:
@@ -29,9 +29,12 @@ jobs:
         env:
           MESSAGE: ${{ github.event.head_commit.message }}
         run: |
-          pattern='\[(release|dry-run) (v[0-9]+\.[0-9]+\.[0-9]+)\]'
-          if [[ ! "$MESSAGE" =~ $pattern ]]; then
-              echo "no release marker in the commit message"
+          # Only a marker that ends the first line counts, so that a mention of it in a
+          # message or in the title of a revert does nothing.
+          subject=${MESSAGE%%$'\n'*}
+          pattern='\[(release|dry-run) (v[0-9]+\.[0-9]+\.[0-9]+)\]$'
+          if [[ ! "$subject" =~ $pattern ]]; then
+              echo "no release marker at the end of the commit subject"
               exit 0
           fi
           kind=${BASH_REMATCH[1]}
@@ -42,8 +45,11 @@ jobs:
                   echo "::error::[release ...] only works on master; use [dry-run $version] here"
                   exit 1
               fi
-              if git ls-remote --exit-code --tags origin "refs/tags/$version" > /dev/null; then
-                  echo "::error::the tag $version already exists"
+              # 2 means there is no such tag; anything else but 0 is a failure to ask.
+              status=0
+              git ls-remote --exit-code --tags origin "refs/tags/$version" > /dev/null || status=$?
+              if [[ $status != 2 ]]; then
+                  echo "::error::the tag $version already exists, or the tags cannot be read"
                   exit 1
               fi
               publish=true

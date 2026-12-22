@@ -15,6 +15,8 @@ cp "$build"/tests/test_free_ranges.exe "$build"/tests/test_null_driver.exe \
    "$build"/tests/test_hlsl.exe "$build"/examples/tutorials/tutorial_*.exe "$stage/"
 cp "$dxc/dxcompiler.dll" "$dxc/dxil.dll" "$stage/"
 cp "$licenses"/LICENSE*.txt "$stage/"
+cp "$root/LICENSE" "$stage/LICENSE-prisma.txt"
+cp "$root/external/SPIRV-Cross/LICENSE" "$stage/LICENSE-SPIRV-Cross.txt"
 for file in run.bat README.txt; do
     sed 's/$/\r/' "$root/tools/windows-test/$file" > "$stage/$file"
 done

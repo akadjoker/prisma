@@ -17,6 +17,7 @@ if grep -q '^PRISMA_D3D12:BOOL=ON' "$build/CMakeCache.txt"; then
     for part in hlsl glsl core; do
         cp "$build/spirv-cross/libspirv-cross-$part.a" "$package/lib/"
     done
+    cp "$root/external/SPIRV-Cross/LICENSE" "$package/LICENSE-SPIRV-Cross.txt"
 fi
 # The import library that the Windows cross build makes for vulkan-1.dll, named so that
 # a static link finds it too.

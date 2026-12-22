@@ -1,8 +1,8 @@
 Releases
 ========
 
-``.github/workflows/release.yml`` builds a release when the message of a pushed
-commit contains a marker:
+``.github/workflows/release.yml`` builds a release when the first line of the
+last pushed commit message ends with a marker:
 
 ======================  ====================  =========================================
 Marker                  Branch                Result
@@ -12,8 +12,8 @@ Marker                  Branch                Result
                                               artifacts of the run
 ======================  ====================  =========================================
 
-Only the last commit of a push is read. A version whose tag already exists is
-refused.
+A marker anywhere else in a message does nothing. A version whose tag already
+exists is refused.
 
 .. code-block:: sh
 
@@ -24,7 +24,8 @@ Files of a release
 ------------------
 
 ``prisma-<version>-linux-x64.zip``
-   Headers and static library, OpenGL and Vulkan, built with GCC.
+   Headers and static library, OpenGL and Vulkan, built with GCC. Link it with
+   ``prisma``, ``vulkan`` and ``dl``.
 
 ``prisma-<version>-windows-x64-mingw.zip``
    Headers and static libraries with OpenGL, Vulkan and Direct3D 12, for MinGW-w64.
