@@ -25,6 +25,8 @@ be ``float``, ``int``, ``uint`` or ``bool`` scalars.
 Some shaders are Vulkan only, and get no GLSL: task and mesh shaders, and shaders
 that use buffer references, the bindless set or acceleration structures.
 
+With Direct3D 12 a shader can also be given as HLSL or DXIL: see :doc:`hlsl`.
+
 Compiling with CMake
 ~~~~~~~~~~~~~~~~~~~~
 

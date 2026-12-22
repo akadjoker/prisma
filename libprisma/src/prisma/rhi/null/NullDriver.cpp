@@ -22,7 +22,7 @@ public:
 
     ShaderHandle createShader(const ShaderDesc& desc) override
     {
-        if (!desc.source) return ShaderHandle();
+        if (!desc.source && !desc.hlsl && !desc.dxil) return ShaderHandle();
         return handleCast<ShaderHandle>(shaders_.insert(0));
     }
 

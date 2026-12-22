@@ -236,6 +236,8 @@ struct D3D12Shader
     ct::Vector<D3D12ShaderVariant> variants;
     ShaderReflection reflection;
     ct::Vector<std::uint32_t> spirv;
+    // Given as HLSL or DXIL: code is used as it is, without the variants made from SPIR-V.
+    bool native = false;
 };
 
 struct D3D12Pipeline
@@ -254,6 +256,7 @@ struct D3D12Pipeline
     std::uint32_t imageCount = 0;
     bool compute = false;
     bool vertexBase = false;
+    bool native = false;
     TargetFormats targets;
 };
 
@@ -474,6 +477,11 @@ struct RecordingState
     bool passActive_ = false;
     bool passSkipped_ = false;
     bool passOffscreen_ = false;
+    // The pipeline last bound in the pass has HLSL or DXIL shaders, so viewport and scissor are
+    // not mirrored.
+    bool passNative_ = false;
+    Viewport viewport_;
+    Rect scissor_;
     std::uint32_t passWidth_ = 0;
     std::uint32_t passHeight_ = 0;
     TargetFormats passFormats_;
@@ -804,6 +812,19 @@ public:
         }
         D3D12Shader shader;
         shader.stage = desc.stage;
+        if (desc.hlsl || desc.dxil)
+        {
+            ct::String failure;
+            if (!compiler_.compileNative(desc, &shader.reflection, &shader.code, &failure))
+            {
+                ct::String message = "d3d12: createShader failed: ";
+                message += failure;
+                log(message.c_str());
+                return ShaderHandle();
+            }
+            shader.native = true;
+            return handleCast<ShaderHandle>(shaders_.insert(shader));
+        }
         ct::String hlsl;
         ct::String error;
         HlslOptions options;
@@ -904,7 +925,19 @@ public:
             elements[i].InstanceDataStepRate = instance ? 1 : 0;
         }
 
-        const bool flip = !desc.targets.window;
+        const D3D12Shader* all[5] = { vertex, control, evaluation, geometry, fragment };
+        for (int i = 1; i < 5; ++i)
+            if (all[i] && all[i]->native != vertex->native)
+            {
+                log("d3d12: createPipeline: HLSL or DXIL shaders cannot be mixed with SPIR-V ones");
+                return PipelineHandle();
+            }
+        if (vertex->native && desc.specializationConstantCount > 0)
+        {
+            log("d3d12: createPipeline: HLSL and DXIL shaders have no specialization constants");
+            return PipelineHandle();
+        }
+        const bool flip = !desc.targets.window && !vertex->native;
         D3D12Shader* vertexShader = shaders_.get(handleCast<ShaderSlot>(desc.vertexShader));
         D3D12Shader* geometryShader = shaders_.get(handleCast<ShaderSlot>(desc.geometryShader));
         D3D12Shader* tessControlShader =
@@ -1053,6 +1086,7 @@ public:
         for (std::uint32_t slot = 0; slot < PipelineDesc::kMaxStorageBuffers; ++slot)
             if (storageMask & (1u << slot)) pipeline.storageSlots[pipeline.storageCount++] = slot;
         pipeline.storageReadOnly = storageMask & ~storageWritten;
+        pipeline.native = vertex->native;
         pipeline.topology = toD3D(desc.topology, desc.patchControlPoints);
         pipeline.vertexBufferCount = desc.vertexBufferCount;
         for (std::uint32_t i = 0; i < desc.vertexBufferCount; ++i)
@@ -1121,6 +1155,12 @@ public:
         D3D12_COMPUTE_PIPELINE_STATE_DESC state = {};
         state.pRootSignature = rootSignature_.get();
         ct::Vector<unsigned char> variant;
+        if (shader->native && desc.specializationConstantCount > 0)
+        {
+            log("d3d12: createComputePipeline: HLSL and DXIL shaders have no specialization "
+                "constants");
+            return PipelineHandle();
+        }
         if (!stageCode(shader, false, desc.specializationConstants,
                     desc.specializationConstantCount, &variant, &state.CS))
             return PipelineHandle();
@@ -2020,6 +2060,7 @@ public:
             r().passFormats_ = TargetFormats();
         }
         r().passActive_ = true;
+        r().passNative_ = false;
         r().pipeline_ = PipelineHandle();
         r().boundPipeline_ = PipelineHandle();
         r().vertexDirty_ = true;
@@ -2044,9 +2085,10 @@ public:
     void setViewport(const Viewport& viewport) override
     {
         if (!r().passActive_ || r().passSkipped_) return;
+        r().viewport_ = viewport;
         D3D12_VIEWPORT converted;
         converted.TopLeftX = viewport.x;
-        converted.TopLeftY = r().passOffscreen_ ? static_cast<float>(r().passHeight_) -
+        converted.TopLeftY = mirrored() ? static_cast<float>(r().passHeight_) -
                                                           (viewport.y + viewport.height)
                                                 : viewport.y;
         converted.Width = viewport.width;
@@ -2059,6 +2101,7 @@ public:
     void setScissor(const Rect& rect) override
     {
         if (!r().passActive_ || r().passSkipped_) return;
+        r().scissor_ = rect;
         std::int64_t left = rect.x < 0 ? 0 : rect.x;
         std::int64_t top = rect.y < 0 ? 0 : rect.y;
         std::int64_t right = static_cast<std::int64_t>(rect.x) + rect.width;
@@ -2069,9 +2112,9 @@ public:
         if (bottom < top) bottom = top;
         D3D12_RECT converted;
         converted.left = static_cast<LONG>(left);
-        converted.top = static_cast<LONG>(r().passOffscreen_ ? r().passHeight_ - bottom : top);
+        converted.top = static_cast<LONG>(mirrored() ? r().passHeight_ - bottom : top);
         converted.right = static_cast<LONG>(right);
-        converted.bottom = static_cast<LONG>(r().passOffscreen_ ? r().passHeight_ - top : bottom);
+        converted.bottom = static_cast<LONG>(mirrored() ? r().passHeight_ - top : bottom);
         commands()->RSSetScissorRects(1, &converted);
     }
 
@@ -2089,7 +2132,19 @@ public:
     {
         r().pipeline_ = handle;
         r().vertexDirty_ = true;
+        const D3D12Pipeline* pipeline = pipelines_.get(handleCast<PipelineSlot>(handle));
+        if (r().passActive_ && !r().passSkipped_ && pipeline && !pipeline->compute &&
+                pipeline->native != r().passNative_)
+        {
+            r().passNative_ = pipeline->native;
+            const Viewport viewport = r().viewport_;
+            const Rect scissor = r().scissor_;
+            setViewport(viewport);
+            setScissor(scissor);
+        }
     }
+
+    bool mirrored() { return r().passOffscreen_ && !r().passNative_; }
 
     void bindVertexBuffer(std::uint32_t slot, BufferHandle handle, std::uint32_t offset) override
     {
@@ -4219,6 +4274,11 @@ private:
             const ct::Vector<std::uint32_t>* readInputs = nullptr,
             const D3D12Shader* partner = nullptr, std::uint32_t patchControlPoints = 0)
     {
+        if (shader->native)
+        {
+            *out = bytecode(shader);
+            return true;
+        }
         bool used = false;
         for (std::uint32_t c = 0; c < count && !used; ++c)
             for (std::size_t i = 0; i < shader->reflection.constantIds.size() && !used; ++i)
@@ -4446,6 +4506,8 @@ private:
                                    options14.AdvancedTextureOpsSupported);
         shaderModel68_ = shaderModel.HighestShaderModel >= static_cast<D3D_SHADER_MODEL>(0x68);
         compiler_.setShaderModel68(shaderModel68_);
+        const std::uint32_t highest = static_cast<std::uint32_t>(shaderModel.HighestShaderModel);
+        compiler_.setHighestShaderModel((highest >> 4) * 10 + (highest & 0xF));
 
         if (!createRootSignature() || !createCommandSignatures()) return false;
 

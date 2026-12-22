@@ -36,9 +36,11 @@ Header            Contents
    :caption: Contents
 
    getting-started
+   tutorials/index
    driver
    resources
    pipelines
+   hlsl
    rendering
    readback
    backends

@@ -1523,6 +1523,11 @@ public:
 
     ShaderHandle createShader(const ShaderDesc& desc) override
     {
+        if (!desc.spirv && (desc.hlsl || desc.dxil))
+        {
+            log("createShader: HLSL and DXIL shaders need the Direct3D 12 backend");
+            return ShaderHandle();
+        }
         if (!desc.spirv || desc.spirvSize == 0 || desc.spirvSize % 4 != 0)
         {
             log("createShader: the Vulkan backend needs SPIR-V in ShaderDesc::spirv");

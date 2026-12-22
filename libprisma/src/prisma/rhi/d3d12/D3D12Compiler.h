@@ -25,8 +25,14 @@ public:
     void setBlobCache(const BlobCache& blobs) { blobs_ = blobs; }
     void setShaderModel67(bool supported) { model67_ = supported; }
     void setShaderModel68(bool supported) { model68_ = supported; }
-    bool compileHlsl(const char* source, std::size_t size, const wchar_t* profile, bool hlsl2021,
+    // The highest shader model of the device, as 60 to 68: the one an application's HLSL gets.
+    void setHighestShaderModel(std::uint32_t model) { highestModel_ = model; }
+    // The DXIL of a shader given as HLSL or DXIL (ShaderDesc::hlsl, dxil) and what it binds,
+    // refused when it declares something outside the driver's root signature.
+    bool compileNative(const ShaderDesc& desc, ShaderReflection* reflection,
             ct::Vector<unsigned char>* dxil, ct::String* error);
+    bool compileHlsl(const char* source, std::size_t size, const wchar_t* profile, bool hlsl2021,
+            ct::Vector<unsigned char>* dxil, ct::String* error, const char* entryPoint = "main");
 
 private:
     struct CacheKey
@@ -47,20 +53,24 @@ private:
         std::uint64_t hash = 0;
     };
 
-    CacheKey makeKey(const char* source, std::size_t size, const wchar_t* profile,
-            bool hlsl2021) const;
+    CacheKey makeKey(const char* source, std::size_t size, const wchar_t* profile, bool hlsl2021,
+            const char* entryPoint) const;
+    bool reflect(ShaderStage stage, const ct::Vector<unsigned char>& dxil,
+            ShaderReflection* reflection, ct::String* error);
     void readVersion();
     bool compatibleHeader(const CacheHeader& header) const;
     bool loadCached(const CacheKey& key, ct::Vector<unsigned char>* dxil);
     void storeCached(const CacheKey& key, const ct::Vector<unsigned char>& dxil);
     bool compileUncached(const char* source, std::size_t size, const wchar_t* profile,
-            bool hlsl2021, ct::Vector<unsigned char>* dxil, ct::String* error);
+            bool hlsl2021, const char* entryPoint, ct::Vector<unsigned char>* dxil,
+            ct::String* error);
 
     void* module_ = nullptr;
     void* utils_ = nullptr;
     void* compiler_ = nullptr;
     bool model67_ = false;
     bool model68_ = false;
+    std::uint32_t highestModel_ = 60;
     bool versionKnown_ = false;
     std::uint32_t dxcMajor_ = 0;
     std::uint32_t dxcMinor_ = 0;

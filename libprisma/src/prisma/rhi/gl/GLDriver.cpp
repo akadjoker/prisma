@@ -1294,6 +1294,11 @@ public:
                 log("createShader: the shader reads the bindless set, which needs Caps::bindless");
                 return ShaderHandle();
             }
+        if (!desc.source && (desc.hlsl || desc.dxil))
+        {
+            log("createShader: HLSL and DXIL shaders need the Direct3D 12 backend");
+            return ShaderHandle();
+        }
         if (!desc.source)
         {
             log("createShader: no source for this OpenGL version");

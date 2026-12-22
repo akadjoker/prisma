@@ -422,6 +422,15 @@ struct ShaderDesc
     const ShaderBinding* bindings = nullptr;
     std::uint32_t bindingCount = 0;
     const char* debugName = nullptr;
+    // Direct3D 12 only, used instead of spirv: HLSL text compiled when the shader is created, or
+    // DXIL compiled before (which takes precedence). The driver reads the resources from the
+    // compiled shader, so bindings is not needed. Such shaders keep Direct3D's own conventions,
+    // also when they draw to textures. See docs/hlsl.rst for the registers to declare.
+    const char* hlsl = nullptr;
+    // The function of hlsl that is compiled; null means "main".
+    const char* entryPoint = nullptr;
+    const void* dxil = nullptr;
+    std::uint32_t dxilSize = 0;
 };
 
 enum class VertexFormat : std::uint8_t

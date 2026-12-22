@@ -27,9 +27,11 @@ Documentation
 -------------
 
 * `Getting started <docs/getting-started.rst>`_: requirements, build options, first triangle.
+* `Tutorials <docs/tutorials/index.rst>`_: triangle, quad, texture, animation, cube, HLSL.
 * `Driver and platform <docs/driver.rst>`_: creating a driver, windows, errors.
 * `Resources <docs/resources.rst>`_: buffers, textures, samplers.
 * `Pipelines and shaders <docs/pipelines.rst>`_: shader sources, bindings, pipeline state.
+* `HLSL and DXIL <docs/hlsl.rst>`_: Direct3D 12 shaders without SPIR-V.
 * `Rendering <docs/rendering.rst>`_: frames, passes, draws, compute, command lists.
 * `Queries and readback <docs/readback.rst>`_
 * `Backends <docs/backends.rst>`_: what each backend offers.

@@ -1,6 +1,7 @@
 #include "D3D12Compiler.h"
 #include "D3D12Common.h"
 #include "D3D12Hlsl.h"
+#include "D3D12Reflection.h"
 
 #include <vkd3d_dxcapi.h>
 
@@ -97,18 +98,177 @@ const wchar_t* targetProfile(ShaderStage stage, std::uint32_t model)
     return L"vs_6_0";
 }
 
+const GUID kIidShaderReflection = { 0x5a58797d, 0xa72c, 0x478d,
+    { 0x8b, 0xa2, 0xef, 0xc6, 0xb0, 0xef, 0xe8, 0x8e } };
+
+// The shader type in the upper half of D3D12_SHADER_DESC::Version.
+UINT programType(ShaderStage stage)
+{
+    switch (stage)
+    {
+        case ShaderStage::Fragment:
+            return 0;
+        case ShaderStage::Vertex:
+            return 1;
+        case ShaderStage::Geometry:
+            return 2;
+        case ShaderStage::TessControl:
+            return 3;
+        case ShaderStage::TessEval:
+            return 4;
+        case ShaderStage::Compute:
+            return 5;
+        case ShaderStage::Task:
+            return 14;
+        case ShaderStage::Mesh:
+            return 13;
+    }
+    return 0;
+}
+
+// The bits of the registers of one binding in mask, when all of them are below limit.
+bool markRegisters(const ShaderResource& bound, UINT space, std::uint32_t limit,
+        std::uint32_t* mask)
+{
+    if (bound.space != space || bound.bindCount == 0 || bound.bindCount > limit ||
+            bound.bindPoint > limit - bound.bindCount)
+        return false;
+    if (mask)
+        for (UINT i = 0; i < bound.bindCount; ++i) *mask |= 1u << (bound.bindPoint + i);
+    return true;
+}
+
+// Null when the driver's root signature holds the binding, else what it should have been.
+const char* placeResource(const ShaderResource& bound, ShaderReflection* reflection)
+{
+    switch (bound.type)
+    {
+        case kInputCbuffer:
+            if (bound.space == kPushSpace)
+                return bound.bindPoint == 0 && bound.bindCount == 1
+                               ? nullptr
+                               : "space15 holds only the push constants, in b0";
+            return markRegisters(bound, 0, ComputePipelineDesc::kMaxUniformBlocks, nullptr)
+                           ? nullptr
+                           : "a constant buffer goes in b0 to b11 of space0";
+        case kInputTexture:
+            if (bound.dimension == kDimensionBuffer) return "typed buffers are not supported";
+            return markRegisters(bound, 1, ComputePipelineDesc::kMaxTextures, &reflection->textures)
+                           ? nullptr
+                           : "a texture goes in t0 to t31 of space1";
+        case kInputSampler:
+            return markRegisters(bound, 1, ComputePipelineDesc::kMaxTextures, nullptr)
+                           ? nullptr
+                           : "a sampler goes in s0 to s31 of space1";
+        case kInputUavByteAddress:
+            if (!markRegisters(bound, 2, PipelineDesc::kMaxStorageBuffers,
+                        &reflection->storageBuffers))
+                return "a RWByteAddressBuffer goes in u0 to u10 of space2";
+            reflection->storageWritten = reflection->storageBuffers;
+            return nullptr;
+        case kInputUavTyped:
+            if (bound.dimension == kDimensionBuffer) return "typed buffers are not supported";
+            return markRegisters(bound, 3, ComputePipelineDesc::kMaxStorageTextures,
+                           &reflection->storageImages)
+                           ? nullptr
+                           : "a storage texture goes in u0 to u7 of space3";
+        default:
+            return "only cbuffer, textures, samplers, RWByteAddressBuffer (also for buffers that "
+                   "are only read) and RWTexture are supported";
+    }
+}
+
 } // namespace
 
+bool ShaderCompiler::reflect(ShaderStage stage, const ct::Vector<unsigned char>& dxil,
+        ShaderReflection* reflection, ct::String* error)
+{
+    DxcBuffer buffer;
+    buffer.Ptr = dxil.data();
+    buffer.Size = dxil.size();
+    buffer.Encoding = 0;
+    IShaderReflectionQuery* query = nullptr;
+    if (FAILED(static_cast<IDxcUtils*>(utils_)->CreateReflection(&buffer, kIidShaderReflection,
+                reinterpret_cast<void**>(&query))) ||
+            !query)
+    {
+        *error = "the DXIL cannot be read; it must be a DXIL container with its reflection data";
+        return false;
+    }
+    ShaderSummary summary = {};
+    if (FAILED(query->GetDesc(&summary)))
+    {
+        *error = "the DXIL cannot be read";
+        query->Release();
+        return false;
+    }
+    if (summary.version >> 16 != programType(stage))
+    {
+        *error = "the shader is not of the stage given in ShaderDesc::stage";
+        query->Release();
+        return false;
+    }
+    *reflection = ShaderReflection();
+    for (UINT i = 0; i < summary.boundResources; ++i)
+    {
+        ShaderResource bound = {};
+        if (FAILED(query->GetResourceBindingDesc(i, &bound)))
+        {
+            *error = "a resource of the shader cannot be read";
+            query->Release();
+            return false;
+        }
+        const char* wrong = placeResource(bound, reflection);
+        if (wrong)
+        {
+            *error = "resource ";
+            *error += bound.name ? bound.name : "?";
+            *error += ": ";
+            *error += wrong;
+            query->Release();
+            return false;
+        }
+    }
+    query->Release();
+    return true;
+}
+
+bool ShaderCompiler::compileNative(const ShaderDesc& desc, ShaderReflection* reflection,
+        ct::Vector<unsigned char>* dxil, ct::String* error)
+{
+    if (!compiler_)
+    {
+        *error = "the shader compiler is not loaded";
+        return false;
+    }
+    if (desc.dxil)
+    {
+        if (desc.dxilSize == 0)
+        {
+            *error = "ShaderDesc::dxilSize is zero";
+            return false;
+        }
+        dxil->resize(desc.dxilSize);
+        memcpy(dxil->data(), desc.dxil, desc.dxilSize);
+    }
+    else if (!compileHlsl(desc.hlsl, strlen(desc.hlsl), targetProfile(desc.stage, highestModel_),
+                     true, dxil, error, desc.entryPoint ? desc.entryPoint : "main"))
+        return false;
+    return reflect(desc.stage, *dxil, reflection, error);
+}
+
 ShaderCompiler::CacheKey ShaderCompiler::makeKey(const char* source, std::size_t size,
-        const wchar_t* profile, bool hlsl2021) const
+        const wchar_t* profile, bool hlsl2021, const char* entryPoint) const
 {
     char flags[128] = {};
     snprintf(flags, sizeof(flags), "%ls|%d|prisma.d3d12.dxil.1|dxc %u.%u.%u.%016llx", profile,
             hlsl2021 ? 1 : 0, dxcMajor_, dxcMinor_, dxcCommits_,
             static_cast<unsigned long long>(dxcCommit_));
     CacheKey key;
-    key.hashA = hashBytes(flags, strlen(flags), hashBytes(source, size, kSeedA));
-    key.hashB = hashBytes(flags, strlen(flags), hashBytes(source, size, kSeedB));
+    key.hashA = hashBytes(entryPoint, strlen(entryPoint) + 1,
+            hashBytes(flags, strlen(flags), hashBytes(source, size, kSeedA)));
+    key.hashB = hashBytes(entryPoint, strlen(entryPoint) + 1,
+            hashBytes(flags, strlen(flags), hashBytes(source, size, kSeedB)));
     return key;
 }
 
@@ -242,7 +402,7 @@ bool ShaderCompiler::compile(const ShaderDesc& desc, const HlslOptions& options,
 }
 
 bool ShaderCompiler::compileHlsl(const char* source, std::size_t size, const wchar_t* profile,
-        bool hlsl2021, ct::Vector<unsigned char>* dxil, ct::String* error)
+        bool hlsl2021, ct::Vector<unsigned char>* dxil, ct::String* error, const char* entryPoint)
 {
     if (!compiler_)
     {
@@ -253,10 +413,10 @@ bool ShaderCompiler::compileHlsl(const char* source, std::size_t size, const wch
     const bool cached = versionKnown_ && (blobs_.retrieve || blobs_.insert);
     if (cached)
     {
-        key = makeKey(source, size, profile, hlsl2021);
+        key = makeKey(source, size, profile, hlsl2021, entryPoint);
         if (loadCached(key, dxil)) return true;
     }
-    if (!compileUncached(source, size, profile, hlsl2021, dxil, error)) return false;
+    if (!compileUncached(source, size, profile, hlsl2021, entryPoint, dxil, error)) return false;
     if (cached) storeCached(key, *dxil);
     return true;
 }
@@ -301,9 +461,18 @@ void ShaderCompiler::storeCached(const CacheKey& key, const ct::Vector<unsigned 
 }
 
 bool ShaderCompiler::compileUncached(const char* source, std::size_t size, const wchar_t* profile,
-        bool hlsl2021, ct::Vector<unsigned char>* dxil, ct::String* error)
+        bool hlsl2021, const char* entryPoint, ct::Vector<unsigned char>* dxil, ct::String* error)
 {
-    const wchar_t* arguments[] = { L"-E", L"main", L"-T", profile, L"-HV", L"2021" };
+    wchar_t entry[256] = {};
+    std::size_t length = 0;
+    for (; entryPoint[length] && length < 255; ++length)
+        entry[length] = static_cast<unsigned char>(entryPoint[length]);
+    if (length == 0 || entryPoint[length])
+    {
+        *error = "the entry point name is empty or too long";
+        return false;
+    }
+    const wchar_t* arguments[] = { L"-E", entry, L"-T", profile, L"-HV", L"2021" };
     DxcBuffer buffer;
     buffer.Ptr = source;
     buffer.Size = size;

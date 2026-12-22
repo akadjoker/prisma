@@ -30,3 +30,5 @@ if(PRISMA_EGL AND NOT WIN32)
     target_link_libraries(example_bench PRIVATE Vulkan::Vulkan)
   endif()
 endif()
+
+add_subdirectory(tutorials)

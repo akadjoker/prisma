@@ -1,0 +1,4 @@
+#pragma once
+
+// Made by CMake from quad.hlsl.
+static const char quad_hlsl[] = R"prisma(@QUAD_HLSL@)prisma";
