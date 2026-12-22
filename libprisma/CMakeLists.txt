@@ -28,6 +28,9 @@ if(PRISMA_OPENGL)
   if(PRISMA_GLES)
     target_compile_definitions(prisma PUBLIC PRISMA_GLES)
     target_link_libraries(prisma PRIVATE EGL)
+  elseif(WIN32)
+    # The loader asks wglGetProcAddress for what the window library does not give.
+    target_link_libraries(prisma PRIVATE opengl32)
   endif()
   if(NOT MSVC)
     set_source_files_properties(

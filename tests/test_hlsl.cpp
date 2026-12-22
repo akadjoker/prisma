@@ -1,7 +1,6 @@
 // HLSL and DXIL shaders on the Direct3D 12 backend, checked by reading pixels and buffers back.
 // It draws off screen: test_hlsl
 #include "Check.h"
-#include "Headless.h"
 #include "no_buffer.vert.h"
 #include "prisma/rhi/Driver.h"
 #include "prisma/rhi/ShaderBlob.h"
@@ -679,16 +678,19 @@ void testCacheKeys(const D3D12Platform& platform)
     destroyDriver(driver);
 }
 
+void windowSize(void*, std::uint32_t* width, std::uint32_t* height)
+{
+    *width = kWidth;
+    *height = kHeight;
+}
+
 } // namespace
 
 int main()
 {
-    headless::Surface surface;
-    surface.width = kWidth;
-    surface.height = kHeight;
+    // No window: the driver draws to textures of this size in its place.
     D3D12Platform platform;
-    platform.user = &surface;
-    platform.framebufferSize = headless::framebufferSize;
+    platform.framebufferSize = windowSize;
     DriverDesc desc;
     desc.type = DriverType::D3D12;
     desc.d3d12 = &platform;
