@@ -42,8 +42,8 @@ jobs:
           publish=false
           if [[ "$kind" == release ]]; then
               if [[ "$GITHUB_REF" != refs/heads/master ]]; then
-                  echo "::error::[release ...] only works on master; use [dry-run $version] here"
-                  exit 1
+                  echo "::notice::[release ...] only publishes from master; nothing to do here"
+                  exit 0
               fi
               # 2 means there is no such tag; anything else but 0 is a failure to ask.
               status=0

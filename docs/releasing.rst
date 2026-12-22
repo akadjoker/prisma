@@ -12,7 +12,8 @@ Marker                  Branch                Result
                                               artifacts of the run
 ======================  ====================  =========================================
 
-A marker anywhere else in a message does nothing. A version whose tag already
+A marker anywhere else in a message does nothing, and neither does
+``[release ...]`` on a ``dev/`` branch. A version whose tag already
 exists is refused.
 
 .. code-block:: sh
