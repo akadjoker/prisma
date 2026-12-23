@@ -7,6 +7,8 @@ Next
 * The Vulkan loader is opened at run time and no longer linked. On a machine without
   Vulkan a program starts and can use another backend; ``createDriver`` with
   ``DriverType::Vulkan`` returns null with ``DriverError::LoaderFailed``.
+* A ``sampler2DShadow`` that one stage only declares no longer breaks the link of an
+  OpenGL pipeline: samplers a stage never reads are left out of its GLSL.
 
 v0.1.0
 ------

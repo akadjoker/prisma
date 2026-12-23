@@ -47,6 +47,7 @@
 #include "red.frag.h"
 #include "scaled.frag.h"
 #include "shadow.frag.h"
+#include "shadow.vert.h"
 #include "spec.comp.h"
 #include "spec.frag.h"
 #include "spec.vert.h"
@@ -5208,7 +5209,10 @@ int main(int argc, char** argv)
 
         const ShaderHandle shadowFragment = makeShader(driver, shadow_frag);
         texturedPipelineDesc.fragmentShader = shadowFragment;
-        const PipelineHandle shadowPipeline = driver->createPipeline(texturedPipelineDesc);
+        PipelineDesc shadowPipelineDesc = texturedPipelineDesc;
+        const ShaderHandle shadowVertex = makeShader(driver, shadow_vert);
+        shadowPipelineDesc.vertexShader = shadowVertex;
+        const PipelineHandle shadowPipeline = driver->createPipeline(shadowPipelineDesc);
         CHECK(shadowPipeline.valid());
 
         RenderPassDesc shadowPass;
@@ -7866,6 +7870,7 @@ int main(int argc, char** argv)
         driver->destroy(wire);
         driver->destroy(shadowPipeline);
         driver->destroy(shadowFragment);
+        driver->destroy(shadowVertex);
         driver->destroy(comparison);
         driver->destroy(shadowMap);
         driver->destroy(biased);
