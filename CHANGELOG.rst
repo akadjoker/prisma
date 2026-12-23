@@ -1,6 +1,13 @@
 Changelog
 =========
 
+Next
+----
+
+* The Vulkan loader is opened at run time and no longer linked. On a machine without
+  Vulkan a program starts and can use another backend; ``createDriver`` with
+  ``DriverType::Vulkan`` returns null with ``DriverError::LoaderFailed``.
+
 v0.1.0
 ------
 

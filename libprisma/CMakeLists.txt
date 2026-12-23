@@ -41,11 +41,12 @@ if(PRISMA_OPENGL)
 endif()
 
 if(PRISMA_VULKAN)
-  if(NOT TARGET Vulkan::Vulkan)
+  if(NOT TARGET Vulkan::Headers)
     find_package(Vulkan REQUIRED)
   endif()
   target_compile_definitions(prisma PRIVATE PRISMA_HAS_VULKAN)
-  target_link_libraries(prisma PRIVATE Vulkan::Vulkan)
+  # Only the headers: the driver opens the loader when it is created (VulkanFunctions.cpp).
+  target_link_libraries(prisma PRIVATE Vulkan::Headers ${CMAKE_DL_LIBS})
 endif()
 
 if(PRISMA_D3D12)

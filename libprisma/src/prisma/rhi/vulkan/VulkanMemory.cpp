@@ -11,11 +11,13 @@ const VkDeviceSize kSmallestBlock = 4u * 1024u * 1024u;
 
 } // namespace
 
-void VulkanMemory::init(VkPhysicalDevice physicalDevice, VkDevice device, bool deviceAddress)
+void VulkanMemory::init(const VulkanFunctions& functions, VkPhysicalDevice physicalDevice,
+        VkDevice device, bool deviceAddress)
 {
+    functions_ = &functions;
     device_ = device;
     deviceAddress_ = deviceAddress;
-    vkGetPhysicalDeviceMemoryProperties(physicalDevice, &properties_);
+    functions_->vkGetPhysicalDeviceMemoryProperties(physicalDevice, &properties_);
 }
 
 void VulkanMemory::shutdown()
@@ -57,15 +59,16 @@ bool VulkanMemory::createBlock(VkDeviceSize size, std::uint32_t type, VulkanMemo
     flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
     flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
     if (deviceAddress_ && kind == VulkanMemoryKind::Buffer) info.pNext = &flags;
-    if (vkAllocateMemory(device_, &info, nullptr, &block->memory) != VK_SUCCESS) return false;
+    if (functions_->vkAllocateMemory(device_, &info, nullptr, &block->memory) != VK_SUCCESS)
+        return false;
     heapBytes_[properties_.memoryTypes[type].heapIndex].fetch_add(size);
 
     const bool visible = (properties_.memoryTypes[type].propertyFlags &
                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
-    if (visible &&
-            vkMapMemory(device_, block->memory, 0, VK_WHOLE_SIZE, 0, &block->mapped) != VK_SUCCESS)
+    if (visible && functions_->vkMapMemory(device_, block->memory, 0, VK_WHOLE_SIZE, 0,
+                           &block->mapped) != VK_SUCCESS)
     {
-        vkFreeMemory(device_, block->memory, nullptr);
+        functions_->vkFreeMemory(device_, block->memory, nullptr);
         heapBytes_[properties_.memoryTypes[type].heapIndex].fetch_sub(size);
         return false;
     }
@@ -74,8 +77,8 @@ bool VulkanMemory::createBlock(VkDeviceSize size, std::uint32_t type, VulkanMemo
 
 void VulkanMemory::releaseBlock(const Block& block) const
 {
-    if (block.mapped) vkUnmapMemory(device_, block.memory);
-    vkFreeMemory(device_, block.memory, nullptr);
+    if (block.mapped) functions_->vkUnmapMemory(device_, block.memory);
+    functions_->vkFreeMemory(device_, block.memory, nullptr);
     heapBytes_[properties_.memoryTypes[block.type].heapIndex].fetch_sub(block.size);
 }
 

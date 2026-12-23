@@ -1,10 +1,10 @@
 #pragma once
 
 #include "prisma/rhi/vulkan/FreeRanges.h"
+#include "prisma/rhi/vulkan/VulkanFunctions.h"
 
 #include <ct/thread.hpp>
 #include <ct/vector.hpp>
-#include <vulkan/vulkan.h>
 
 #include <cstdint>
 
@@ -32,7 +32,8 @@ enum class VulkanMemoryKind : std::uint8_t
 class VulkanMemory
 {
 public:
-    void init(VkPhysicalDevice physicalDevice, VkDevice device, bool deviceAddress = false);
+    void init(const VulkanFunctions& functions, VkPhysicalDevice physicalDevice, VkDevice device,
+            bool deviceAddress = false);
     void shutdown();
 
     bool allocate(const VkMemoryRequirements& requirements, VkMemoryPropertyFlags wanted,
@@ -76,6 +77,7 @@ private:
     void fill(const Block& block, std::uint64_t offset, VkDeviceSize size,
             VulkanAllocation* allocation) const;
 
+    const VulkanFunctions* functions_ = nullptr;
     VkDevice device_ = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties properties_ = {};
     mutable ct::Mutex mutex_;

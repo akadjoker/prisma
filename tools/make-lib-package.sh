@@ -19,11 +19,6 @@ if grep -q '^PRISMA_D3D12:BOOL=ON' "$build/CMakeCache.txt"; then
     done
     cp "$root/external/SPIRV-Cross/LICENSE" "$package/LICENSE-SPIRV-Cross.txt"
 fi
-# The import library that the Windows cross build makes for vulkan-1.dll, named so that
-# a static link finds it too.
-if [ -f "$build/vulkan-windows/libvulkan-1.dll.a" ]; then
-    cp "$build/vulkan-windows/libvulkan-1.dll.a" "$package/lib/libvulkan-1.a"
-fi
 cp "$root/LICENSE" "$root/README.rst" "$package/"
 (cd "$stage" && zip -r -q "$out/$name.zip" "$name")
 rm -rf "$stage"

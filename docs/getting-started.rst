@@ -6,7 +6,9 @@ Requirements
 
 * CMake 3.21 and a C++14 compiler.
 * The OpenGL development files, for the OpenGL backend.
-* The Vulkan SDK (headers and loader), for the Vulkan backend. It is built when found.
+* The Vulkan SDK, for the Vulkan backend. It is built when found. prisma uses its headers
+  only: the loader (``vulkan-1.dll``, ``libvulkan.so.1``) is opened when a Vulkan driver is
+  created.
 * For the tests and examples: ``glslangValidator`` and EGL. ``spirv-cross`` is
   taken from the system when installed and built from the submodule otherwise.
 

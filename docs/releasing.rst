@@ -26,12 +26,12 @@ Files of a release
 
 ``prisma-<version>-linux-x64.zip``
    Headers and static library, OpenGL and Vulkan, built with GCC. Link it with
-   ``prisma``, ``vulkan`` and ``dl``.
+   ``prisma`` and ``dl``.
 
 ``prisma-<version>-windows-x64-mingw.zip``
    Headers and static libraries with OpenGL, Vulkan and Direct3D 12, for MinGW-w64.
    Link them with ``prisma``, ``spirv-cross-hlsl``, ``spirv-cross-glsl``,
-   ``spirv-cross-core``, ``vulkan-1``, ``opengl32`` and ``ole32``.
+   ``spirv-cross-core``, ``opengl32`` and ``ole32``.
 
 ``prisma-<version>-windows-x64-tutorials.zip``
    The tutorials and tests with ``run.bat``.
