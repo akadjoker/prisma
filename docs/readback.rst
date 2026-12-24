@@ -4,10 +4,13 @@ Queries and readback
 Queries
 -------
 
-``createQuery`` with ``QueryType::Occlusion`` or ``Time``
-(``Caps::occlusionQueries``, ``timerQueries``), then ``beginQuery`` and
+``createQuery`` with ``QueryType::Occlusion``, ``Samples`` or ``Time``
+(``Caps::occlusionQueries``, ``sampleQueries``, ``timerQueries``), then ``beginQuery`` and
 ``endQuery``. ``queryResult(handle, &result, wait)`` does not block unless
 ``wait`` is true. Each result is handed out once.
+
+``Occlusion`` answers 1 or 0: whether anything was visible. ``Samples`` counts the
+samples that passed, which costs more; OpenGL ES does not have it.
 
 Reading pixels
 --------------

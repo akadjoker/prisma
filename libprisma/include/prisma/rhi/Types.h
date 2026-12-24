@@ -156,8 +156,12 @@ struct SwapchainDesc
 
 enum class QueryType : std::uint8_t
 {
+    // 1 when any sample passed the depth and stencil tests, 0 otherwise.
     Occlusion,
-    Time
+    // Nanoseconds.
+    Time,
+    // How many samples passed (Caps::sampleQueries). Slower than Occlusion.
+    Samples
 };
 
 enum class BufferUsage : std::uint8_t

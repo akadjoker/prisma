@@ -18,6 +18,9 @@
 #include "flat.frag.h"
 #include "flat.vert.h"
 #include "frag_coord.frag.h"
+#include "frag_coord_y.frag.h"
+#include "point.frag.h"
+#include "point.vert.h"
 #include "instanced.frag.h"
 #include "instanced.vert.h"
 #include "limits.frag.h"
@@ -1280,6 +1283,111 @@ void checkUnreadVaryings(Driver* driver, PlatformWindow* window)
     driver->destroy(covering);
 }
 
+// The same point and the same gl_FragCoord test in the window and in a texture, and the samples
+// a point covers.
+void checkPoints(Driver* driver, PlatformWindow* window)
+{
+    const Caps& caps = driver->caps();
+    CHECK(caps.deviceName[0] != 0);
+    printf("device: %s (%s)%s\n", caps.deviceName, caps.deviceVendor,
+            caps.softwareDevice ? ", software" : "");
+
+    const ShaderHandle pointVertex = makeShader(driver, point_vert);
+    const ShaderHandle pointFragment = makeShader(driver, point_frag);
+    const ShaderHandle rowsVertex = makeShader(driver, no_buffer_vert);
+    const ShaderHandle rowsFragment = makeShader(driver, frag_coord_y_frag);
+    TextureDesc textureDesc;
+    textureDesc.width = 320;
+    textureDesc.height = 240;
+    textureDesc.usage = kTextureRenderTarget;
+    const TextureHandle color = driver->createTexture(textureDesc);
+    const QueryHandle samples = driver->createQuery(QueryType::Samples);
+    CHECK(samples.valid() == caps.sampleQueries);
+
+    static unsigned char pixels[320 * 240 * 4];
+    for (int offscreen = 0; offscreen < 2; ++offscreen)
+        for (int rows = 0; rows < 2; ++rows)
+        {
+            PipelineDesc desc;
+            desc.vertexShader = rows ? rowsVertex : pointVertex;
+            desc.fragmentShader = rows ? rowsFragment : pointFragment;
+            desc.topology = rows ? Topology::Triangles : Topology::Points;
+            if (offscreen)
+            {
+                desc.targets.window = false;
+                desc.targets.colorCount = 1;
+                desc.targets.colors[0] = TextureFormat::RGBA8;
+            }
+            const PipelineHandle pipeline = driver->createPipeline(desc);
+            CHECK(pipeline.valid());
+            RenderPassDesc pass;
+            if (offscreen)
+            {
+                pass.colors[0].texture = color;
+                pass.colorCount = 1;
+            }
+            RenderTarget target;
+            if (offscreen) target.texture = color;
+            Rect rect;
+            rect.width = 320;
+            rect.height = 240;
+            messages = 0;
+            pump(window);
+            driver->beginFrame();
+            driver->beginRenderPass(pass);
+            driver->bindPipeline(pipeline);
+            if (samples.valid()) driver->beginQuery(samples);
+            driver->draw(rows ? 3 : 1, 0);
+            if (samples.valid()) driver->endQuery(samples);
+            driver->endRenderPass();
+            CHECK(driver->readPixels(target, rect, pixels));
+            driver->endFrame();
+            driver->present();
+            CHECK(messages == 0);
+            if (messages) printf("unexpected: %s\n", lastMessage);
+
+            // Rows of the picture from the top of clip space down.
+            const auto at = [&](int x, int y) {
+                return pixels + ((offscreen ? 239 - y : y) * 320 + x) * 4;
+            };
+            std::uint64_t passed = 0;
+            if (samples.valid())
+            {
+                CHECK(driver->queryResult(samples, &passed, true));
+                CHECK(passed == (rows ? 320u * 240u : 16u * 16u));
+            }
+            bool right = true;
+            if (rows)
+            {
+                const bool fromTop = !offscreen && caps.windowFragCoordFromTop;
+                for (int y = 0; y < 240; ++y)
+                    right = right &&
+                            (at(5, y)[0] == 255) == ((fromTop ? y : 239 - y) < 8);
+            }
+            else
+                for (int y = 0; y < 16; ++y)
+                    for (int x = 0; x < 16; ++x)
+                    {
+                        const unsigned char* pixel = at(152 + x, 112 + y);
+                        const int s = (x * 2 + 1) * 255 / 32;
+                        const int t = (y * 2 + 1) * 255 / 32;
+                        right = right && abs(pixel[0] - s) <= 2 && abs(pixel[1] - t) <= 2 &&
+                                abs(pixel[2] - (255 - t)) <= 2;
+                    }
+            CHECK(right);
+            if (!right)
+                printf("%s in the %s: wrong picture\n", rows ? "gl_FragCoord" : "gl_PointCoord",
+                        offscreen ? "texture" : "window");
+            driver->destroy(pipeline);
+        }
+    if (samples.valid()) driver->destroy(samples);
+    driver->destroy(color);
+    driver->destroy(rowsFragment);
+    driver->destroy(rowsVertex);
+    driver->destroy(pointFragment);
+    driver->destroy(pointVertex);
+}
+
 void checkDepthTextures(Driver* driver, PlatformWindow* window)
 {
     if (driver->caps().maxSamples >= 4)
@@ -1290,6 +1398,7 @@ void checkDepthTextures(Driver* driver, PlatformWindow* window)
     checkDepthCopy(driver, window);
     checkDepthOnly(driver, window);
     checkUnreadVaryings(driver, window);
+    checkPoints(driver, window);
 }
 
 void checkSameImageCopy(Driver* driver)
@@ -2524,6 +2633,7 @@ int main(int argc, char** argv)
 #ifdef PRISMA_TEST_VULKAN
         gl = headless::glPlatform(&headlessMain);
         vulkan = headless::vulkanPlatform(&headlessMain);
+        if (hasArgument(argc, argv, "offscreen")) vulkan.createSurface = nullptr;
 #else
         gl = headless::glPlatform(&headlessMain);
 #endif
@@ -6835,7 +6945,9 @@ int main(int argc, char** argv)
             if (messages) printf("unexpected: %s\n", lastMessage);
         }
 
-        if (!skipIf(useD3D12, "multiple windows", "the d3d12 driver has one offscreen window"))
+        const bool offscreen = hasArgument(argc, argv, "offscreen");
+        if (offscreen) CHECK(!driver->caps().multipleWindows);
+        if (!skipIf(useD3D12 || offscreen, "multiple windows", "an offscreen driver has no windows"))
         {
             CHECK(driver->caps().multipleWindows);
             PlatformWindow* secondWindow = nullptr;

@@ -21,6 +21,7 @@ if(PRISMA_OPENGL AND TARGET platform AND PRISMA_SHADER_TOOLS AND NOT WIN32)
     shaders/limits.frag shaders/blocks.frag shaders/count.frag shaders/points.geom shaders/adjacency.geom shaders/notch.tesc shaders/notch.tese
     shaders/vary.vert shaders/vary_tri.tesc shaders/vary_tri.tese shaders/vary_quad.tesc shaders/vary_quad.tese
     shaders/unit_zero.frag shaders/uint_check.frag shaders/push.vert shaders/push.frag shaders/frag_coord.frag
+    shaders/frag_coord_y.frag shaders/point.vert shaders/point.frag
     shaders/push.comp shaders/spec.vert shaders/spec.frag shaders/spec.comp
     shaders/chain.comp shaders/bindless.frag shaders/address.comp shaders/dual.frag
     shaders/halves.mesh shaders/tasked.mesh shaders/green.task shaders/mesh_color.frag shaders/ray.frag shaders/ray.comp)
@@ -51,6 +52,8 @@ if(PRISMA_OPENGL AND TARGET platform AND PRISMA_SHADER_TOOLS AND NOT WIN32)
   if(PRISMA_VULKAN)
     add_test(NAME vulkan_driver COMMAND test_driver headless vulkan)
     set_tests_properties(vulkan_driver PROPERTIES LABELS gpu)
+    add_test(NAME vulkan_driver_offscreen COMMAND test_driver headless vulkan offscreen)
+    set_tests_properties(vulkan_driver_offscreen PROPERTIES LABELS gpu)
   endif()
   if(PRISMA_D3D12)
     set(PRISMA_D3D12_TEST_ENV "" CACHE STRING "NAME=value entries (library paths) the d3d12 test runs with")

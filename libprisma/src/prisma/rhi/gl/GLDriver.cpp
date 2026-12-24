@@ -381,6 +381,15 @@ struct GLReadback
     bool flip = false;
 };
 
+GLenum occlusionTarget(QueryType type)
+{
+#ifndef PRISMA_GLES
+    if (type == QueryType::Samples) return GL_SAMPLES_PASSED;
+#endif
+    (void) type;
+    return GL_ANY_SAMPLES_PASSED;
+}
+
 struct GLQuery
 {
     QueryType type = QueryType::Occlusion;
@@ -883,6 +892,17 @@ public:
 #endif
         caps_.debugOutput = debug_;
         caps_.occlusionQueries = true;
+#ifndef PRISMA_GLES
+        caps_.sampleQueries = true;
+#endif
+        const char* renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+        const char* vendor = reinterpret_cast<const char*>(glGetString(GL_VENDOR));
+        snprintf(caps_.deviceName, sizeof(caps_.deviceName), "%s", renderer ? renderer : "");
+        snprintf(caps_.deviceVendor, sizeof(caps_.deviceVendor), "%s", vendor ? vendor : "");
+        const char* const softwareNames[] = { "llvmpipe", "softpipe", "SwiftShader",
+            "Software Rasterizer", "GDI Generic" };
+        for (const char* name: softwareNames)
+            if (strstr(caps_.deviceName, name)) caps_.softwareDevice = true;
 #ifdef PRISMA_GLES
         caps_.textureBC = (hasExtension("EXT_texture_compression_s3tc") ||
                                   hasExtension("WEBGL_compressed_texture_s3tc")) &&
@@ -961,6 +981,7 @@ public:
         caps_.multipleWindows = true;
         if (webProfile_)
         {
+            caps_.sampleQueries = false;
             caps_.compute = false;
             caps_.indirectDraw = false;
             caps_.indirectCount = false;
@@ -2458,6 +2479,7 @@ public:
     QueryHandle createQuery(QueryType type) override
     {
         if (type == QueryType::Time && !caps_.timerQueries) return QueryHandle();
+        if (type == QueryType::Samples && !caps_.sampleQueries) return QueryHandle();
         GLQuery query;
         query.type = type;
         glGenQueries(kQuerySlots * 2, &query.ids[0][0]);
@@ -2469,9 +2491,9 @@ public:
         const QuerySlot slot = handleCast<QuerySlot>(handle);
         GLQuery* query = queries_.get(slot);
         if (!query) return;
-        if (query->active >= 0 && query->type == QueryType::Occlusion)
+        if (query->active >= 0 && query->type != QueryType::Time)
         {
-            glEndQuery(GL_ANY_SAMPLES_PASSED);
+            glEndQuery(occlusionTarget(query->type));
             occlusionActive_ = false;
             openOcclusion_ = QueryHandle();
         }
@@ -2483,7 +2505,7 @@ public:
     {
         GLQuery* query = queries_.get(handleCast<QuerySlot>(handle));
         if (!query || query->active >= 0 ||
-                (query->type == QueryType::Occlusion && (!passActive_ || occlusionActive_)))
+                (query->type != QueryType::Time && (!passActive_ || occlusionActive_)))
         {
             log("beginQuery: invalid or already open query, or an occlusion query outside a "
                 "render pass");
@@ -2493,9 +2515,9 @@ public:
         query->next = (slot + 1) % kQuerySlots;
         query->active = static_cast<std::int32_t>(slot);
         query->sequence[slot] = 0;
-        if (query->type == QueryType::Occlusion)
+        if (query->type != QueryType::Time)
         {
-            glBeginQuery(GL_ANY_SAMPLES_PASSED, query->ids[slot][0]);
+            glBeginQuery(occlusionTarget(query->type), query->ids[slot][0]);
             occlusionActive_ = true;
             openOcclusion_ = handle;
         }
@@ -2514,9 +2536,9 @@ public:
         const std::uint32_t slot = static_cast<std::uint32_t>(query->active);
         query->active = -1;
         query->sequence[slot] = ++querySequence_;
-        if (query->type == QueryType::Occlusion)
+        if (query->type != QueryType::Time)
         {
-            glEndQuery(GL_ANY_SAMPLES_PASSED);
+            glEndQuery(occlusionTarget(query->type));
             occlusionActive_ = false;
             openOcclusion_ = QueryHandle();
         }
@@ -2532,7 +2554,7 @@ public:
 #ifdef __EMSCRIPTEN__
         wait = false;
 #endif
-        const int last = query->type == QueryType::Occlusion ? 0 : 1;
+        const int last = query->type != QueryType::Time ? 0 : 1;
         int best = -1;
         for (std::uint32_t slot = 0; slot < kQuerySlots; ++slot)
         {
@@ -2545,11 +2567,11 @@ public:
         }
         if (best < 0) return false;
 
-        if (query->type == QueryType::Occlusion)
+        if (query->type != QueryType::Time)
         {
             GLuint passed = 0;
             glGetQueryObjectuiv(query->ids[best][0], GL_QUERY_RESULT, &passed);
-            *result = passed ? 1 : 0;
+            *result = query->type == QueryType::Samples ? passed : (passed ? 1 : 0);
         }
         else
         {
