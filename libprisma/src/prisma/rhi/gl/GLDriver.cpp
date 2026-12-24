@@ -37,11 +37,16 @@ struct GLBuffer
     bool stream = false;
     std::uint32_t current = 0;
     std::uint64_t updatedFrame = ~0ull;
+    // Nothing was ever written from here on, so new versions do not copy it.
+    std::uint32_t writtenEnd = 0;
     GLuint versions[kVersions] = {};
     bool mapped = false;
     bool copyOnUnmap = false;
     std::uint32_t mapOffset = 0;
     ct::Vector<unsigned char> mapCopy;
+    // Small writes one after the other, not sent yet.
+    std::uint32_t writeOffset = 0;
+    ct::Vector<unsigned char> writes;
 };
 
 struct GLBinding
@@ -1135,6 +1140,7 @@ public:
 
         GLBuffer buffer;
         buffer.size = desc.size;
+        buffer.writtenEnd = desc.data ? desc.size : 0;
         buffer.usage = desc.usage;
         buffer.indexFormat = desc.indexFormat;
         glGenBuffers(1, &buffer.id);
@@ -1242,7 +1248,6 @@ public:
     void updateBuffer(BufferHandle handle, std::uint32_t offset, const void* data,
             std::uint32_t size) override
     {
-        settleWrites(GL_ALL_BARRIER_BITS);
         if (passActive_)
         {
             log("updateBuffer: not allowed inside a render pass");
@@ -1255,8 +1260,26 @@ public:
             log("updateBuffer: invalid buffer handle or range, or the buffer is mapped");
             return;
         }
+        settleBarriers(GL_ALL_BARRIER_BITS);
+        const std::uint32_t kSmallWrite = 4096;
+        if (!buffer->stream && size <= kSmallWrite)
+        {
+            if (buffer->writes.size() && buffer->writeOffset + buffer->writes.size() != offset)
+                sendWrites(*buffer);
+            if (!buffer->writes.size())
+            {
+                buffer->writeOffset = offset;
+                writtenBuffers_.push_back(handleCast<BufferSlot>(handle));
+            }
+            const std::size_t used = buffer->writes.size();
+            buffer->writes.resize(used + size);
+            memcpy(buffer->writes.data() + used, data, size);
+            return;
+        }
+        sendWrites(*buffer);
         if (buffer->stream && buffer->updatedFrame != frameNumber_)
             rotateStreamBuffer(buffer, offset, size);
+        if (offset + size > buffer->writtenEnd) buffer->writtenEnd = offset + size;
         const GLenum target = bindForEdit(*buffer);
         glBufferSubData(target, offset, size, data);
     }
@@ -1281,6 +1304,7 @@ public:
         }
         if (buffer->stream && buffer->updatedFrame != frameNumber_)
             rotateStreamBuffer(buffer, offset, size);
+        if (offset + size > buffer->writtenEnd) buffer->writtenEnd = offset + size;
         const GLenum target = bindForEdit(*buffer);
         void* pointer = glMapBufferRange(target, offset, size,
                 GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT);
@@ -1770,7 +1794,7 @@ public:
     {
         settleWrites(GL_ALL_BARRIER_BITS);
         const GLBuffer* source = buffers_.get(handleCast<BufferSlot>(sourceHandle));
-        const GLBuffer* destination = buffers_.get(handleCast<BufferSlot>(destinationHandle));
+        GLBuffer* destination = buffers_.get(handleCast<BufferSlot>(destinationHandle));
         if (passActive_ || !source || !destination ||
                 !validBufferCopy(true, source == destination, source->usage == BufferUsage::Index,
                         destination->usage == BufferUsage::Index, source->size, sourceOffset,
@@ -1784,6 +1808,8 @@ public:
         glBindBuffer(GL_COPY_WRITE_BUFFER, destination->id);
         glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, sourceOffset,
                 destinationOffset, size);
+        if (destinationOffset + size > destination->writtenEnd)
+            destination->writtenEnd = destinationOffset + size;
     }
 
     void fillBuffer(BufferHandle handle, std::uint32_t offset, std::uint32_t size,
@@ -1800,6 +1826,7 @@ public:
         }
         if (buffer->stream && buffer->updatedFrame != frameNumber_)
             rotateStreamBuffer(buffer, offset, size);
+        if (offset + size > buffer->writtenEnd) buffer->writtenEnd = offset + size;
 #ifdef PRISMA_GLES
         std::uint32_t words[256];
         for (std::uint32_t& word: words) word = value;
@@ -3315,6 +3342,7 @@ public:
 
     void present() override
     {
+        settleWrites(0);
         leaveSurface();
         if (currentSurface_.valid() || surfacesUsed_)
         {
@@ -4320,9 +4348,9 @@ private:
             glBindBuffer(GL_COPY_READ_BUFFER, buffer->versions[buffer->current]);
             if (offset > 0)
                 glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, offset);
-            if (end < buffer->size)
+            if (end < buffer->writtenEnd)
                 glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, end, end,
-                        buffer->size - end);
+                        buffer->writtenEnd - end);
         }
         buffer->current = next;
         buffer->id = buffer->versions[next];
@@ -4366,7 +4394,26 @@ private:
 
     // Shader writes are made visible lazily: a dispatch, or a pass that wrote storage, leaves
     // every barrier pending, and each later use issues only the bits it reads through.
+    void sendWrites(GLBuffer& buffer)
+    {
+        if (!buffer.writes.size()) return;
+        glBufferSubData(bindForEdit(buffer), buffer.writeOffset,
+                static_cast<GLsizeiptr>(buffer.writes.size()), buffer.writes.data());
+        buffer.writes.clear();
+    }
+
     void settleWrites(GLbitfield uses)
+    {
+        if (writtenBuffers_.size())
+        {
+            for (std::size_t i = 0; i < writtenBuffers_.size(); ++i)
+                if (GLBuffer* buffer = buffers_.get(writtenBuffers_[i])) sendWrites(*buffer);
+            writtenBuffers_.clear();
+        }
+        settleBarriers(uses);
+    }
+
+    void settleBarriers(GLbitfield uses)
     {
         if (!(pendingBarriers_ & uses)) return;
         // What is left of GL_ALL_BARRIER_BITS has undefined bits, and GL refuses the whole call.
@@ -4750,6 +4797,7 @@ private:
     QueryHandle openOcclusion_;
     ct::Vector<GLFramebuffer> framebuffers_;
     ct::Vector<TextureHandle> restrictedTextures_;
+    ct::Vector<BufferSlot> writtenBuffers_;
     GLbitfield pendingBarriers_ = 0;
     std::uint32_t openGroups_ = 0;
     ct::HashMap<GLProgramKey, GLuint> programs_;

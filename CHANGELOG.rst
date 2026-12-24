@@ -22,6 +22,9 @@ Next
   it. A scene with shadow maps and 4x MSAA takes 28% less time on a GTX 1050 Ti. A texture
   others name in ``TextureDesc::alias`` now needs ``kTextureAliasable``; without it they still
   work but share no memory.
+* OpenGL shaders are optimized with ``spirv-opt`` when CMake finds it.
+* OpenGL sends small neighbouring writes of ``updateBuffer`` together, and no longer copies the
+  part of a ``Stream`` buffer that was never written.
 * Newest containers, math and zen_plataform.
 * Vulkan images and buffers over 16 MiB get their own memory. Before, 2048x2048 images with
   mips left a third of each 64 MiB block unused.

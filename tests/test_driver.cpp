@@ -1783,6 +1783,54 @@ bool clearAndRead(Driver* driver, PlatformWindow* window, TextureHandle texture,
            texel[1] == green * 255 && texel[2] == blue * 255;
 }
 
+// Many small writes, overlapping ones and copies between them arrive in order.
+void checkSmallWrites(Driver* driver)
+{
+    messages = 0;
+    const std::uint32_t kCount = 64;
+    const BufferUpdate kUpdates[] = { BufferUpdate::Static, BufferUpdate::Dynamic,
+        BufferUpdate::Stream };
+    for (BufferUpdate update: kUpdates)
+    {
+        BufferDesc desc;
+        desc.usage = BufferUsage::Uniform;
+        desc.size = kCount * 4;
+        desc.update = update;
+        const BufferHandle first = driver->createBuffer(desc);
+        const BufferHandle second = driver->createBuffer(desc);
+        std::uint32_t expected[kCount] = {};
+        std::uint32_t read[kCount] = {};
+        for (std::uint32_t frame = 0; frame < 5; ++frame)
+        {
+            driver->beginFrame();
+            // Less each frame: what is not written again stays.
+            for (std::uint32_t i = 0; i < kCount - frame * 8; ++i)
+            {
+                expected[i] = frame * 1000 + i;
+                driver->updateBuffer(first, i * 4, &expected[i], 4);
+                if (i % 8 == 0) driver->updateBuffer(second, i * 4, &expected[i], 4);
+            }
+            const std::uint32_t late = 77 + frame;
+            driver->updateBuffer(first, 12, &late, 4);
+            driver->copyBuffer(first, 0, second, 0, kCount * 4);
+            driver->updateBuffer(first, 12, &expected[3], 4);
+            driver->endFrame();
+            driver->present();
+            CHECK(driver->readBuffer(first, 0, sizeof(read), read));
+            CHECK(memcmp(read, expected, sizeof(read)) == 0);
+            CHECK(driver->readBuffer(second, 0, sizeof(read), read));
+            CHECK(read[3] == late && read[2] == expected[2]);
+            CHECK(read[kCount - 1] == expected[kCount - 1]);
+        }
+        driver->updateBuffer(first, 0, expected, 4);
+        driver->destroy(first);
+        driver->destroy(second);
+    }
+    CHECK(messages == 0);
+    if (messages) printf("unexpected: %s\n", lastMessage);
+    messages = 0;
+}
+
 void checkAliasing(Driver* driver, PlatformWindow* window)
 {
     messages = 0;
@@ -3139,6 +3187,7 @@ int main(int argc, char** argv)
         checkListLimit(driver, window);
         checkMemoryUsage(driver);
         checkAliasing(driver, window);
+        checkSmallWrites(driver);
         checkDepthTextures(driver, window);
         checkPipelineExtras(driver, window);
         checkMeshShaders(driver, window, quad);
