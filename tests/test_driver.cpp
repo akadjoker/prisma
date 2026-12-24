@@ -6809,6 +6809,39 @@ int main(int argc, char** argv)
 
             if (storagePipeline.valid())
             {
+                // Every pass reads what was in the buffer when it was recorded.
+                BufferDesc changingDesc = colorsDesc;
+                changingDesc.data = nullptr;
+                changingDesc.update = BufferUpdate::Dynamic;
+                const BufferHandle changing = driver->createBuffer(changingDesc);
+                for (int i = 0; i < 6; ++i)
+                {
+                    const float color[4] = { i % 3 == 0 ? 1.0f : 0.0f, i % 3 == 1 ? 1.0f : 0.0f,
+                        i % 3 == 2 ? 1.0f : 0.0f, 1.0f };
+                    driver->updateBuffer(changing, 16, color, sizeof(color));
+                    RenderPassDesc half = black;
+                    half.colorLoad = i ? LoadOp::Load : LoadOp::Clear;
+                    driver->beginRenderPass(half);
+                    Rect column;
+                    column.x = i * 40;
+                    column.width = 40;
+                    column.height = 240;
+                    driver->setScissor(column);
+                    driver->bindUniformBuffer(2, params, kParamGreen * stride, sizeof(Params));
+                    driver->bindStorageBuffer(1, changing, 0, sizeof(kTwoColors));
+                    driver->bindPipeline(storagePipeline);
+                    driver->bindVertexBuffer(0, buffer, 0);
+                    driver->draw(3, 0);
+                    driver->endRenderPass();
+                }
+                for (int i = 0; i < 6; ++i)
+                    CHECK(pixelIs(i * 40 + 20, 120, i % 3 == 0 ? 255 : 0, i % 3 == 1 ? 255 : 0,
+                            i % 3 == 2 ? 255 : 0));
+                float kept[8] = {};
+                CHECK(driver->readBuffer(changing, 0, sizeof(kept), kept));
+                CHECK(kept[4] == 0.0f && kept[5] == 0.0f && kept[6] == 1.0f && kept[7] == 1.0f);
+                driver->destroy(changing);
+
                 driver->beginRenderPass(black);
                 driver->bindUniformBuffer(2, params, kParamGreen * stride, sizeof(Params));
                 driver->bindStorageBuffer(1, colors, 0, sizeof(kTwoColors));

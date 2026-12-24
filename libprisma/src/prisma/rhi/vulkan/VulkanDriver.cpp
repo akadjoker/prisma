@@ -6371,7 +6371,8 @@ private:
             }
             BufferVersion& version = buffer->versions[buffer->current];
             markUsed(version.lastUsedFrame, frameNumber_);
-            buffer->gpuWritten = true;
+            if (!(pipeline.storageReadOnly & (1u << pipeline.storageSlots[i])))
+                buffer->gpuWritten = true;
             infos[i].buffer = version.buffer;
             infos[i].offset = binding.offset;
             infos[i].range = binding.size;

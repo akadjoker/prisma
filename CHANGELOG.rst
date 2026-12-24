@@ -25,6 +25,9 @@ Next
 * OpenGL shaders are optimized with ``spirv-opt`` when CMake finds it.
 * OpenGL sends small neighbouring writes of ``updateBuffer`` together, and no longer copies the
   part of a ``Stream`` buffer that was never written.
+* Vulkan no longer takes a storage buffer that shaders only read (``readonly`` in GLSL) for one
+  the GPU wrote. Each ``updateBuffer`` of such a buffer cost a new staging buffer, a copy and
+  two barriers; now it costs as much as for a uniform buffer.
 * Newest containers, math and zen_plataform.
 * Vulkan images and buffers over 16 MiB get their own memory. Before, 2048x2048 images with
   mips left a third of each 64 MiB block unused.
