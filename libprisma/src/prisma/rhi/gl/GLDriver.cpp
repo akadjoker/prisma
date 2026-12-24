@@ -212,12 +212,13 @@ bool isCube(TextureType type)
     return type == TextureType::TextureCube || type == TextureType::TextureCubeArray;
 }
 
-bool validSamples(const TextureDesc& desc, std::uint32_t maxSamples)
+bool validSamples(const TextureDesc& desc, std::uint32_t maxSamples, bool sampled)
 {
     if (desc.samples == 1) return true;
     return (desc.samples == 2 || desc.samples == 4 || desc.samples == 8) &&
            desc.samples <= maxSamples && desc.type == TextureType::Texture2D &&
-           desc.mipLevels == 1 && (desc.usage & ~kTextureTransient) == kTextureRenderTarget &&
+           desc.mipLevels == 1 && (desc.usage & kTextureRenderTarget) &&
+           !(desc.usage & kTextureStorage) && (sampled || !(desc.usage & kTextureSampled)) &&
            !desc.data;
 }
 
@@ -927,9 +928,13 @@ public:
 #endif
 #ifdef PRISMA_GLES
         caps_.cubeArrays = major > 3 || (major == 3 && minor >= 2);
+#ifndef __EMSCRIPTEN__
+        caps_.sampledMultisample = major > 3 || (major == 3 && minor >= 1);
+#endif
         copyImage_ = caps_.cubeArrays && glCopyImageSubData != nullptr;
 #else
         caps_.cubeArrays = true;
+        caps_.sampledMultisample = true;
         copyImage_ = true;
 #endif
         caps_.compressedTextureCopy = copyImage_;
@@ -993,6 +998,7 @@ public:
             caps_.geometryShaders = false;
             caps_.tessellation = false;
             caps_.cubeArrays = false;
+            caps_.sampledMultisample = false;
             caps_.independentBlend = false;
             caps_.wireframe = false;
             caps_.depthClamp = false;
@@ -1091,7 +1097,7 @@ public:
             glDeleteFramebuffers(1, &framebuffers_[i].id);
         for (GLTexture& texture: textures_)
         {
-            if (texture.samples > 1) glDeleteRenderbuffers(1, &texture.id);
+            if (texture.target == GL_RENDERBUFFER) glDeleteRenderbuffers(1, &texture.id);
             else
             {
                 for (GLuint view: texture.mipViews)
@@ -1424,10 +1430,11 @@ public:
                 "as a 3D texture");
             return TextureHandle();
         }
-        if (!validSamples(desc, caps_.maxSamples))
+        if (!validSamples(desc, caps_.maxSamples, caps_.sampledMultisample))
         {
-            log("createTexture: a multisampled texture must be a 2D render target only, with one "
-                "mip, no data and a supported sample count");
+            log("createTexture: a multisampled texture must be a 2D render target, with one mip, "
+                "no storage use, no data and a supported sample count, and may be sampled "
+                "only with Caps::sampledMultisample");
             return TextureHandle();
         }
         if (!validTransient(desc))
@@ -1480,10 +1487,12 @@ public:
         if (texture.mipLevels > fullChain) texture.mipLevels = fullChain;
 
         const GLFormat format = toGLFormat(desc.format);
+        const bool renderbuffer = desc.samples > 1 && !(desc.usage & kTextureSampled);
         if (desc.samples > 1)
         {
             GLint supported = 0;
-            glGetInternalformativ(GL_RENDERBUFFER, format.internal, GL_SAMPLES, 1, &supported);
+            glGetInternalformativ(renderbuffer ? GL_RENDERBUFFER : GL_TEXTURE_2D_MULTISAMPLE,
+                    format.internal, GL_SAMPLES, 1, &supported);
             if (supported < static_cast<GLint>(desc.samples))
             {
                 log("createTexture: sample count not supported for this format");
@@ -1491,6 +1500,26 @@ public:
             }
             texture.samples = desc.samples;
             texture.mipLevels = 1;
+        }
+#ifndef __EMSCRIPTEN__
+        if (desc.samples > 1 && !renderbuffer)
+        {
+            texture.target = GL_TEXTURE_2D_MULTISAMPLE;
+            glGenTextures(1, &texture.id);
+            bindForEdit(texture);
+            // Fixed sample positions, so that it can share a pass with a renderbuffer.
+            glTexStorage2DMultisample(texture.target, static_cast<GLsizei>(desc.samples),
+                    format.internal, static_cast<GLsizei>(desc.width),
+                    static_cast<GLsizei>(desc.height), GL_TRUE);
+            label(GL_TEXTURE, texture.id, desc.debugName);
+            texture.storage = texture.id;
+            countTexture(texture);
+            return handleCast<TextureHandle>(textures_.insert(texture));
+        }
+#endif
+        if (renderbuffer)
+        {
+            texture.target = GL_RENDERBUFFER;
             glGenRenderbuffers(1, &texture.id);
             glBindRenderbuffer(GL_RENDERBUFFER, texture.id);
             glRenderbufferStorageMultisample(GL_RENDERBUFFER, static_cast<GLsizei>(desc.samples),
@@ -2427,7 +2456,7 @@ public:
             framebuffers_.erase(framebuffers_.begin() + (i - 1));
         }
         usedBytes_ -= texture->bytes;
-        if (texture->samples > 1) glDeleteRenderbuffers(1, &texture->id);
+        if (texture->target == GL_RENDERBUFFER) glDeleteRenderbuffers(1, &texture->id);
         else
         {
             for (GLuint view: texture->mipViews)
@@ -2858,7 +2887,8 @@ public:
     {
         const GLTexture* texture = textures_.get(handleCast<TextureSlot>(textureHandle));
         const GLSampler* sampler = samplers_.get(handleCast<SamplerSlot>(samplerHandle));
-        if (!texture || !sampler || texture->samples > 1 || (texture->usage & kTextureTransient) ||
+        if (!texture || !sampler || texture->target == GL_RENDERBUFFER ||
+                (texture->usage & kTextureTransient) ||
                 slot >= caps_.maxTextureBindings)
         {
             log("bindTexture: invalid texture handle, sampler handle or slot");
@@ -4164,7 +4194,7 @@ private:
 
     static void attach(GLenum point, const GLTexture& texture, const RenderTarget& target)
     {
-        if (texture.samples > 1)
+        if (texture.target == GL_RENDERBUFFER)
         {
             glFramebufferRenderbuffer(GL_FRAMEBUFFER, point, GL_RENDERBUFFER, texture.id);
             return;
@@ -4173,7 +4203,7 @@ private:
         switch (texture.type)
         {
             case TextureType::Texture2D:
-                glFramebufferTexture2D(GL_FRAMEBUFFER, point, GL_TEXTURE_2D, texture.id, mip);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, point, texture.target, texture.id, mip);
                 break;
             case TextureType::TextureCube:
                 glFramebufferTexture2D(GL_FRAMEBUFFER, point,

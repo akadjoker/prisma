@@ -620,7 +620,8 @@ bool validSamples(const TextureDesc& desc, std::uint32_t maxSamples)
     if (desc.samples == 1) return true;
     return (desc.samples == 2 || desc.samples == 4 || desc.samples == 8) &&
            desc.samples <= maxSamples && desc.type == TextureType::Texture2D &&
-           desc.mipLevels == 1 && (desc.usage & ~kTextureTransient) == kTextureRenderTarget &&
+           desc.mipLevels == 1 && (desc.usage & kTextureRenderTarget) &&
+           !(desc.usage & kTextureStorage) &&
            !desc.data;
 }
 
@@ -3140,7 +3141,8 @@ public:
     {
         Recording& rec = r();
         const VulkanTexture* bound = textures_.get(handleCast<TextureSlotHandle>(texture));
-        if (slot >= kMaxTextureSlots || !bound || (bound->usage & kTextureTransient) || bound->samples > 1 ||
+        if (slot >= kMaxTextureSlots || !bound || (bound->usage & kTextureTransient) ||
+                (bound->samples > 1 && !(bound->usage & kTextureSampled)) ||
                 !samplers_.contains(handleCast<SamplerSlotHandle>(sampler)))
         {
             log("bindTexture: invalid texture handle, sampler handle or slot");
@@ -4352,8 +4354,8 @@ private:
         }
         if (!validSamples(desc, caps_.maxSamples))
         {
-            log("createTexture: a multisampled texture must be a 2D render target only, with one "
-                "mip, no data and a supported sample count");
+            log("createTexture: a multisampled texture must be a 2D render target, with one mip, "
+                "no storage use, no data and a supported sample count");
             return false;
         }
         if (!validTransient(desc))
@@ -6921,6 +6923,7 @@ private:
                 caps_.textureETC2 = features.features.textureCompressionETC2;
                 caps_.textureASTC = features.features.textureCompressionASTC_LDR;
                 caps_.cubeArrays = features.features.imageCubeArray;
+                caps_.sampledMultisample = true;
                 VkFormatProperties floatProperties = {};
                 vkGetPhysicalDeviceFormatProperties(devices[d], VK_FORMAT_R32G32B32A32_SFLOAT,
                         &floatProperties);
