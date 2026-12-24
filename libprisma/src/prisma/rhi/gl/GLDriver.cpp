@@ -2672,6 +2672,9 @@ public:
         state_.depthRange(0.0f, 1.0f);
         state_.scissorTest(false);
 
+        // NVIDIA checks the last program against the bound textures on clears too.
+        state_.useProgram(0);
+
         GLbitfield mask = 0;
         if (desc.colorLoad == LoadOp::Clear && !passOffscreen_)
         {
