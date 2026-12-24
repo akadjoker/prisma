@@ -70,6 +70,7 @@ namespace
 {
 
 int messages = 0;
+int performanceMessages = 0;
 int skipped = 0;
 char lastMessage[256];
 
@@ -83,6 +84,11 @@ bool skipIf(bool condition, const char* name, const char* reason)
 
 void captureLog(const char* message)
 {
+    if (strncmp(message, "GL performance:", 15) == 0)
+    {
+        ++performanceMessages;
+        return;
+    }
     ++messages;
     strncpy(lastMessage, message, sizeof(lastMessage) - 1);
     lastMessage[sizeof(lastMessage) - 1] = '\0';
@@ -8026,6 +8032,7 @@ int main(int argc, char** argv)
         platform_shutdown();
     }
 
+    if (performanceMessages) printf("%d performance messages\n", performanceMessages);
     printf("%d checks, %d failed, %d skipped\n", checks, failures, skipped);
     if (failures)
     {
