@@ -2191,7 +2191,8 @@ public:
     {
         const D3D12Texture* bound = textures_.get(handleCast<TextureSlot>(texture));
         if (slot >= kTextureSlots || !bound || (bound->usage & kTextureTransient) ||
-                bound->samples > 1 || !samplers_.contains(handleCast<SamplerSlot>(sampler)))
+                (bound->samples > 1 && !(bound->usage & kTextureSampled)) ||
+                !samplers_.contains(handleCast<SamplerSlot>(sampler)))
         {
             log("d3d12: bindTexture: invalid texture handle, sampler handle or slot");
             return;
@@ -2933,7 +2934,8 @@ private:
         if (desc.samples == 1) return true;
         return (desc.samples == 2 || desc.samples == 4 || desc.samples == 8) &&
                desc.samples <= caps_.maxSamples && desc.type == TextureType::Texture2D &&
-               desc.mipLevels == 1 && (desc.usage & ~kTextureTransient) == kTextureRenderTarget &&
+               desc.mipLevels == 1 && (desc.usage & kTextureRenderTarget) &&
+               !(desc.usage & kTextureStorage) &&
                !desc.data;
     }
 
@@ -3008,8 +3010,8 @@ private:
         }
         if (!validSamples(desc))
         {
-            log("d3d12: createTexture: a multisampled texture must be a 2D render target only, "
-                "with one mip, no data and a supported sample count");
+            log("d3d12: createTexture: a multisampled texture must be a 2D render target, "
+                "with one mip, no storage use, no data and a supported sample count");
             return false;
         }
         if (!validTransient(desc))
@@ -4606,6 +4608,7 @@ private:
         caps_.maxTextureBindings = kTextureSlots;
         caps_.maxStageTextures = kTextureSlots;
         caps_.cubeArrays = true;
+        caps_.sampledMultisample = true;
         caps_.textureBC = true;
         caps_.compressedTextureCopy = true;
         caps_.floatColorTargets = true;

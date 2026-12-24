@@ -60,6 +60,7 @@
 #include "textured.vert.h"
 #include "two_targets.frag.h"
 #include "uint_check.frag.h"
+#include "samples.frag.h"
 #include "unit_zero.frag.h"
 #include "vary.vert.h"
 #include "vary_quad.tesc.h"
@@ -1066,6 +1067,119 @@ void checkDepthResolve(Driver* driver, PlatformWindow* window, TextureFormat for
     driver->destroy(plainVertex);
     driver->destroy(wedge);
     destroyDepthProbe(driver, probe);
+}
+
+// The samples of a multisampled target read one by one, against the resolve of the driver.
+void checkSampledMultisample(Driver* driver, const PipelineDesc& flat, BufferHandle wedge,
+        BufferHandle params, std::uint64_t offset, SamplerHandle sampler, bool web)
+{
+    const bool supported = driver->caps().sampledMultisample;
+    CHECK(supported || web || driver->caps().gles);
+    TextureDesc desc;
+    desc.width = 320;
+    desc.height = 240;
+    desc.samples = 4;
+    desc.usage = kTextureSampled | kTextureRenderTarget;
+    messages = 0;
+    const TextureHandle color = driver->createTexture(desc);
+    CHECK(color.valid() == supported && messages == (supported ? 0 : 1));
+    messages = 0;
+    if (!supported) return;
+    desc.format = TextureFormat::Depth32F;
+    const TextureHandle depth = driver->createTexture(desc);
+    desc.usage = kTextureRenderTarget;
+    const TextureHandle plainDepth = driver->createTexture(desc);
+    desc.format = TextureFormat::RGBA8;
+    desc.samples = 1;
+    desc.usage = kTextureSampled | kTextureRenderTarget;
+    const TextureHandle resolved = driver->createTexture(desc);
+    const TextureHandle read = driver->createTexture(desc);
+
+    PipelineDesc drawDesc = flat;
+    drawDesc.blend = false;
+    drawDesc.depthTest = true;
+    drawDesc.targets.window = false;
+    drawDesc.targets.colorCount = 1;
+    drawDesc.targets.colors[0] = TextureFormat::RGBA8;
+    drawDesc.targets.depth = TextureFormat::Depth32F;
+    drawDesc.targets.samples = 4;
+    const PipelineHandle draw = driver->createPipeline(drawDesc);
+    PipelineDesc readDesc;
+    readDesc.vertexShader = makeShader(driver, no_buffer_vert);
+    readDesc.fragmentShader = makeShader(driver, samples_frag);
+    readDesc.textures[0].name = "uImage";
+    readDesc.textures[0].slot = 3;
+    readDesc.textureCount = 1;
+    readDesc.targets.window = false;
+    readDesc.targets.colorCount = 1;
+    readDesc.targets.colors[0] = TextureFormat::RGBA8;
+    const PipelineHandle samples = driver->createPipeline(readDesc);
+    CHECK(depth.valid() && plainDepth.valid() && resolved.valid() && read.valid());
+    CHECK(draw.valid() && samples.valid());
+
+    const auto texel = [&](TextureHandle texture, int x, int y, unsigned char* out) {
+        RenderTarget target;
+        target.texture = texture;
+        Rect one;
+        one.x = x;
+        one.y = y;
+        one.width = 1;
+        one.height = 1;
+        CHECK(driver->readPixels(target, one, out));
+    };
+    const int points[3][2] = { { 40, 120 }, { 300, 20 }, { 161, 179 } };
+    // The second round pairs the texture with a depth buffer no shader reads.
+    for (int round = 0; round < 2; ++round)
+    {
+        driver->beginFrame();
+        RenderPassDesc pass;
+        pass.colors[0].texture = color;
+        pass.colorCount = 1;
+        pass.depth.texture = round == 0 ? depth : plainDepth;
+        pass.resolves[0].texture = resolved;
+        driver->beginRenderPass(pass);
+        driver->bindPipeline(draw);
+        driver->bindUniformBuffer(2, params, offset, sizeof(Params));
+        driver->bindVertexBuffer(0, wedge, 0);
+        driver->draw(3, 0);
+        driver->endRenderPass();
+        RenderPassDesc readPass;
+        readPass.colors[0].texture = read;
+        readPass.colorCount = 1;
+        for (int source = 0; source < (round == 0 ? 2 : 1); ++source)
+        {
+            driver->beginRenderPass(readPass);
+            driver->bindPipeline(samples);
+            driver->bindTexture(3, source == 0 ? color : depth, sampler);
+            driver->draw(3, 0);
+            driver->endRenderPass();
+            for (int i = 0; i < 3; ++i)
+            {
+                unsigned char own[4] = {};
+                unsigned char expected[4] = {};
+                texel(read, points[i][0], points[i][1], own);
+                texel(resolved, points[i][0], points[i][1], expected);
+                CHECK(own[1] == (i == 2 ? 255 : 0));
+                if (source == 0) CHECK(abs(own[0] - expected[0]) <= 1);
+                else if (i == 1) CHECK(own[0] == 255 && own[2] == 255);
+                else CHECK(own[0] > 0 && own[0] < 255);
+                if (failures)
+                    printf("samples: round %d source %d point %d: %d %d %d, resolve %d\n", round,
+                            source, i, own[0], own[1], own[2], expected[0]);
+            }
+        }
+        driver->endFrame();
+        driver->present();
+    }
+    CHECK(messages == 0);
+    if (messages) printf("unexpected: %s\n", lastMessage);
+    driver->destroy(samples);
+    driver->destroy(draw);
+    driver->destroy(readDesc.vertexShader);
+    driver->destroy(readDesc.fragmentShader);
+    for (TextureHandle texture: { color, depth, plainDepth, resolved, read })
+        driver->destroy(texture);
+    messages = 0;
 }
 
 void checkDepthCopy(Driver* driver, PlatformWindow* window)
@@ -5567,9 +5681,11 @@ int main(int argc, char** argv)
         msaaDesc.samples = 3;
         CHECK(!driver->createTexture(msaaDesc).valid());
         msaaDesc.samples = 4;
-        msaaDesc.usage = kTextureSampled | kTextureRenderTarget;
+        msaaDesc.usage = kTextureSampled;
         CHECK(!driver->createTexture(msaaDesc).valid());
         CHECK(messages == 2);
+        checkSampledMultisample(driver, flatPipelineDesc, wedge, params, kParamRedMid * stride,
+                nearest, desc.webProfile);
 
         PipelineDesc msaaPipelineDesc = flatPipelineDesc;
         msaaPipelineDesc.blend = false;

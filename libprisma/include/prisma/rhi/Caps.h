@@ -40,6 +40,9 @@ struct Caps
     bool textureETC2 = false;
     bool textureASTC = false;
     bool cubeArrays = false;
+    // Textures with several samples may be kTextureSampled: shaders read them through
+    // sampler2DMS and texelFetch.
+    bool sampledMultisample = false;
     bool compressedTextureCopy = false;
     bool occlusionQueries = false;
     // QueryType::Samples.

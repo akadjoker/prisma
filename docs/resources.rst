@@ -49,6 +49,12 @@ A transient texture is a render target with one mip and no data; its passes neve
 load it and nothing else may access it. With ``Caps::memorylessTargets`` it takes
 no memory.
 
+A texture with more than one of ``samples`` is a 2D render target with one mip and
+no data. With ``Caps::sampledMultisample`` it may also be ``kTextureSampled``: a
+shader declares it as ``sampler2DMS`` and reads one sample with ``texelFetch``, for
+a resolve of its own. The sampler given to ``bindTexture`` has no effect. OpenGL ES
+needs 3.1, and WebGL does not have it.
+
 Formats include 8, 16 and 32-bit colour, depth and depth-stencil, and the
 compressed BC, ETC2/EAC and ASTC families (``Caps::textureBC``,
 ``textureETC2``, ``textureASTC``). See ``TextureFormat`` in ``Types.h``.
