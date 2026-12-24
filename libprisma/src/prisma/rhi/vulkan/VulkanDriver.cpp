@@ -1,12 +1,12 @@
 #include "prisma/rhi/Driver.h"
 #include "prisma/rhi/Format.h"
 #include "prisma/rhi/HandleCast.h"
+#include "prisma/rhi/vulkan/VulkanFunctions.h"
 #include "prisma/rhi/vulkan/VulkanMemory.h"
 
 #include <ct/hashmap.hpp>
 #include <ct/thread.hpp>
 #include <ct/vector.hpp>
-#include <vulkan/vulkan.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -1009,7 +1009,7 @@ private:
     ct::Mutex* mutex_;
 };
 
-class VulkanDriver final : public Driver
+class VulkanDriver final : public Driver, private VulkanFunctions
 {
 public:
     VulkanDriver(const VulkanPlatform& platform, void (*log)(const char*), const BlobCache& blobs)
@@ -1103,6 +1103,11 @@ public:
     {
         asyncQueues_ = asyncQueues;
         requestedColorSpace_ = colorSpace;
+        if (!loadLoader())
+        {
+            log("Vulkan: this machine has no Vulkan loader");
+            return DriverError::LoaderFailed;
+        }
         if (!createInstance(debug)) return DriverError::ContextFailed;
         mainWindow_.platform = platform_;
 
@@ -4799,7 +4804,7 @@ private:
         return commands;
     }
 
-    static void beginCommands(VkCommandBuffer commands)
+    void beginCommands(VkCommandBuffer commands)
     {
         VkCommandBufferBeginInfo begin = {};
         begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -6652,7 +6657,7 @@ private:
         return VK_FALSE;
     }
 
-    static void destroyMessenger(VkInstance instance, VkDebugUtilsMessengerEXT messenger)
+    void destroyMessenger(VkInstance instance, VkDebugUtilsMessengerEXT messenger)
     {
         const PFN_vkDestroyDebugUtilsMessengerEXT destroy =
                 reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
@@ -6660,7 +6665,7 @@ private:
         if (destroy) destroy(instance, messenger, nullptr);
     }
 
-    static bool hasInstanceExtension(const char* layer, const char* name)
+    bool hasInstanceExtension(const char* layer, const char* name)
     {
         std::uint32_t count = 0;
         vkEnumerateInstanceExtensionProperties(layer, &count, nullptr);
@@ -6726,6 +6731,15 @@ private:
         if (vkCreateInstance(&info, nullptr, &instance_) != VK_SUCCESS)
         {
             log("Vulkan: could not create the instance");
+            return false;
+        }
+        if (!loadInstance(instance_, platform_.createSurface != nullptr))
+        {
+            log("Vulkan: the loader lacks functions of the instance");
+            const PFN_vkDestroyInstance destroy = reinterpret_cast<PFN_vkDestroyInstance>(
+                    vkGetInstanceProcAddr(instance_, "vkDestroyInstance"));
+            if (destroy) destroy(instance_, nullptr);
+            instance_ = VK_NULL_HANDLE;
             return false;
         }
 
@@ -7011,7 +7025,7 @@ private:
                                   : limits.maxMeshWorkGroupTotalCount;
     }
 
-    static bool hasDeviceExtension(VkPhysicalDevice device, const char* name)
+    bool hasDeviceExtension(VkPhysicalDevice device, const char* name)
     {
         std::uint32_t count = 0;
         vkEnumerateDeviceExtensionProperties(device, nullptr, &count, nullptr);
@@ -7138,6 +7152,15 @@ private:
             log("Vulkan: could not create the device");
             return false;
         }
+        if (!loadDevice(device_, !offscreen_))
+        {
+            log("Vulkan: the driver lacks functions of the device");
+            const PFN_vkDestroyDevice destroy = reinterpret_cast<PFN_vkDestroyDevice>(
+                    vkGetDeviceProcAddr(device_, "vkDestroyDevice"));
+            if (destroy) destroy(device_, nullptr);
+            device_ = VK_NULL_HANDLE;
+            return false;
+        }
         vkGetDeviceQueue(device_, queueFamily_, 0, &queue_);
         VkSemaphoreTypeCreateInfo type = {};
         type.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
@@ -7157,7 +7180,7 @@ private:
         main_.owner = this;
         main_.implicit = true;
         main_.pools = &descriptorPools_[0];
-        memory_.init(physicalDevice_, device_, caps_.bufferAddress);
+        memory_.init(*this, physicalDevice_, device_, caps_.bufferAddress);
         VkPhysicalDeviceMemoryProperties memory = {};
         vkGetPhysicalDeviceMemoryProperties(physicalDevice_, &memory);
         for (std::uint32_t i = 0; i < memory.memoryTypeCount; ++i)

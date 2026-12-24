@@ -57,6 +57,16 @@ def push_bindings(reflection, glsl, vulkan_only, source):
     return out
 
 
+# As drop_unused_samplers in cmake/ShaderHeader.cmake.
+def drop_unused_samplers(text):
+    declaration = r"(?:layout\([^)\n]*\) )?uniform (?:[a-z]+p )?[iu]?sampler[A-Za-z0-9]+ (\w+)[^;\n]*;\n"
+
+    def keep(match):
+        return match.group(0) if re.search(r"\b%s\b" % match.group(1), text[match.end():]) else ""
+
+    return re.sub(declaration, keep, text)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--glslang", required=True)
@@ -114,6 +124,7 @@ def main():
         inner = None
         if not vulkan_only:
             glsl = run([a.cross, spv, "--no-es", "--version", "460"], a.source + ": GLSL 460")
+            glsl = drop_unused_samplers(glsl)
         bindings += push_bindings(reflection, glsl, vulkan_only, a.source)
         spec_kinds = {"float": SPEC_FLOAT, "int": SPEC_INT, "uint": SPEC_UINT, "bool": SPEC_BOOL}
         for c in reflection.get("specialization_constants", []):
@@ -127,6 +138,7 @@ def main():
                 text = try_run([a.cross, spv, "--es", "--version", str(version)] + fixup)
                 if text is None:
                     continue
+                text = drop_unused_samplers(text)
                 if mode == "geom":
                     text = text.replace("EmitVertex();", EMIT_FIXUP)
                 if mode == "frag" and re.search(r"index = 1\)", text):
@@ -134,6 +146,8 @@ def main():
                 essl[version] = text
             if mode in ("vert", "tese"):
                 inner = try_run([a.cross, spv, "--es", "--version", "320"])
+                if inner is not None:
+                    inner = drop_unused_samplers(inner)
         spirv = pathlib.Path(spv).read_bytes()
 
     out = bytearray(b"ZPS2")

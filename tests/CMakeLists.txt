@@ -16,7 +16,7 @@ if(PRISMA_OPENGL AND TARGET platform AND PRISMA_SHADER_TOOLS AND NOT WIN32)
     shaders/textured.vert shaders/textured.frag shaders/scaled.frag
     shaders/two_targets.frag shaders/instanced.vert shaders/instanced.frag shaders/index_probe.vert
     shaders/no_buffer.vert shaders/array.frag shaders/cube.frag shaders/volume.frag
-    shaders/lod.frag shaders/shadow.frag shaders/cube_array.frag
+    shaders/lod.frag shaders/shadow.vert shaders/shadow.frag shaders/cube_array.frag
     shaders/fill.comp shaders/vertices.comp shaders/storage.frag
     shaders/limits.frag shaders/blocks.frag shaders/count.frag shaders/points.geom shaders/adjacency.geom shaders/notch.tesc shaders/notch.tese
     shaders/vary.vert shaders/vary_tri.tesc shaders/vary_tri.tese shaders/vary_quad.tesc shaders/vary_quad.tese
@@ -42,6 +42,7 @@ if(PRISMA_OPENGL AND TARGET platform AND PRISMA_SHADER_TOOLS AND NOT WIN32)
     shaders/textured.frag shaders/fill.comp)
   if(PRISMA_VULKAN)
     target_compile_definitions(bench_driver PRIVATE PRISMA_TEST_VULKAN)
+    target_link_libraries(bench_driver PRIVATE Vulkan::Vulkan)
   endif()
   add_test(NAME gl_driver COMMAND test_driver headless)
   set_tests_properties(gl_driver PROPERTIES LABELS gpu)
