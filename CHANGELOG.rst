@@ -16,6 +16,8 @@ Next
   logs a message when it falls back to a CPU device because the graphics card cannot
   present to the window.
 * ``Caps::windowFragCoordFromTop`` tells which way ``gl_FragCoord.y`` runs in the window.
+* Vulkan images and buffers over 16 MiB get their own memory. Before, 2048x2048 images with
+  mips left a third of each 64 MiB block unused.
 
 v0.1.0
 ------
