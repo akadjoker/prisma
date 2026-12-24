@@ -660,23 +660,37 @@ int linearToSrgb(double value)
 
 void checkOddMipmaps(Driver* driver)
 {
-    const std::uint32_t sizes[2][2] = { { 45, 45 }, { 80, 45 } };
-    for (const auto& size: sizes)
+    struct Case
     {
-        const std::uint32_t width = size[0];
-        const std::uint32_t height = size[1];
+        TextureType type;
+        std::uint32_t width;
+        std::uint32_t height;
+        std::uint32_t layers;
+    };
+    const Case cases[] = { { TextureType::Texture2D, 45, 45, 1 },
+        { TextureType::Texture2D, 80, 45, 1 }, { TextureType::Texture2D, 45, 80, 1 },
+        { TextureType::Texture2D, 1, 45, 1 }, { TextureType::Texture2DArray, 80, 45, 3 },
+        { TextureType::TextureCube, 45, 45, 6 } };
+    for (const Case& item: cases)
+    {
+        const std::uint32_t width = item.width;
+        const std::uint32_t height = item.height;
         ct::Vector<unsigned char> texels;
-        texels.resize(width * height * 4);
-        for (std::uint32_t y = 0; y < height; ++y)
-            for (std::uint32_t x = 0; x < width; ++x)
-            {
-                unsigned char* texel = texels.data() + (y * width + x) * 4;
-                texel[0] = static_cast<unsigned char>(x * 3);
-                texel[1] = static_cast<unsigned char>(y * 5);
-                texel[2] = static_cast<unsigned char>((x + y) * 2);
-                texel[3] = 255;
-            }
+        texels.resize(width * height * 4 * item.layers);
+        for (std::uint32_t layer = 0; layer < item.layers; ++layer)
+            for (std::uint32_t y = 0; y < height; ++y)
+                for (std::uint32_t x = 0; x < width; ++x)
+                {
+                    unsigned char* texel =
+                            texels.data() + ((layer * height + y) * width + x) * 4;
+                    texel[0] = static_cast<unsigned char>(x * 3 + layer);
+                    texel[1] = static_cast<unsigned char>(y * 3 + layer * 2);
+                    texel[2] = static_cast<unsigned char>((x + y) * 2);
+                    texel[3] = 255;
+                }
         TextureDesc desc;
+        desc.type = item.type;
+        desc.depth = item.type == TextureType::Texture2DArray ? item.layers : 1;
         desc.format = TextureFormat::RGBA8;
         desc.width = width;
         desc.height = height;
@@ -688,7 +702,7 @@ void checkOddMipmaps(Driver* driver)
         CHECK(texture.valid());
         driver->generateMipmaps(texture);
         CHECK(messages == 0);
-        const std::uint32_t outWidth = width / 2;
+        const std::uint32_t outWidth = width > 1 ? width / 2 : 1;
         const std::uint32_t outHeight = height / 2;
         ct::Vector<unsigned char> mip;
         mip.resize(outWidth * outHeight * 4);
@@ -698,36 +712,109 @@ void checkOddMipmaps(Driver* driver)
         Rect rect;
         rect.width = outWidth;
         rect.height = outHeight;
-        CHECK(driver->readPixels(target, rect, mip.data()));
         std::uint32_t wrong = 0;
-        for (std::uint32_t y = 0; y < outHeight; ++y)
-            for (std::uint32_t x = 0; x < outWidth; ++x)
-            {
-                const float sx = (x + 0.5f) * width / outWidth - 0.5f;
-                const float sy = (y + 0.5f) * height / outHeight - 0.5f;
-                int x0 = static_cast<int>(sx < 0 ? -1.0f : sx);
-                int y0 = static_cast<int>(sy < 0 ? -1.0f : sy);
-                const float fx = sx - x0;
-                const float fy = sy - y0;
-                const int xs[2] = { x0 < 0 ? 0 : x0,
-                    x0 + 1 >= static_cast<int>(width) ? static_cast<int>(width) - 1 : x0 + 1 };
-                const int ys[2] = { y0 < 0 ? 0 : y0,
-                    y0 + 1 >= static_cast<int>(height) ? static_cast<int>(height) - 1 : y0 + 1 };
-                for (int c = 0; c < 3; ++c)
+        for (std::uint32_t layer = 0; layer < item.layers; ++layer)
+        {
+            target.layer = layer;
+            CHECK(driver->readPixels(target, rect, mip.data()));
+            const unsigned char* source = texels.data() + layer * width * height * 4;
+            for (std::uint32_t y = 0; y < outHeight; ++y)
+                for (std::uint32_t x = 0; x < outWidth; ++x)
                 {
-                    const float top = texels[(ys[0] * width + xs[0]) * 4 + c] * (1 - fx) +
-                                      texels[(ys[0] * width + xs[1]) * 4 + c] * fx;
-                    const float bottom = texels[(ys[1] * width + xs[0]) * 4 + c] * (1 - fx) +
-                                         texels[(ys[1] * width + xs[1]) * 4 + c] * fx;
-                    const float expected = top * (1 - fy) + bottom * fy;
-                    const float difference = mip[(y * outWidth + x) * 4 + c] - expected;
-                    if (difference < -1.5f || difference > 1.5f) ++wrong;
+                    const float sx = (x + 0.5f) * width / outWidth - 0.5f;
+                    const float sy = (y + 0.5f) * height / outHeight - 0.5f;
+                    int x0 = static_cast<int>(sx < 0 ? -1.0f : sx);
+                    int y0 = static_cast<int>(sy < 0 ? -1.0f : sy);
+                    const float fx = sx - x0;
+                    const float fy = sy - y0;
+                    const int xs[2] = { x0 < 0 ? 0 : x0,
+                        x0 + 1 >= static_cast<int>(width) ? static_cast<int>(width) - 1 : x0 + 1 };
+                    const int ys[2] = { y0 < 0 ? 0 : y0,
+                        y0 + 1 >= static_cast<int>(height) ? static_cast<int>(height) - 1 : y0 + 1 };
+                    for (int c = 0; c < 3; ++c)
+                    {
+                        const float top = source[(ys[0] * width + xs[0]) * 4 + c] * (1 - fx) +
+                                          source[(ys[0] * width + xs[1]) * 4 + c] * fx;
+                        const float bottom = source[(ys[1] * width + xs[0]) * 4 + c] * (1 - fx) +
+                                             source[(ys[1] * width + xs[1]) * 4 + c] * fx;
+                        const float expected = top * (1 - fy) + bottom * fy;
+                        const float difference = mip[(y * outWidth + x) * 4 + c] - expected;
+                        if (difference < -1.5f || difference > 1.5f) ++wrong;
+                    }
                 }
-            }
-        if (wrong) printf("odd mip %ux%u: %u wrong channels\n", width, height, wrong);
+        }
+        if (wrong)
+            printf("odd mip type %d %ux%u: %u wrong channels\n", static_cast<int>(item.type), width,
+                    height, wrong);
         CHECK(wrong == 0);
         driver->destroy(texture);
     }
+}
+
+void checkMipmapsInsidePass(Driver* driver)
+{
+    TextureDesc targetDesc;
+    targetDesc.width = 8;
+    targetDesc.height = 8;
+    targetDesc.usage = kTextureRenderTarget | kTextureSampled;
+    const TextureHandle target = driver->createTexture(targetDesc);
+    const ShaderHandle vertex = makeShader(driver, no_buffer_vert);
+    const ShaderHandle fragment = makeShader(driver, red_frag);
+    PipelineDesc pipelineDesc;
+    pipelineDesc.vertexShader = vertex;
+    pipelineDesc.fragmentShader = fragment;
+    pipelineDesc.targets.window = false;
+    pipelineDesc.targets.colors[0] = TextureFormat::RGBA8;
+    pipelineDesc.targets.colorCount = 1;
+    const PipelineHandle pipeline = driver->createPipeline(pipelineDesc);
+    CHECK(pipeline.valid());
+
+    unsigned char texels[8 * 8 * 4];
+    memset(texels, 90, sizeof(texels));
+    TextureDesc desc;
+    desc.width = 8;
+    desc.height = 8;
+    desc.mipLevels = 0;
+    desc.data = texels;
+    desc.generateMipmaps = true;
+
+    RenderPassDesc pass;
+    pass.colors[0].texture = target;
+    pass.colorCount = 1;
+    driver->beginRenderPass(pass);
+    Rect left;
+    left.width = 4;
+    left.height = 8;
+    driver->setScissor(left);
+    const TextureHandle texture = driver->createTexture(desc);
+    CHECK(texture.valid());
+    driver->bindPipeline(pipeline);
+    driver->draw(3, 0);
+    driver->endRenderPass();
+
+    unsigned char pixels[8 * 8 * 4] = {};
+    Rect whole;
+    whole.width = 8;
+    whole.height = 8;
+    RenderTarget source;
+    source.texture = target;
+    CHECK(driver->readPixels(source, whole, pixels));
+    CHECK(pixels[0] == 255);
+    CHECK(pixels[3 * 4] == 255);
+    CHECK(pixels[4 * 4] == 0);
+
+    unsigned char mip[4] = {};
+    source.texture = texture;
+    source.mip = 3;
+    whole.width = 1;
+    whole.height = 1;
+    CHECK(driver->readPixels(source, whole, mip));
+    CHECK(mip[0] == 90);
+    driver->destroy(texture);
+    driver->destroy(pipeline);
+    driver->destroy(vertex);
+    driver->destroy(fragment);
+    driver->destroy(target);
 }
 
 void checkSrgbMipmaps(Driver* driver)
@@ -4651,6 +4738,7 @@ int main(int argc, char** argv)
         checkRegionHeights(driver);
         checkSrgbMipmaps(driver);
         checkOddMipmaps(driver);
+        checkMipmapsInsidePass(driver);
         checkSameImageCopy(driver);
 
         {

@@ -1500,7 +1500,7 @@ public:
                 uploadLevel(texture, 0, i, static_cast<const char*>(desc.data) + i * imageBytes);
             if (desc.generateMipmaps && texture.mipLevels > 1 &&
                     canGenerateMipmaps(desc.format, caps_.floatLinearFiltering))
-                glGenerateMipmap(texture.target);
+                buildMipmaps(texture);
         }
         label(GL_TEXTURE, texture.id, desc.debugName);
         texture.storage = texture.id;
@@ -1643,7 +1643,7 @@ public:
         }
         if (texture->mipLevels < 2) return;
         bindForEdit(*texture);
-        glGenerateMipmap(texture->target);
+        buildMipmaps(*texture);
     }
 
     void copyTexture(const TextureCopy& copy) override
@@ -4339,6 +4339,67 @@ private:
             if (texture) restoreMipRange(*texture);
         }
         restrictedTextures_.clear();
+    }
+
+    // The driver picks glGenerateMipmap's filter; linear blits match the Vulkan backend.
+    void buildMipmaps(const GLTexture& texture)
+    {
+        if (texture.type == TextureType::Texture3D || !blitMipmaps(texture))
+            glGenerateMipmap(texture.target);
+    }
+
+    // False when the format cannot be attached to a framebuffer.
+    bool blitMipmaps(const GLTexture& texture)
+    {
+        GLint passBinding = 0;
+        bool passScissor = false;
+        if (passActive_)
+        {
+            glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &passBinding);
+            passScissor = glIsEnabled(GL_SCISSOR_TEST) == GL_TRUE;
+        }
+        if (!copyFramebuffers_[0]) glGenFramebuffers(2, copyFramebuffers_);
+        state_.scissorTest(false);
+        state_.framebufferSrgb(true);
+
+        bool complete = true;
+        for (std::uint32_t mip = 1; mip < texture.mipLevels && complete; ++mip)
+        {
+            const GLint width = static_cast<GLint>(mipSize(texture.width, mip - 1));
+            const GLint height = static_cast<GLint>(mipSize(texture.height, mip - 1));
+            const GLint outWidth = static_cast<GLint>(mipSize(texture.width, mip));
+            const GLint outHeight = static_cast<GLint>(mipSize(texture.height, mip));
+            const std::uint32_t layers = layerCount(texture, mip);
+            for (std::uint32_t layer = 0; layer < layers && complete; ++layer)
+            {
+                RenderTarget target;
+                target.layer = layer;
+                target.mip = mip - 1;
+                state_.bindFramebuffer(copyFramebuffers_[0]);
+                attach(GL_COLOR_ATTACHMENT0, texture, target);
+                target.mip = mip;
+                state_.bindFramebuffer(copyFramebuffers_[1]);
+                attach(GL_COLOR_ATTACHMENT0, texture, target);
+                complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+                if (!complete) break;
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, copyFramebuffers_[0]);
+                glBlitFramebuffer(0, 0, width, height, 0, 0, outWidth, outHeight,
+                        GL_COLOR_BUFFER_BIT, GL_LINEAR);
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, copyFramebuffers_[1]);
+            }
+        }
+        for (GLuint framebuffer: copyFramebuffers_)
+        {
+            state_.bindFramebuffer(framebuffer);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+        }
+        if (passActive_)
+        {
+            state_.bindFramebuffer(static_cast<GLuint>(passBinding));
+            state_.framebufferSrgb(passOffscreen_);
+            state_.scissorTest(passScissor);
+        }
+        return complete;
     }
 
     void bindForEdit(const GLTexture& texture)
