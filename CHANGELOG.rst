@@ -9,6 +9,13 @@ Next
   ``DriverType::Vulkan`` returns null with ``DriverError::LoaderFailed``.
 * A ``sampler2DShadow`` that one stage only declares no longer breaks the link of an
   OpenGL pipeline: samplers a stage never reads are left out of its GLSL.
+* ``gl_PointCoord`` runs the same way on OpenGL and Vulkan also when drawing into a
+  texture; there Vulkan drew sprites upside down.
+* ``QueryType::Samples`` (``Caps::sampleQueries``) counts the samples that passed.
+* ``Caps::deviceName``, ``deviceVendor`` and ``softwareDevice`` tell what draws. Vulkan
+  logs a message when it falls back to a CPU device because the graphics card cannot
+  present to the window.
+* ``Caps::windowFragCoordFromTop`` tells which way ``gl_FragCoord.y`` runs in the window.
 
 v0.1.0
 ------

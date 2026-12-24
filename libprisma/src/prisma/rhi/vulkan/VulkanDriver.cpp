@@ -1,6 +1,7 @@
 #include "prisma/rhi/Driver.h"
 #include "prisma/rhi/Format.h"
 #include "prisma/rhi/HandleCast.h"
+#include "prisma/rhi/vulkan/PointCoord.h"
 #include "prisma/rhi/vulkan/VulkanFunctions.h"
 #include "prisma/rhi/vulkan/VulkanMemory.h"
 
@@ -92,6 +93,8 @@ struct VulkanBuffer
 struct VulkanShader
 {
     VkShaderModule module = VK_NULL_HANDLE;
+    // The same shader for pipelines that draw into textures, when it reads gl_PointCoord.
+    VkShaderModule textureModule = VK_NULL_HANDLE;
     ShaderStage stage = ShaderStage::Vertex;
     std::uint32_t slotCount[4] = {};
     std::uint32_t slots[4][PipelineDesc::kMaxTextures] = {};
@@ -236,6 +239,23 @@ struct ComputeAccess
 const std::uint64_t kAnyBuffer = 1;
 const ComputeAccess kAnyAccess = { kAnyBuffer, ~0u };
 const std::uint32_t kCapabilityPhysicalStorageBufferAddresses = 5347;
+
+const char* vendorName(std::uint32_t id)
+{
+    switch (id)
+    {
+        case 0x1002: return "AMD";
+        case 0x1010: return "Imagination";
+        case 0x106B: return "Apple";
+        case 0x10DE: return "NVIDIA";
+        case 0x13B5: return "ARM";
+        case 0x1414: return "Microsoft";
+        case 0x5143: return "Qualcomm";
+        case 0x8086: return "Intel";
+        case 0x10005: return "Mesa";
+        default: return "";
+    }
+}
 
 bool usesCapability(const std::uint32_t* words, std::uint32_t count, std::uint32_t capability)
 {
@@ -1060,7 +1080,10 @@ public:
                 memory_.free(accel.storage.allocation);
             }
             for (VulkanShader& shader: shaders_)
+            {
                 vkDestroyShaderModule(device_, shader.module, nullptr);
+                vkDestroyShaderModule(device_, shader.textureModule, nullptr);
+            }
             for (VulkanBuffer& buffer: buffers_)
             {
                 for (std::uint32_t i = 0; i < buffer.versionCount; ++i)
@@ -1618,6 +1641,21 @@ public:
             return ShaderHandle();
         }
         setName(VK_OBJECT_TYPE_SHADER_MODULE, (std::uint64_t) shader.module, desc.debugName);
+        ct::Vector<std::uint32_t> mirrored;
+        if (desc.stage == ShaderStage::Fragment &&
+                mirrorPointCoord(info.pCode, desc.spirvSize / 4, &mirrored))
+        {
+            info.codeSize = mirrored.size() * 4;
+            info.pCode = mirrored.data();
+            if (vkCreateShaderModule(device_, &info, nullptr, &shader.textureModule) != VK_SUCCESS)
+            {
+                log("createShader: could not create the shader module");
+                vkDestroyShaderModule(device_, shader.module, nullptr);
+                return ShaderHandle();
+            }
+            setName(VK_OBJECT_TYPE_SHADER_MODULE, (std::uint64_t) shader.textureModule,
+                    desc.debugName);
+        }
         return handleCast<ShaderHandle>(shaders_.insert(shader));
     }
 
@@ -1696,7 +1734,9 @@ public:
         {
             stages[stageCount].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
             stages[stageCount].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-            stages[stageCount].module = fragment->module;
+            stages[stageCount].module = !desc.targets.window && fragment->textureModule
+                                                  ? fragment->textureModule
+                                                  : fragment->module;
             stages[stageCount].pName = "main";
             ++stageCount;
         }
@@ -2369,6 +2409,7 @@ public:
         const VulkanShader* shader = shaders_.get(slot);
         if (!shader) return;
         vkDestroyShaderModule(device_, shader->module, nullptr);
+        vkDestroyShaderModule(device_, shader->textureModule, nullptr);
         shaders_.erase(slot);
     }
 
@@ -2433,7 +2474,8 @@ public:
     QueryHandle createQuery(QueryType type) override
     {
         const bool time = type == QueryType::Time;
-        if ((time && !caps_.timerQueries) || (!time && !caps_.occlusionQueries))
+        if ((time && !caps_.timerQueries) || (!time && !caps_.occlusionQueries) ||
+                (type == QueryType::Samples && !caps_.sampleQueries))
             return QueryHandle();
 
         VulkanQuery query;
@@ -2469,7 +2511,7 @@ public:
         const QuerySlotHandle slot = handleCast<QuerySlotHandle>(handle);
         const VulkanQuery* query = queries_.get(slot);
         if (!query) return;
-        if (query->active >= 0 && query->type == QueryType::Occlusion) endQuery(handle);
+        if (query->active >= 0 && query->type != QueryType::Time) endQuery(handle);
         for (std::uint32_t i = 0; i < kQuerySlots; ++i)
         {
             Garbage item;
@@ -2487,7 +2529,7 @@ public:
         if (onList("beginQuery: not on a command list, only on the frame list")) return;
         VulkanQuery* query = queries_.get(handleCast<QuerySlotHandle>(handle));
         if (!query || !frameReady_ || query->active >= 0 ||
-                (query->type == QueryType::Occlusion && (!rec.passActive_ || rec.occlusionActive_)))
+                (query->type != QueryType::Time && (!rec.passActive_ || rec.occlusionActive_)))
         {
             log("beginQuery: invalid or already open query, or an occlusion query outside a "
                 "render pass");
@@ -2514,10 +2556,11 @@ public:
 
         VkCommandBuffer commands = cmd(rec);
         const std::uint32_t index = query->slots[slot];
-        if (query->type == QueryType::Occlusion)
+        if (query->type != QueryType::Time)
         {
             vkResetQueryPool(device_, occlusionPool_, index, 1);
-            vkCmdBeginQuery(commands, occlusionPool_, index, 0);
+            vkCmdBeginQuery(commands, occlusionPool_, index,
+                    query->type == QueryType::Samples ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
             rec.occlusionActive_ = true;
             rec.openOcclusion_ = handle;
         }
@@ -2544,7 +2587,7 @@ public:
 
         VkCommandBuffer commands = cmd(rec);
         const std::uint32_t index = query->slots[slot];
-        if (query->type == QueryType::Occlusion)
+        if (query->type != QueryType::Time)
         {
             vkCmdEndQuery(commands, occlusionPool_, index);
             rec.occlusionActive_ = false;
@@ -2604,7 +2647,7 @@ public:
                         static_cast<double>((data[2] - data[0]) & timestampMask_) *
                         timestampPeriod_);
             else
-                *result = data[0] ? 1 : 0;
+                *result = query->type == QueryType::Samples ? data[0] : (data[0] ? 1 : 0);
         }
         if (found) query->sequence[bestSlot] = 0;
         return found;
@@ -6780,6 +6823,7 @@ private:
         vkEnumeratePhysicalDevices(instance_, &count, devices.data());
 
         int bestScore = -1;
+        VkPhysicalDeviceProperties skippedDevice = {};
         for (std::uint32_t d = 0; d < count; ++d)
         {
             VkPhysicalDeviceProperties properties;
@@ -6812,11 +6856,16 @@ private:
                             &presents);
                 if ((families[f].queueFlags & VK_QUEUE_GRAPHICS_BIT) && presents) family = f;
             }
-            if (family == familyCount) continue;
+            const bool cpu = properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+            if (family == familyCount)
+            {
+                if (!cpu) skippedDevice = properties;
+                continue;
+            }
 
-            int score = 0;
-            if (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) score = 2;
-            if (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) score = 1;
+            int score = cpu ? 0 : 1;
+            if (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) score = 3;
+            if (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) score = 2;
             if (score > bestScore)
             {
                 bestScore = score;
@@ -6828,6 +6877,10 @@ private:
                 timestampMask_ = families[family].timestampValidBits >= 64
                                          ? ~0ull
                                          : (1ull << families[family].timestampValidBits) - 1;
+                caps_.softwareDevice = cpu;
+                snprintf(caps_.deviceName, sizeof(caps_.deviceName), "%s", properties.deviceName);
+                snprintf(caps_.deviceVendor, sizeof(caps_.deviceVendor), "%s",
+                        vendorName(properties.vendorID));
                 caps_.versionMajor = VK_API_VERSION_MAJOR(properties.apiVersion);
                 caps_.versionMinor = VK_API_VERSION_MINOR(properties.apiVersion);
                 caps_.maxTextureSize = properties.limits.maxImageDimension2D;
@@ -6899,6 +6952,8 @@ private:
                         properties.limits.maxPerStageDescriptorStorageImages;
                 caps_.compressedTextureCopy = true;
                 caps_.occlusionQueries = features12.hostQueryReset;
+                caps_.sampleQueries =
+                        caps_.occlusionQueries && features.features.occlusionQueryPrecise;
                 caps_.timerQueries =
                         features12.hostQueryReset && properties.limits.timestampComputeAndGraphics;
                 timestampPeriod_ = properties.limits.timestampPeriod;
@@ -6919,6 +6974,15 @@ private:
             log("Vulkan: no device with Vulkan 1.3, dynamic rendering and presentation");
             return false;
         }
+        if (caps_.softwareDevice && skippedDevice.apiVersion != 0)
+        {
+            char text[640];
+            snprintf(text, sizeof(text),
+                    "Vulkan: %s cannot present to this window, drawing on the CPU with %s",
+                    skippedDevice.deviceName, caps_.deviceName);
+            log(text);
+        }
+        caps_.windowFragCoordFromTop = true;
         caps_.compute = true;
         caps_.textureViews = true;
         caps_.indirectDraw = true;
@@ -7111,6 +7175,7 @@ private:
         }
 
         VkPhysicalDeviceFeatures enabled = {};
+        enabled.occlusionQueryPrecise = caps_.sampleQueries;
         enabled.samplerAnisotropy = caps_.maxAnisotropy > 1.0f;
         enabled.fillModeNonSolid = caps_.wireframe;
         enabled.depthClamp = caps_.depthClamp;
