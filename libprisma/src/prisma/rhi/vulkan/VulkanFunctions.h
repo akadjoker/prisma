@@ -105,6 +105,7 @@
     X(GetDeviceQueue)                                                                              \
     X(GetFenceStatus)                                                                              \
     X(GetImageMemoryRequirements)                                                                  \
+    X(GetImageMemoryRequirements2)                                                                 \
     X(GetPipelineCacheData)                                                                        \
     X(GetQueryPoolResults)                                                                         \
     X(MapMemory)                                                                                   \

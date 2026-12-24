@@ -43,6 +43,7 @@ Usage flag                 Meaning
 ``kTextureRenderTarget``   Drawn into
 ``kTextureStorage``        Read and written by shaders
 ``kTextureTransient``      Contents exist only inside a render pass
+``kTextureAliasable``      Others may share its memory (see below)
 =========================  ====================================================
 
 A transient texture is a render target with one mip and no data; its passes never
@@ -78,8 +79,9 @@ Shared memory
 
 ``TextureDesc::alias`` places a render target or storage texture in the memory of
 another, for textures used in different parts of a frame. Writing one makes the
-contents of the other undefined. Without ``Caps::memoryAliasing`` each texture has
-its own memory, with the same rules.
+contents of the other undefined. Create the first one with ``kTextureAliasable``.
+Without that flag or ``Caps::memoryAliasing`` each texture has its own memory, with
+the same rules.
 
 Preparing from another thread
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

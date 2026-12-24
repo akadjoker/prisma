@@ -2123,6 +2123,7 @@ public:
                 "generation or view formats");
             return false;
         }
+        if (source->allocation.own) return buildTexture(desc, texture);
         std::uint32_t group = source->aliasGroup;
         if (!group)
         {
@@ -4472,11 +4473,10 @@ private:
             return false;
         }
 
-        VkMemoryRequirements requirements;
-        vkGetImageMemoryRequirements(device_, texture.image, &requirements);
-
         if (borrowed)
         {
+            VkMemoryRequirements requirements;
+            vkGetImageMemoryRequirements(device_, texture.image, &requirements);
             const bool fits = requirements.size <= borrowed->size &&
                               borrowed->offset % requirements.alignment == 0 &&
                               (requirements.memoryTypeBits & (1u << borrowed->type));
@@ -4494,12 +4494,14 @@ private:
             return false;
         }
         const bool lazy = transient &&
-                          memory_.allocate(requirements,
+                          memory_.allocateImage(texture.image,
                                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
                                           VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT,
-                                  VulkanMemoryKind::Image, &texture.allocation);
-        if ((!lazy && !memory_.allocate(requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                              VulkanMemoryKind::Image, &texture.allocation)) ||
+                                  true, &texture.allocation);
+        const bool shared = !(target || (desc.usage & kTextureStorage)) ||
+                            (desc.usage & kTextureAliasable);
+        if ((!lazy && !memory_.allocateImage(texture.image, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                              shared, &texture.allocation)) ||
                 vkBindImageMemory(device_, texture.image, texture.allocation.memory,
                         texture.allocation.offset) != VK_SUCCESS ||
                 !createFullView(texture))
@@ -7522,10 +7524,8 @@ private:
         if (vkCreateImage(device_, &image, nullptr, &window_->depthImage) != VK_SUCCESS)
             return false;
 
-        VkMemoryRequirements requirements;
-        vkGetImageMemoryRequirements(device_, window_->depthImage, &requirements);
-        if (!memory_.allocate(requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                    VulkanMemoryKind::Image, &window_->depthAllocation) ||
+        if (!memory_.allocateImage(window_->depthImage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false,
+                    &window_->depthAllocation) ||
                 vkBindImageMemory(device_, window_->depthImage, window_->depthAllocation.memory,
                         window_->depthAllocation.offset) != VK_SUCCESS)
             return false;
@@ -7623,10 +7623,8 @@ private:
             image.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
             image.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
             if (vkCreateImage(device_, &image, nullptr, &target.image) != VK_SUCCESS) return false;
-            VkMemoryRequirements requirements;
-            vkGetImageMemoryRequirements(device_, target.image, &requirements);
-            if (!memory_.allocate(requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                        VulkanMemoryKind::Image, &target.allocation) ||
+            if (!memory_.allocateImage(target.image, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false,
+                        &target.allocation) ||
                     vkBindImageMemory(device_, target.image, target.allocation.memory,
                             target.allocation.offset) != VK_SUCCESS)
             {

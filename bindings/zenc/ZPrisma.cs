@@ -59,6 +59,7 @@ static class ZP
     public const int ZP_TEXTURE_RENDER_TARGET = 2;
     public const int ZP_TEXTURE_STORAGE = 4;
     public const int ZP_TEXTURE_TRANSIENT = 8;
+    public const int ZP_TEXTURE_ALIASABLE = 16;
     public const int ZP_TEXTURE_2D = 0;
     public const int ZP_TEXTURE_2D_ARRAY = 1;
     public const int ZP_TEXTURE_CUBE = 2;

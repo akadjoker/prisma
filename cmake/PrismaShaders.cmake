@@ -8,6 +8,7 @@ endif()
 find_program(PRISMA_GLSLANG NAMES glslangValidator glslang
              HINTS ${Vulkan_GLSLANG_VALIDATOR_EXECUTABLE})
 find_program(PRISMA_SPIRV_CROSS spirv-cross)
+find_program(PRISMA_SPIRV_OPT spirv-opt)
 option(PRISMA_SHADER_ESSL "Embed the OpenGL ES sources in the shader headers" ON)
 
 set(PRISMA_SPIRV_CROSS_COMMAND ${PRISMA_SPIRV_CROSS})
@@ -46,6 +47,7 @@ function(prisma_shaders target)
       COMMAND ${CMAKE_COMMAND}
               -DGLSLANG=${PRISMA_GLSLANG}
               -DSPIRV_CROSS=${PRISMA_SPIRV_CROSS_COMMAND}
+              -DSPIRV_OPT=${PRISMA_SPIRV_OPT}
               -DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}/${shader}
               -DWORK=${directory}/${name}
               -DNAME=${variable}
@@ -82,6 +84,7 @@ function(prisma_shader_variant target)
     COMMAND ${CMAKE_COMMAND}
             -DGLSLANG=${PRISMA_GLSLANG}
             -DSPIRV_CROSS=${PRISMA_SPIRV_CROSS_COMMAND}
+            -DSPIRV_OPT=${PRISMA_SPIRV_OPT}
             -DSOURCE=${source}
             -DSTAGE=${stage}
             -DDEFINES=${defines}

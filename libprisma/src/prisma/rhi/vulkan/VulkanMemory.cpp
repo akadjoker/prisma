@@ -41,7 +41,7 @@ std::uint32_t VulkanMemory::findType(std::uint32_t typeBits, VkMemoryPropertyFla
 }
 
 bool VulkanMemory::createBlock(VkDeviceSize size, std::uint32_t type, VulkanMemoryKind kind,
-        bool dedicated, Block* block) const
+        bool dedicated, Block* block, VkImage image) const
 {
     block->memory = VK_NULL_HANDLE;
     block->size = size;
@@ -59,6 +59,10 @@ bool VulkanMemory::createBlock(VkDeviceSize size, std::uint32_t type, VulkanMemo
     flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
     flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
     if (deviceAddress_ && kind == VulkanMemoryKind::Buffer) info.pNext = &flags;
+    VkMemoryDedicatedAllocateInfo owner = {};
+    owner.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+    owner.image = image;
+    if (image) info.pNext = &owner;
     if (functions_->vkAllocateMemory(device_, &info, nullptr, &block->memory) != VK_SUCCESS)
         return false;
     heapBytes_[properties_.memoryTypes[type].heapIndex].fetch_add(size);
@@ -91,6 +95,7 @@ void VulkanMemory::fill(const Block& block, std::uint64_t offset, VkDeviceSize s
     allocation->mapped = block.mapped ? static_cast<char*>(block.mapped) + offset : nullptr;
     allocation->block = block.id;
     allocation->type = block.type;
+    allocation->own = false;
 }
 
 bool VulkanMemory::takeFromBlocks(std::uint32_t type, VulkanMemoryKind kind,
@@ -126,6 +131,44 @@ bool VulkanMemory::allocate(const VkMemoryRequirements& requirements, VkMemoryPr
         flags &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         typeBits = requirements.memoryTypeBits;
     }
+}
+
+bool VulkanMemory::allocateImage(VkImage image, VkMemoryPropertyFlags wanted, bool shared,
+        VulkanAllocation* allocation)
+{
+    VkMemoryDedicatedRequirements own = {};
+    own.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
+    VkMemoryRequirements2 needs = {};
+    needs.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+    needs.pNext = &own;
+    VkImageMemoryRequirementsInfo2 query = {};
+    query.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2;
+    query.image = image;
+    functions_->vkGetImageMemoryRequirements2(device_, &query, &needs);
+    const VkMemoryRequirements& requirements = needs.memoryRequirements;
+    if ((own.requiresDedicatedAllocation || (own.prefersDedicatedAllocation && !shared)) &&
+            allocateOwn(image, requirements, wanted, allocation))
+        return true;
+    return allocate(requirements, wanted, VulkanMemoryKind::Image, allocation);
+}
+
+bool VulkanMemory::allocateOwn(VkImage image, const VkMemoryRequirements& requirements,
+        VkMemoryPropertyFlags wanted, VulkanAllocation* allocation)
+{
+    const std::uint32_t type = findType(requirements.memoryTypeBits, wanted);
+    Block block;
+    if (type == UINT32_MAX || !createBlock(requirements.size, type, VulkanMemoryKind::Image, true,
+                                      &block, image))
+        return false;
+    ct::LockGuard guard(mutex_);
+    block.id = nextId_++;
+    std::uint64_t offset = 0;
+    blocks_.push_back(block);
+    ranges_.add(block.id, block.size);
+    ranges_.take(block.id, block.size, 1, &offset);
+    fill(block, offset, block.size, allocation);
+    allocation->own = true;
+    return true;
 }
 
 bool VulkanMemory::allocateOfType(std::uint32_t type, const VkMemoryRequirements& requirements,

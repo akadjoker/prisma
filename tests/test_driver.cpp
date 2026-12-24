@@ -1791,6 +1791,17 @@ void checkAliasing(Driver* driver, PlatformWindow* window)
     desc.height = 512;
     desc.format = TextureFormat::RGBA8;
     desc.usage = kTextureSampled | kTextureRenderTarget;
+    const TextureHandle alone = driver->createTexture(desc);
+    desc.alias = alone;
+    const TextureHandle guest = driver->createTexture(desc);
+    CHECK(alone.valid() && guest.valid());
+    CHECK(clearAndRead(driver, window, alone, 1.0f, 0.0f, 0.0f));
+    CHECK(clearAndRead(driver, window, guest, 0.0f, 1.0f, 0.0f));
+    driver->destroy(alone);
+    CHECK(clearAndRead(driver, window, guest, 0.0f, 0.0f, 1.0f));
+    driver->destroy(guest);
+    desc.alias = TextureHandle();
+    desc.usage |= kTextureAliasable;
     const TextureHandle first = driver->createTexture(desc);
     const MemoryUsage before = driver->memoryUsage();
     desc.alias = first;

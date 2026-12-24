@@ -249,7 +249,10 @@ enum TextureUsage : std::uint32_t
     // resolved, a depth buffer used once): usage kTextureRenderTarget | kTextureTransient, one
     // mip, no data. Its passes never load it, and nothing else may read or write it. On tiled
     // GPUs it takes no memory (Caps::memorylessTargets).
-    kTextureTransient = 1u << 3
+    kTextureTransient = 1u << 3,
+    // The texture other ones name in TextureDesc::alias. Without it a render target may get
+    // memory only it can use, which is faster on some GPUs.
+    kTextureAliasable = 1u << 4
 };
 
 enum class TextureType : std::uint8_t
@@ -278,13 +281,14 @@ struct TextureDesc
     // plain colour formats with as many bytes per texel, or the sRGB twin of a compressed one.
     const TextureFormat* viewFormats = nullptr;
     std::uint32_t viewFormatCount = 0;
-    // Shares the memory of alias, a texture the GPU writes (render target or storage), as
+    // Shares the memory of alias, a kTextureAliasable render target or storage texture, as
     // textures used in different parts of a frame can. Writing either one makes the other's
     // contents undefined: a pass, dispatch, clear, copy or upload into one takes the memory over
     // (on the frame's own list), and the other must be written again before it is read. Both
     // stay valid handles; the memory lives until the last of them is destroyed. Must fit in the
     // alias's memory; no data, mips generated, views or transient textures (Caps::memoryAliasing:
-    // without it each texture has memory of its own, with the same rules).
+    // without it, or without kTextureAliasable, each texture has memory of its own, with the
+    // same rules).
     TextureHandle alias;
 };
 

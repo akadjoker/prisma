@@ -91,7 +91,8 @@ extern "C"
         ZP_TEXTURE_SAMPLED = 1,
         ZP_TEXTURE_RENDER_TARGET = 2,
         ZP_TEXTURE_STORAGE = 4,
-        ZP_TEXTURE_TRANSIENT = 8
+        ZP_TEXTURE_TRANSIENT = 8,
+        ZP_TEXTURE_ALIASABLE = 16
     } ZpTextureUsage;
 
     typedef enum

@@ -19,6 +19,8 @@ struct VulkanAllocation
     void* mapped = nullptr;
     std::uint32_t block = 0;
     std::uint32_t type = 0;
+    // Allocated for one image: no other may be bound to it.
+    bool own = false;
 
     bool valid() const { return memory != VK_NULL_HANDLE; }
 };
@@ -38,6 +40,9 @@ public:
 
     bool allocate(const VkMemoryRequirements& requirements, VkMemoryPropertyFlags wanted,
             VulkanMemoryKind kind, VulkanAllocation* allocation);
+    // Memory for one image, its own when the driver asks for that and shared is false.
+    bool allocateImage(VkImage image, VkMemoryPropertyFlags wanted, bool shared,
+            VulkanAllocation* allocation);
     void free(const VulkanAllocation& allocation);
 
     // Bytes of device memory this allocator holds in a heap.
@@ -66,11 +71,14 @@ private:
         bool dedicated;
     };
 
+    bool allocateOwn(VkImage image, const VkMemoryRequirements& requirements,
+            VkMemoryPropertyFlags wanted, VulkanAllocation* allocation);
+
     std::uint32_t findType(std::uint32_t typeBits, VkMemoryPropertyFlags wanted) const;
     bool allocateOfType(std::uint32_t type, const VkMemoryRequirements& requirements,
             VulkanMemoryKind kind, VulkanAllocation* allocation);
     bool createBlock(VkDeviceSize size, std::uint32_t type, VulkanMemoryKind kind, bool dedicated,
-            Block* block) const;
+            Block* block, VkImage image = VK_NULL_HANDLE) const;
     void releaseBlock(const Block& block) const;
     bool takeFromBlocks(std::uint32_t type, VulkanMemoryKind kind,
             const VkMemoryRequirements& requirements, VulkanAllocation* allocation);
