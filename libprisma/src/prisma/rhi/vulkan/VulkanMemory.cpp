@@ -131,7 +131,9 @@ bool VulkanMemory::allocate(const VkMemoryRequirements& requirements, VkMemoryPr
 bool VulkanMemory::allocateOfType(std::uint32_t type, const VkMemoryRequirements& requirements,
         VulkanMemoryKind kind, VulkanAllocation* allocation)
 {
-    const bool dedicated = requirements.size > kBlockSize / 2;
+    // A 2048x2048 RGBA8 image with mips takes just over a third of a block: two of them would
+    // waste the rest.
+    const bool dedicated = requirements.size > kBlockSize / 4;
     if (!dedicated)
     {
         ct::LockGuard guard(mutex_);
