@@ -4313,8 +4313,9 @@ private:
     // every barrier pending, and each later use issues only the bits it reads through.
     void settleWrites(GLbitfield uses)
     {
-        const GLbitfield bits = pendingBarriers_ & uses;
-        if (!bits) return;
+        if (!(pendingBarriers_ & uses)) return;
+        // What is left of GL_ALL_BARRIER_BITS has undefined bits, and GL refuses the whole call.
+        const GLbitfield bits = uses == GL_ALL_BARRIER_BITS ? uses : pendingBarriers_ & uses;
         glMemoryBarrier(bits);
         pendingBarriers_ &= ~bits;
     }
