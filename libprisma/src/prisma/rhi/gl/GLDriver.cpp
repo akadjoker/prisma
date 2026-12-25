@@ -435,6 +435,7 @@ struct GLPendingLink
     PipelineDesc desc;
     GLuint program = 0;
     std::atomic<std::uint32_t> state{ kRunning };
+    bool byDriver = false; // compiled and linked by the driver's own threads
     ct::Vector<char> names;
 
     void keepNames(const PipelineDesc& source)
@@ -465,7 +466,15 @@ struct GLPendingLink
             keep(desc.storageBuffers[i].name);
     }
 
-    bool done() const { return state.load(std::memory_order_acquire) == kDone; }
+    bool done() const
+    {
+        if (!byDriver) return state.load(std::memory_order_acquire) == kDone;
+        GLint complete = GL_TRUE;
+#ifndef PRISMA_GLES
+        glGetProgramiv(program, GL_COMPLETION_STATUS_KHR, &complete);
+#endif
+        return complete != GL_FALSE;
+    }
 
     static void run(void* arg)
     {
@@ -517,6 +526,7 @@ struct GLProgramUse
 {
     GLProgramKey key;
     std::uint32_t pipelines = 0;
+    bool linking = false; // shared from the start of the link, not yet checked
 };
 
 const std::uint32_t kMaxGLPushConstants = 64;
@@ -1081,6 +1091,7 @@ public:
 #ifndef PRISMA_GLES
         glEnable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
         glEnable(GL_PROGRAM_POINT_SIZE);
+        if (compilesInBackground()) glMaxShaderCompilerThreadsKHR(kCompilerThreads);
         glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
         glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
 #endif
@@ -1923,7 +1934,8 @@ public:
     }
 
     // Validates desc and attaches its shaders to a new program, which is left to be linked.
-    bool beginPipeline(const PipelineDesc& desc, GLPipeline& pipeline, GLuint shared = 0)
+    bool beginPipeline(const PipelineDesc& desc, GLPipeline& pipeline, GLuint shared = 0,
+            bool wait = true)
     {
         const GLShader* vertex = shaders_.get(handleCast<ShaderSlot>(desc.vertexShader));
         const GLShader* fragment = shaders_.get(handleCast<ShaderSlot>(desc.fragmentShader));
@@ -2024,7 +2036,7 @@ public:
             if (!stages[i]) continue;
             plain[i] = inner[i] ? stages[i]->innerId : stages[i]->id;
             ids[i] = specializeShader(*stages[i], inner[i], desc.specializationConstants,
-                    desc.specializationConstantCount, desc.debugName);
+                    desc.specializationConstantCount, desc.debugName, wait);
             if (ids[i]) continue;
             for (std::uint32_t j = 0; j < i; ++j)
                 if (ids[j] != plain[j]) glDeleteShader(ids[j]);
@@ -2076,10 +2088,9 @@ public:
             return false;
         }
         const bool patches = desc.topology == Topology::Patches;
-        if (!shared) detachShaders(pipeline.program);
-
         GLint linked = GL_FALSE;
         glGetProgramiv(pipeline.program, GL_LINK_STATUS, &linked);
+        if (!shared) detachShaders(pipeline.program, !linked);
         if (!linked)
         {
             char message[1024];
@@ -2145,13 +2156,15 @@ public:
         pipeline.wireframe = desc.wireframe && caps_.wireframe;
         pipeline.alphaToCoverage = desc.alphaToCoverage;
 
+        // The constants may turn off what a binding is for, and the driver then removes it.
+        const bool specialized = desc.specializationConstantCount > 0;
         for (std::uint32_t i = 0; i < desc.uniformBlockCount; ++i)
         {
             const UniformBlockBinding& block = desc.uniformBlocks[i];
             const GLuint index = glGetUniformBlockIndex(pipeline.program, block.name);
             if (index == GL_INVALID_INDEX)
             {
-                log("createPipeline: uniform block not found in the shaders");
+                if (!specialized) log("createPipeline: uniform block not found in the shaders");
                 continue;
             }
             glUniformBlockBinding(pipeline.program, index, block.slot);
@@ -2194,6 +2207,7 @@ public:
             const GLint location = glGetUniformLocation(pipeline.program, binding.name);
             if (location < 0)
             {
+                if (specialized) continue;
                 char message[256];
                 snprintf(message, sizeof(message),
                         "createPipeline: texture %s not found in the shaders of %s", binding.name,
@@ -2345,21 +2359,43 @@ public:
         glDeleteProgram(program);
     }
 
+    static bool compilesInBackground()
+    {
+#if defined(PRISMA_GLES) || defined(__EMSCRIPTEN__)
+        return false;
+#else
+        return glExt::KHR_parallel_shader_compile;
+#endif
+    }
+
     PipelineHandle createPipelineDeferred(const PipelineDesc& desc) override
     {
-        if (!platform_.runShared || programs_.contains(programKey(desc)))
+        const bool byDriver = compilesInBackground();
+        const GLProgramKey key = programKey(desc);
+        const GLuint* cached = programs_.find(key);
+        const GLuint shared = cached ? *cached : 0;
+        if ((!byDriver && !platform_.runShared) || (shared && !programUses_.find(shared)->linking))
             return createPipeline(desc);
         GLPipeline pipeline;
-        if (!beginPipeline(desc, pipeline)) return PipelineHandle();
+        if (!beginPipeline(desc, pipeline, shared, !byDriver)) return PipelineHandle();
         if (pipeline.binary)
         {
             if (!finishPipeline(desc, pipeline)) return PipelineHandle();
-            keepProgram(programKey(desc), pipeline.program);
+            keepProgram(key, pipeline.program);
             return handleCast<PipelineHandle>(pipelines_.insert(pipeline));
         }
         GLPendingLink* link = new GLPendingLink();
         link->keepNames(desc);
         link->program = pipeline.program;
+        link->byDriver = byDriver;
+        if (byDriver)
+        {
+            if (!shared) glLinkProgram(pipeline.program);
+            keepProgram(key, pipeline.program);
+            if (!shared) programUses_.find(pipeline.program)->linking = true;
+            pipeline.pending = link;
+            return handleCast<PipelineHandle>(pipelines_.insert(pipeline));
+        }
         // The other context only sees the program and its shaders once they are flushed.
         glFlush();
         if (!platform_.runShared(platform_.user, GLPendingLink::run, link))
@@ -2373,6 +2409,19 @@ public:
         return handleCast<PipelineHandle>(pipelines_.insert(pipeline));
     }
 
+    // The part of a shared link that is done once, by the first pipeline to see it finished.
+    void finishLink(const PipelineDesc& desc, GLuint program)
+    {
+        GLProgramUse* use = programUses_.find(program);
+        if (!use || !use->linking) return;
+        use->linking = false;
+        GLint linked = GL_FALSE;
+        glGetProgramiv(program, GL_LINK_STATUS, &linked);
+        detachShaders(program, !linked);
+        if (linked && programBinaries_ && blobs_.insert)
+            storeProgram(blobKey(programKey(desc, true)), program);
+    }
+
     PipelineStatus pipelineStatus(PipelineHandle handle) override
     {
         GLPipeline* pipeline = pipelines_.get(handleCast<PipelineSlot>(handle));
@@ -2381,8 +2430,10 @@ public:
         if (!link) return PipelineStatus::Ready;
         if (!link->done()) return PipelineStatus::Pending;
         pipeline->pending = nullptr;
-        const bool finished = finishPipeline(link->desc, *pipeline);
-        if (finished) keepProgram(programKey(link->desc), pipeline->program);
+        if (link->byDriver) finishLink(link->desc, pipeline->program);
+        const bool finished = finishPipeline(link->desc, *pipeline, link->byDriver);
+        if (finished && !link->byDriver) keepProgram(programKey(link->desc), pipeline->program);
+        if (!finished && link->byDriver) releaseProgram(pipeline->program);
         delete link;
         if (finished) return PipelineStatus::Ready;
         pipeline->program = 0;
@@ -2412,6 +2463,12 @@ public:
         GLPendingLink* link = pipeline.pending;
         if (!link) return;
         pipeline.pending = nullptr;
+        if (link->byDriver)
+        {
+            // Deleting the program is safe at any time.
+            delete link;
+            return;
+        }
         const std::uint64_t start = ct::Thread::monotonic_ms();
         while (!link->done() && ct::Thread::monotonic_ms() - start < kLinkWaitMs)
             ct::Thread::yield();
@@ -3796,12 +3853,16 @@ private:
 #endif
     }
 
-    static void detachShaders(GLuint program)
+    void detachShaders(GLuint program, bool logErrors)
     {
         GLuint shaders[5];
         GLsizei count = 0;
         glGetAttachedShaders(program, 5, &count, shaders);
-        for (GLsizei i = 0; i < count; ++i) glDetachShader(program, shaders[i]);
+        for (GLsizei i = 0; i < count; ++i)
+        {
+            if (logErrors) logCompileError(shaders[i]);
+            glDetachShader(program, shaders[i]);
+        }
     }
 
     static void keepText(ct::Vector<char>& text, const char* source)
@@ -3820,7 +3881,8 @@ private:
     // after the #version line ahead of the defaults the cross compiler wrote; the plain shader when
     // none of the values is for it, 0 when the compile fails.
     GLuint specializeShader(const GLShader& shader, bool inner,
-            const SpecializationConstant* constants, std::uint32_t count, const char* name)
+            const SpecializationConstant* constants, std::uint32_t count, const char* name,
+            bool wait = true)
     {
         const GLuint plain = inner ? shader.innerId : shader.id;
         const ct::Vector<char>& text = inner ? shader.innerSource : shader.source;
@@ -3845,7 +3907,7 @@ private:
         const char* rest = line ? line + 1 : source + strlen(source);
         const char* parts[3] = { source, defines, rest };
         const GLint lengths[3] = { static_cast<GLint>(rest - source), used, -1 };
-        return compileShader(toGLShaderType(shader.stage), 3, parts, lengths, name);
+        return compileShader(toGLShaderType(shader.stage), 3, parts, lengths, name, wait);
     }
 
     static void specializationText(BindingKind kind, const SpecializationConstant& constant,
@@ -3876,19 +3938,26 @@ private:
         }
     }
 
+    bool logCompileError(GLuint shader)
+    {
+        GLint compiled = GL_FALSE;
+        glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
+        if (compiled) return false;
+        char message[1024];
+        glGetShaderInfoLog(shader, sizeof(message), nullptr, message);
+        log(message);
+        return true;
+    }
+
+    // Without wait a failure only shows when the program is linked.
     GLuint compileShader(GLenum type, GLsizei count, const char** parts, const GLint* lengths,
-            const char* name)
+            const char* name, bool wait = true)
     {
         const GLuint id = glCreateShader(type);
         label(GL_SHADER, id, name);
         glShaderSource(id, count, parts, lengths);
         glCompileShader(id);
-        GLint compiled = GL_FALSE;
-        glGetShaderiv(id, GL_COMPILE_STATUS, &compiled);
-        if (compiled) return id;
-        char message[1024];
-        glGetShaderInfoLog(id, sizeof(message), nullptr, message);
-        log(message);
+        if (!wait || !logCompileError(id)) return id;
         glDeleteShader(id);
         return 0;
     }
@@ -4789,6 +4858,7 @@ private:
     bool contextWarned_ = false;
     mutable bool contextLost_ = false;
     static constexpr std::uint64_t kLinkWaitMs = 10000;
+    static constexpr GLuint kCompilerThreads = 4;
     std::uint64_t frameNumber_ = 0;
     std::uint64_t usedBytes_ = 0;
     bool mainSwapped_ = false;

@@ -5343,6 +5343,40 @@ int main(int argc, char** argv)
             if (messages) printf("unexpected: %s\n", lastMessage);
             driver->destroy(deferred);
 
+            // Equal shaders asked for at once share one program: the slot makes it a new one.
+            deferredDesc.uniformBlocks[0].name = "Params";
+            deferredDesc.uniformBlocks[0].slot = 3;
+            PipelineHandle equal[4];
+            for (int i = 0; i < 4; ++i)
+            {
+                deferredDesc.colorMask = static_cast<std::uint8_t>(i == 3 ? kColorAll : 1 << i);
+                equal[i] = driver->createPipelineDeferred(deferredDesc);
+                CHECK(equal[i].valid());
+            }
+            driver->destroy(equal[0]);
+            for (int i = 3; i > 0; --i)
+            {
+                status = PipelineStatus::Pending;
+                while (status == PipelineStatus::Pending) status = driver->pipelineStatus(equal[i]);
+                CHECK(status == PipelineStatus::Ready);
+            }
+            driver->destroy(equal[2]);
+            driver->destroy(equal[1]);
+            driver->beginFrame();
+            driver->beginRenderPass(black);
+            driver->bindUniformBuffer(3, params, kParamGreen * stride, sizeof(Params));
+            driver->bindPipeline(equal[3]);
+            driver->bindVertexBuffer(0, quad, 0);
+            driver->bindIndexBuffer(quadIndices);
+            driver->drawIndexed(6, 0);
+            driver->endRenderPass();
+            CHECK(pixelIs(80, 120, 0, 255, 0));
+            driver->endFrame();
+            driver->present();
+            driver->destroy(equal[3]);
+            CHECK(messages == 0);
+            if (messages) printf("unexpected: %s\n", lastMessage);
+
             const PipelineHandle unfinished = driver->createPipelineDeferred(flatPipelineDesc);
             driver->destroy(unfinished);
             CHECK(messages == 0);

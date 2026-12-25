@@ -181,10 +181,19 @@ endif()
 
 set(emit_fixup "{ gl_Position.z = 2.0 * gl_Position.z - gl_Position.w; EmitVertex(); }")
 
-# What spirv-cross writes from plain glslang output runs slower on some OpenGL drivers.
+# What spirv-cross writes from plain glslang output runs slower on some OpenGL drivers. -O inlines
+# every function: a shader with specialization constants holds many paths and would grow several
+# times, so it keeps its functions.
 set(gl_spv ${spv})
+set(optimize -O)
+if(reflection MATCHES "\"specialization_constants\"")
+  set(optimize --eliminate-dead-branches --merge-return --private-to-local
+               --eliminate-local-single-block --eliminate-local-single-store --ssa-rewrite --ccp
+               --eliminate-dead-code-aggressive --simplify-instructions --redundancy-elimination
+               --merge-blocks --eliminate-dead-code-aggressive)
+endif()
 if(SPIRV_OPT AND NOT vulkan_only)
-  execute_process(COMMAND ${SPIRV_OPT} -O --preserve-interface --preserve-bindings ${spv}
+  execute_process(COMMAND ${SPIRV_OPT} ${optimize} --preserve-interface --preserve-bindings ${spv}
                           -o ${WORK}/shader.gl.spv
                   RESULT_VARIABLE result OUTPUT_VARIABLE log ERROR_VARIABLE log)
   if(result EQUAL 0)

@@ -78,6 +78,12 @@ Graphics pipelines
 once ``pipelineStatus`` returns ``Ready``. The names in the descriptor must stay
 valid until then.
 
+Vulkan builds it on threads of its own. OpenGL uses those of the driver
+(``GL_KHR_parallel_shader_compile``), or a shared context where the extension is
+missing. NVIDIA's driver leaves the last part of the work, up to a fifth of the
+time, to the call of ``pipelineStatus`` that returns ``Ready``: ask for one pipeline
+in each frame when a pause would show.
+
 Compute pipelines
 -----------------
 
