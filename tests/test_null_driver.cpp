@@ -48,6 +48,13 @@ int main()
         CHECK(vertexShader.valid());
         CHECK(fragmentShader.valid());
 
+        CHECK(!driver->createShader(ShaderDesc()).valid());
+        const std::uint32_t words[] = { 0x07230203 };
+        ShaderDesc spirvOnly;
+        spirvOnly.spirv = words;
+        spirvOnly.spirvSize = sizeof(words);
+        CHECK(driver->createShader(spirvOnly).valid());
+
         CHECK(!driver->createPipeline(PipelineDesc()).valid());
         PipelineDesc pipelineDesc;
         pipelineDesc.vertexShader = vertexShader;

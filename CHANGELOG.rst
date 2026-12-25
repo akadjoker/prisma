@@ -28,6 +28,7 @@ Next
 * Vulkan no longer takes a storage buffer that shaders only read (``readonly`` in GLSL) for one
   the GPU wrote. Each ``updateBuffer`` of such a buffer cost a new staging buffer, a copy and
   two barriers; now it costs as much as for a uniform buffer.
+* The null driver takes shaders that only have SPIR-V.
 * Newest containers, math and zen_plataform.
 * Vulkan images and buffers over 16 MiB get their own memory. Before, 2048x2048 images with
   mips left a third of each 64 MiB block unused.
