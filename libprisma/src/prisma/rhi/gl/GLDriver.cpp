@@ -2098,6 +2098,11 @@ public:
                 bool declared = false;
                 for (std::uint32_t i = 0; i < desc.uniformBlockCount && !declared; ++i)
                     declared = strcmp(desc.uniformBlocks[i].name, name) == 0;
+                // Or by a shader that says where its blocks are.
+                for (const GLShader* shader: { vertex, fragment, geometry, control, evaluation })
+                    for (std::uint32_t i = 0; shader && i < shader->bindingCount && !declared; ++i)
+                        declared = shader->bindings[i].kind == BindingKind::UniformBlock &&
+                                   strcmp(shader->bindings[i].name, name) == 0;
                 if (!declared)
                 {
                     char message[256];
