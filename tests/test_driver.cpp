@@ -18,6 +18,9 @@
 #include "flat.frag.h"
 #include "flat.vert.h"
 #include "frag_coord.frag.h"
+#include "frag_coord_y.frag.h"
+#include "point.frag.h"
+#include "point.vert.h"
 #include "instanced.frag.h"
 #include "instanced.vert.h"
 #include "limits.frag.h"
@@ -57,6 +60,7 @@
 #include "textured.vert.h"
 #include "two_targets.frag.h"
 #include "uint_check.frag.h"
+#include "samples.frag.h"
 #include "unit_zero.frag.h"
 #include "vary.vert.h"
 #include "vary_quad.tesc.h"
@@ -71,6 +75,7 @@ namespace
 {
 
 int messages = 0;
+int performanceMessages = 0;
 int skipped = 0;
 char lastMessage[256];
 
@@ -84,6 +89,11 @@ bool skipIf(bool condition, const char* name, const char* reason)
 
 void captureLog(const char* message)
 {
+    if (strncmp(message, "GL performance:", 15) == 0)
+    {
+        ++performanceMessages;
+        return;
+    }
     ++messages;
     strncpy(lastMessage, message, sizeof(lastMessage) - 1);
     lastMessage[sizeof(lastMessage) - 1] = '\0';
@@ -661,23 +671,37 @@ int linearToSrgb(double value)
 
 void checkOddMipmaps(Driver* driver)
 {
-    const std::uint32_t sizes[2][2] = { { 45, 45 }, { 80, 45 } };
-    for (const auto& size: sizes)
+    struct Case
     {
-        const std::uint32_t width = size[0];
-        const std::uint32_t height = size[1];
+        TextureType type;
+        std::uint32_t width;
+        std::uint32_t height;
+        std::uint32_t layers;
+    };
+    const Case cases[] = { { TextureType::Texture2D, 45, 45, 1 },
+        { TextureType::Texture2D, 80, 45, 1 }, { TextureType::Texture2D, 45, 80, 1 },
+        { TextureType::Texture2D, 1, 45, 1 }, { TextureType::Texture2DArray, 80, 45, 3 },
+        { TextureType::TextureCube, 45, 45, 6 } };
+    for (const Case& item: cases)
+    {
+        const std::uint32_t width = item.width;
+        const std::uint32_t height = item.height;
         ct::Vector<unsigned char> texels;
-        texels.resize(width * height * 4);
-        for (std::uint32_t y = 0; y < height; ++y)
-            for (std::uint32_t x = 0; x < width; ++x)
-            {
-                unsigned char* texel = texels.data() + (y * width + x) * 4;
-                texel[0] = static_cast<unsigned char>(x * 3);
-                texel[1] = static_cast<unsigned char>(y * 5);
-                texel[2] = static_cast<unsigned char>((x + y) * 2);
-                texel[3] = 255;
-            }
+        texels.resize(width * height * 4 * item.layers);
+        for (std::uint32_t layer = 0; layer < item.layers; ++layer)
+            for (std::uint32_t y = 0; y < height; ++y)
+                for (std::uint32_t x = 0; x < width; ++x)
+                {
+                    unsigned char* texel =
+                            texels.data() + ((layer * height + y) * width + x) * 4;
+                    texel[0] = static_cast<unsigned char>(x * 3 + layer);
+                    texel[1] = static_cast<unsigned char>(y * 3 + layer * 2);
+                    texel[2] = static_cast<unsigned char>((x + y) * 2);
+                    texel[3] = 255;
+                }
         TextureDesc desc;
+        desc.type = item.type;
+        desc.depth = item.type == TextureType::Texture2DArray ? item.layers : 1;
         desc.format = TextureFormat::RGBA8;
         desc.width = width;
         desc.height = height;
@@ -689,7 +713,7 @@ void checkOddMipmaps(Driver* driver)
         CHECK(texture.valid());
         driver->generateMipmaps(texture);
         CHECK(messages == 0);
-        const std::uint32_t outWidth = width / 2;
+        const std::uint32_t outWidth = width > 1 ? width / 2 : 1;
         const std::uint32_t outHeight = height / 2;
         ct::Vector<unsigned char> mip;
         mip.resize(outWidth * outHeight * 4);
@@ -699,36 +723,109 @@ void checkOddMipmaps(Driver* driver)
         Rect rect;
         rect.width = outWidth;
         rect.height = outHeight;
-        CHECK(driver->readPixels(target, rect, mip.data()));
         std::uint32_t wrong = 0;
-        for (std::uint32_t y = 0; y < outHeight; ++y)
-            for (std::uint32_t x = 0; x < outWidth; ++x)
-            {
-                const float sx = (x + 0.5f) * width / outWidth - 0.5f;
-                const float sy = (y + 0.5f) * height / outHeight - 0.5f;
-                int x0 = static_cast<int>(sx < 0 ? -1.0f : sx);
-                int y0 = static_cast<int>(sy < 0 ? -1.0f : sy);
-                const float fx = sx - x0;
-                const float fy = sy - y0;
-                const int xs[2] = { x0 < 0 ? 0 : x0,
-                    x0 + 1 >= static_cast<int>(width) ? static_cast<int>(width) - 1 : x0 + 1 };
-                const int ys[2] = { y0 < 0 ? 0 : y0,
-                    y0 + 1 >= static_cast<int>(height) ? static_cast<int>(height) - 1 : y0 + 1 };
-                for (int c = 0; c < 3; ++c)
+        for (std::uint32_t layer = 0; layer < item.layers; ++layer)
+        {
+            target.layer = layer;
+            CHECK(driver->readPixels(target, rect, mip.data()));
+            const unsigned char* source = texels.data() + layer * width * height * 4;
+            for (std::uint32_t y = 0; y < outHeight; ++y)
+                for (std::uint32_t x = 0; x < outWidth; ++x)
                 {
-                    const float top = texels[(ys[0] * width + xs[0]) * 4 + c] * (1 - fx) +
-                                      texels[(ys[0] * width + xs[1]) * 4 + c] * fx;
-                    const float bottom = texels[(ys[1] * width + xs[0]) * 4 + c] * (1 - fx) +
-                                         texels[(ys[1] * width + xs[1]) * 4 + c] * fx;
-                    const float expected = top * (1 - fy) + bottom * fy;
-                    const float difference = mip[(y * outWidth + x) * 4 + c] - expected;
-                    if (difference < -1.5f || difference > 1.5f) ++wrong;
+                    const float sx = (x + 0.5f) * width / outWidth - 0.5f;
+                    const float sy = (y + 0.5f) * height / outHeight - 0.5f;
+                    int x0 = static_cast<int>(sx < 0 ? -1.0f : sx);
+                    int y0 = static_cast<int>(sy < 0 ? -1.0f : sy);
+                    const float fx = sx - x0;
+                    const float fy = sy - y0;
+                    const int xs[2] = { x0 < 0 ? 0 : x0,
+                        x0 + 1 >= static_cast<int>(width) ? static_cast<int>(width) - 1 : x0 + 1 };
+                    const int ys[2] = { y0 < 0 ? 0 : y0,
+                        y0 + 1 >= static_cast<int>(height) ? static_cast<int>(height) - 1 : y0 + 1 };
+                    for (int c = 0; c < 3; ++c)
+                    {
+                        const float top = source[(ys[0] * width + xs[0]) * 4 + c] * (1 - fx) +
+                                          source[(ys[0] * width + xs[1]) * 4 + c] * fx;
+                        const float bottom = source[(ys[1] * width + xs[0]) * 4 + c] * (1 - fx) +
+                                             source[(ys[1] * width + xs[1]) * 4 + c] * fx;
+                        const float expected = top * (1 - fy) + bottom * fy;
+                        const float difference = mip[(y * outWidth + x) * 4 + c] - expected;
+                        if (difference < -1.5f || difference > 1.5f) ++wrong;
+                    }
                 }
-            }
-        if (wrong) printf("odd mip %ux%u: %u wrong channels\n", width, height, wrong);
+        }
+        if (wrong)
+            printf("odd mip type %d %ux%u: %u wrong channels\n", static_cast<int>(item.type), width,
+                    height, wrong);
         CHECK(wrong == 0);
         driver->destroy(texture);
     }
+}
+
+void checkMipmapsInsidePass(Driver* driver)
+{
+    TextureDesc targetDesc;
+    targetDesc.width = 8;
+    targetDesc.height = 8;
+    targetDesc.usage = kTextureRenderTarget | kTextureSampled;
+    const TextureHandle target = driver->createTexture(targetDesc);
+    const ShaderHandle vertex = makeShader(driver, no_buffer_vert);
+    const ShaderHandle fragment = makeShader(driver, red_frag);
+    PipelineDesc pipelineDesc;
+    pipelineDesc.vertexShader = vertex;
+    pipelineDesc.fragmentShader = fragment;
+    pipelineDesc.targets.window = false;
+    pipelineDesc.targets.colors[0] = TextureFormat::RGBA8;
+    pipelineDesc.targets.colorCount = 1;
+    const PipelineHandle pipeline = driver->createPipeline(pipelineDesc);
+    CHECK(pipeline.valid());
+
+    unsigned char texels[8 * 8 * 4];
+    memset(texels, 90, sizeof(texels));
+    TextureDesc desc;
+    desc.width = 8;
+    desc.height = 8;
+    desc.mipLevels = 0;
+    desc.data = texels;
+    desc.generateMipmaps = true;
+
+    RenderPassDesc pass;
+    pass.colors[0].texture = target;
+    pass.colorCount = 1;
+    driver->beginRenderPass(pass);
+    Rect left;
+    left.width = 4;
+    left.height = 8;
+    driver->setScissor(left);
+    const TextureHandle texture = driver->createTexture(desc);
+    CHECK(texture.valid());
+    driver->bindPipeline(pipeline);
+    driver->draw(3, 0);
+    driver->endRenderPass();
+
+    unsigned char pixels[8 * 8 * 4] = {};
+    Rect whole;
+    whole.width = 8;
+    whole.height = 8;
+    RenderTarget source;
+    source.texture = target;
+    CHECK(driver->readPixels(source, whole, pixels));
+    CHECK(pixels[0] == 255);
+    CHECK(pixels[3 * 4] == 255);
+    CHECK(pixels[4 * 4] == 0);
+
+    unsigned char mip[4] = {};
+    source.texture = texture;
+    source.mip = 3;
+    whole.width = 1;
+    whole.height = 1;
+    CHECK(driver->readPixels(source, whole, mip));
+    CHECK(mip[0] == 90);
+    driver->destroy(texture);
+    driver->destroy(pipeline);
+    driver->destroy(vertex);
+    driver->destroy(fragment);
+    driver->destroy(target);
 }
 
 void checkSrgbMipmaps(Driver* driver)
@@ -972,6 +1069,119 @@ void checkDepthResolve(Driver* driver, PlatformWindow* window, TextureFormat for
     destroyDepthProbe(driver, probe);
 }
 
+// The samples of a multisampled target read one by one, against the resolve of the driver.
+void checkSampledMultisample(Driver* driver, const PipelineDesc& flat, BufferHandle wedge,
+        BufferHandle params, std::uint64_t offset, SamplerHandle sampler, bool web)
+{
+    const bool supported = driver->caps().sampledMultisample;
+    CHECK(supported || web || driver->caps().gles);
+    TextureDesc desc;
+    desc.width = 320;
+    desc.height = 240;
+    desc.samples = 4;
+    desc.usage = kTextureSampled | kTextureRenderTarget;
+    messages = 0;
+    const TextureHandle color = driver->createTexture(desc);
+    CHECK(color.valid() == supported && messages == (supported ? 0 : 1));
+    messages = 0;
+    if (!supported) return;
+    desc.format = TextureFormat::Depth32F;
+    const TextureHandle depth = driver->createTexture(desc);
+    desc.usage = kTextureRenderTarget;
+    const TextureHandle plainDepth = driver->createTexture(desc);
+    desc.format = TextureFormat::RGBA8;
+    desc.samples = 1;
+    desc.usage = kTextureSampled | kTextureRenderTarget;
+    const TextureHandle resolved = driver->createTexture(desc);
+    const TextureHandle read = driver->createTexture(desc);
+
+    PipelineDesc drawDesc = flat;
+    drawDesc.blend = false;
+    drawDesc.depthTest = true;
+    drawDesc.targets.window = false;
+    drawDesc.targets.colorCount = 1;
+    drawDesc.targets.colors[0] = TextureFormat::RGBA8;
+    drawDesc.targets.depth = TextureFormat::Depth32F;
+    drawDesc.targets.samples = 4;
+    const PipelineHandle draw = driver->createPipeline(drawDesc);
+    PipelineDesc readDesc;
+    readDesc.vertexShader = makeShader(driver, no_buffer_vert);
+    readDesc.fragmentShader = makeShader(driver, samples_frag);
+    readDesc.textures[0].name = "uImage";
+    readDesc.textures[0].slot = 3;
+    readDesc.textureCount = 1;
+    readDesc.targets.window = false;
+    readDesc.targets.colorCount = 1;
+    readDesc.targets.colors[0] = TextureFormat::RGBA8;
+    const PipelineHandle samples = driver->createPipeline(readDesc);
+    CHECK(depth.valid() && plainDepth.valid() && resolved.valid() && read.valid());
+    CHECK(draw.valid() && samples.valid());
+
+    const auto texel = [&](TextureHandle texture, int x, int y, unsigned char* out) {
+        RenderTarget target;
+        target.texture = texture;
+        Rect one;
+        one.x = x;
+        one.y = y;
+        one.width = 1;
+        one.height = 1;
+        CHECK(driver->readPixels(target, one, out));
+    };
+    const int points[3][2] = { { 40, 120 }, { 300, 20 }, { 161, 179 } };
+    // The second round pairs the texture with a depth buffer no shader reads.
+    for (int round = 0; round < 2; ++round)
+    {
+        driver->beginFrame();
+        RenderPassDesc pass;
+        pass.colors[0].texture = color;
+        pass.colorCount = 1;
+        pass.depth.texture = round == 0 ? depth : plainDepth;
+        pass.resolves[0].texture = resolved;
+        driver->beginRenderPass(pass);
+        driver->bindPipeline(draw);
+        driver->bindUniformBuffer(2, params, offset, sizeof(Params));
+        driver->bindVertexBuffer(0, wedge, 0);
+        driver->draw(3, 0);
+        driver->endRenderPass();
+        RenderPassDesc readPass;
+        readPass.colors[0].texture = read;
+        readPass.colorCount = 1;
+        for (int source = 0; source < (round == 0 ? 2 : 1); ++source)
+        {
+            driver->beginRenderPass(readPass);
+            driver->bindPipeline(samples);
+            driver->bindTexture(3, source == 0 ? color : depth, sampler);
+            driver->draw(3, 0);
+            driver->endRenderPass();
+            for (int i = 0; i < 3; ++i)
+            {
+                unsigned char own[4] = {};
+                unsigned char expected[4] = {};
+                texel(read, points[i][0], points[i][1], own);
+                texel(resolved, points[i][0], points[i][1], expected);
+                CHECK(own[1] == (i == 2 ? 255 : 0));
+                if (source == 0) CHECK(abs(own[0] - expected[0]) <= 1);
+                else if (i == 1) CHECK(own[0] == 255 && own[2] == 255);
+                else CHECK(own[0] > 0 && own[0] < 255);
+                if (failures)
+                    printf("samples: round %d source %d point %d: %d %d %d, resolve %d\n", round,
+                            source, i, own[0], own[1], own[2], expected[0]);
+            }
+        }
+        driver->endFrame();
+        driver->present();
+    }
+    CHECK(messages == 0);
+    if (messages) printf("unexpected: %s\n", lastMessage);
+    driver->destroy(samples);
+    driver->destroy(draw);
+    driver->destroy(readDesc.vertexShader);
+    driver->destroy(readDesc.fragmentShader);
+    for (TextureHandle texture: { color, depth, plainDepth, resolved, read })
+        driver->destroy(texture);
+    messages = 0;
+}
+
 void checkDepthCopy(Driver* driver, PlatformWindow* window)
 {
     const DepthProbe probe = makeDepthProbe(driver);
@@ -1187,6 +1397,111 @@ void checkUnreadVaryings(Driver* driver, PlatformWindow* window)
     driver->destroy(covering);
 }
 
+// The same point and the same gl_FragCoord test in the window and in a texture, and the samples
+// a point covers.
+void checkPoints(Driver* driver, PlatformWindow* window)
+{
+    const Caps& caps = driver->caps();
+    CHECK(caps.deviceName[0] != 0);
+    printf("device: %s (%s)%s\n", caps.deviceName, caps.deviceVendor,
+            caps.softwareDevice ? ", software" : "");
+
+    const ShaderHandle pointVertex = makeShader(driver, point_vert);
+    const ShaderHandle pointFragment = makeShader(driver, point_frag);
+    const ShaderHandle rowsVertex = makeShader(driver, no_buffer_vert);
+    const ShaderHandle rowsFragment = makeShader(driver, frag_coord_y_frag);
+    TextureDesc textureDesc;
+    textureDesc.width = 320;
+    textureDesc.height = 240;
+    textureDesc.usage = kTextureRenderTarget;
+    const TextureHandle color = driver->createTexture(textureDesc);
+    const QueryHandle samples = driver->createQuery(QueryType::Samples);
+    CHECK(samples.valid() == caps.sampleQueries);
+
+    static unsigned char pixels[320 * 240 * 4];
+    for (int offscreen = 0; offscreen < 2; ++offscreen)
+        for (int rows = 0; rows < 2; ++rows)
+        {
+            PipelineDesc desc;
+            desc.vertexShader = rows ? rowsVertex : pointVertex;
+            desc.fragmentShader = rows ? rowsFragment : pointFragment;
+            desc.topology = rows ? Topology::Triangles : Topology::Points;
+            if (offscreen)
+            {
+                desc.targets.window = false;
+                desc.targets.colorCount = 1;
+                desc.targets.colors[0] = TextureFormat::RGBA8;
+            }
+            const PipelineHandle pipeline = driver->createPipeline(desc);
+            CHECK(pipeline.valid());
+            RenderPassDesc pass;
+            if (offscreen)
+            {
+                pass.colors[0].texture = color;
+                pass.colorCount = 1;
+            }
+            RenderTarget target;
+            if (offscreen) target.texture = color;
+            Rect rect;
+            rect.width = 320;
+            rect.height = 240;
+            messages = 0;
+            pump(window);
+            driver->beginFrame();
+            driver->beginRenderPass(pass);
+            driver->bindPipeline(pipeline);
+            if (samples.valid()) driver->beginQuery(samples);
+            driver->draw(rows ? 3 : 1, 0);
+            if (samples.valid()) driver->endQuery(samples);
+            driver->endRenderPass();
+            CHECK(driver->readPixels(target, rect, pixels));
+            driver->endFrame();
+            driver->present();
+            CHECK(messages == 0);
+            if (messages) printf("unexpected: %s\n", lastMessage);
+
+            // Rows of the picture from the top of clip space down.
+            const auto at = [&](int x, int y) {
+                return pixels + ((offscreen ? 239 - y : y) * 320 + x) * 4;
+            };
+            std::uint64_t passed = 0;
+            if (samples.valid())
+            {
+                CHECK(driver->queryResult(samples, &passed, true));
+                CHECK(passed == (rows ? 320u * 240u : 16u * 16u));
+            }
+            bool right = true;
+            if (rows)
+            {
+                const bool fromTop = !offscreen && caps.windowFragCoordFromTop;
+                for (int y = 0; y < 240; ++y)
+                    right = right &&
+                            (at(5, y)[0] == 255) == ((fromTop ? y : 239 - y) < 8);
+            }
+            else
+                for (int y = 0; y < 16; ++y)
+                    for (int x = 0; x < 16; ++x)
+                    {
+                        const unsigned char* pixel = at(152 + x, 112 + y);
+                        const int s = (x * 2 + 1) * 255 / 32;
+                        const int t = (y * 2 + 1) * 255 / 32;
+                        right = right && abs(pixel[0] - s) <= 2 && abs(pixel[1] - t) <= 2 &&
+                                abs(pixel[2] - (255 - t)) <= 2;
+                    }
+            CHECK(right);
+            if (!right)
+                printf("%s in the %s: wrong picture\n", rows ? "gl_FragCoord" : "gl_PointCoord",
+                        offscreen ? "texture" : "window");
+            driver->destroy(pipeline);
+        }
+    if (samples.valid()) driver->destroy(samples);
+    driver->destroy(color);
+    driver->destroy(rowsFragment);
+    driver->destroy(rowsVertex);
+    driver->destroy(pointFragment);
+    driver->destroy(pointVertex);
+}
+
 void checkDepthTextures(Driver* driver, PlatformWindow* window)
 {
     if (driver->caps().maxSamples >= 4)
@@ -1197,6 +1512,7 @@ void checkDepthTextures(Driver* driver, PlatformWindow* window)
     checkDepthCopy(driver, window);
     checkDepthOnly(driver, window);
     checkUnreadVaryings(driver, window);
+    checkPoints(driver, window);
 }
 
 void checkSameImageCopy(Driver* driver)
@@ -1467,6 +1783,54 @@ bool clearAndRead(Driver* driver, PlatformWindow* window, TextureHandle texture,
            texel[1] == green * 255 && texel[2] == blue * 255;
 }
 
+// Many small writes, overlapping ones and copies between them arrive in order.
+void checkSmallWrites(Driver* driver)
+{
+    messages = 0;
+    const std::uint32_t kCount = 64;
+    const BufferUpdate kUpdates[] = { BufferUpdate::Static, BufferUpdate::Dynamic,
+        BufferUpdate::Stream };
+    for (BufferUpdate update: kUpdates)
+    {
+        BufferDesc desc;
+        desc.usage = BufferUsage::Uniform;
+        desc.size = kCount * 4;
+        desc.update = update;
+        const BufferHandle first = driver->createBuffer(desc);
+        const BufferHandle second = driver->createBuffer(desc);
+        std::uint32_t expected[kCount] = {};
+        std::uint32_t read[kCount] = {};
+        for (std::uint32_t frame = 0; frame < 5; ++frame)
+        {
+            driver->beginFrame();
+            // Less each frame: what is not written again stays.
+            for (std::uint32_t i = 0; i < kCount - frame * 8; ++i)
+            {
+                expected[i] = frame * 1000 + i;
+                driver->updateBuffer(first, i * 4, &expected[i], 4);
+                if (i % 8 == 0) driver->updateBuffer(second, i * 4, &expected[i], 4);
+            }
+            const std::uint32_t late = 77 + frame;
+            driver->updateBuffer(first, 12, &late, 4);
+            driver->copyBuffer(first, 0, second, 0, kCount * 4);
+            driver->updateBuffer(first, 12, &expected[3], 4);
+            driver->endFrame();
+            driver->present();
+            CHECK(driver->readBuffer(first, 0, sizeof(read), read));
+            CHECK(memcmp(read, expected, sizeof(read)) == 0);
+            CHECK(driver->readBuffer(second, 0, sizeof(read), read));
+            CHECK(read[3] == late && read[2] == expected[2]);
+            CHECK(read[kCount - 1] == expected[kCount - 1]);
+        }
+        driver->updateBuffer(first, 0, expected, 4);
+        driver->destroy(first);
+        driver->destroy(second);
+    }
+    CHECK(messages == 0);
+    if (messages) printf("unexpected: %s\n", lastMessage);
+    messages = 0;
+}
+
 void checkAliasing(Driver* driver, PlatformWindow* window)
 {
     messages = 0;
@@ -1475,6 +1839,17 @@ void checkAliasing(Driver* driver, PlatformWindow* window)
     desc.height = 512;
     desc.format = TextureFormat::RGBA8;
     desc.usage = kTextureSampled | kTextureRenderTarget;
+    const TextureHandle alone = driver->createTexture(desc);
+    desc.alias = alone;
+    const TextureHandle guest = driver->createTexture(desc);
+    CHECK(alone.valid() && guest.valid());
+    CHECK(clearAndRead(driver, window, alone, 1.0f, 0.0f, 0.0f));
+    CHECK(clearAndRead(driver, window, guest, 0.0f, 1.0f, 0.0f));
+    driver->destroy(alone);
+    CHECK(clearAndRead(driver, window, guest, 0.0f, 0.0f, 1.0f));
+    driver->destroy(guest);
+    desc.alias = TextureHandle();
+    desc.usage |= kTextureAliasable;
     const TextureHandle first = driver->createTexture(desc);
     const MemoryUsage before = driver->memoryUsage();
     desc.alias = first;
@@ -2431,6 +2806,7 @@ int main(int argc, char** argv)
 #ifdef PRISMA_TEST_VULKAN
         gl = headless::glPlatform(&headlessMain);
         vulkan = headless::vulkanPlatform(&headlessMain);
+        if (hasArgument(argc, argv, "offscreen")) vulkan.createSurface = nullptr;
 #else
         gl = headless::glPlatform(&headlessMain);
 #endif
@@ -2811,6 +3187,7 @@ int main(int argc, char** argv)
         checkListLimit(driver, window);
         checkMemoryUsage(driver);
         checkAliasing(driver, window);
+        checkSmallWrites(driver);
         checkDepthTextures(driver, window);
         checkPipelineExtras(driver, window);
         checkMeshShaders(driver, window, quad);
@@ -4652,6 +5029,7 @@ int main(int argc, char** argv)
         checkRegionHeights(driver);
         checkSrgbMipmaps(driver);
         checkOddMipmaps(driver);
+        checkMipmapsInsidePass(driver);
         checkSameImageCopy(driver);
 
         {
@@ -4964,6 +5342,40 @@ int main(int argc, char** argv)
             CHECK(messages == 0);
             if (messages) printf("unexpected: %s\n", lastMessage);
             driver->destroy(deferred);
+
+            // Equal shaders asked for at once share one program: the slot makes it a new one.
+            deferredDesc.uniformBlocks[0].name = "Params";
+            deferredDesc.uniformBlocks[0].slot = 3;
+            PipelineHandle equal[4];
+            for (int i = 0; i < 4; ++i)
+            {
+                deferredDesc.colorMask = static_cast<std::uint8_t>(i == 3 ? kColorAll : 1 << i);
+                equal[i] = driver->createPipelineDeferred(deferredDesc);
+                CHECK(equal[i].valid());
+            }
+            driver->destroy(equal[0]);
+            for (int i = 3; i > 0; --i)
+            {
+                status = PipelineStatus::Pending;
+                while (status == PipelineStatus::Pending) status = driver->pipelineStatus(equal[i]);
+                CHECK(status == PipelineStatus::Ready);
+            }
+            driver->destroy(equal[2]);
+            driver->destroy(equal[1]);
+            driver->beginFrame();
+            driver->beginRenderPass(black);
+            driver->bindUniformBuffer(3, params, kParamGreen * stride, sizeof(Params));
+            driver->bindPipeline(equal[3]);
+            driver->bindVertexBuffer(0, quad, 0);
+            driver->bindIndexBuffer(quadIndices);
+            driver->drawIndexed(6, 0);
+            driver->endRenderPass();
+            CHECK(pixelIs(80, 120, 0, 255, 0));
+            driver->endFrame();
+            driver->present();
+            driver->destroy(equal[3]);
+            CHECK(messages == 0);
+            if (messages) printf("unexpected: %s\n", lastMessage);
 
             const PipelineHandle unfinished = driver->createPipelineDeferred(flatPipelineDesc);
             driver->destroy(unfinished);
@@ -5363,9 +5775,11 @@ int main(int argc, char** argv)
         msaaDesc.samples = 3;
         CHECK(!driver->createTexture(msaaDesc).valid());
         msaaDesc.samples = 4;
-        msaaDesc.usage = kTextureSampled | kTextureRenderTarget;
+        msaaDesc.usage = kTextureSampled;
         CHECK(!driver->createTexture(msaaDesc).valid());
         CHECK(messages == 2);
+        checkSampledMultisample(driver, flatPipelineDesc, wedge, params, kParamRedMid * stride,
+                nearest, desc.webProfile);
 
         PipelineDesc msaaPipelineDesc = flatPipelineDesc;
         msaaPipelineDesc.blend = false;
@@ -6429,6 +6843,39 @@ int main(int argc, char** argv)
 
             if (storagePipeline.valid())
             {
+                // Every pass reads what was in the buffer when it was recorded.
+                BufferDesc changingDesc = colorsDesc;
+                changingDesc.data = nullptr;
+                changingDesc.update = BufferUpdate::Dynamic;
+                const BufferHandle changing = driver->createBuffer(changingDesc);
+                for (int i = 0; i < 6; ++i)
+                {
+                    const float color[4] = { i % 3 == 0 ? 1.0f : 0.0f, i % 3 == 1 ? 1.0f : 0.0f,
+                        i % 3 == 2 ? 1.0f : 0.0f, 1.0f };
+                    driver->updateBuffer(changing, 16, color, sizeof(color));
+                    RenderPassDesc half = black;
+                    half.colorLoad = i ? LoadOp::Load : LoadOp::Clear;
+                    driver->beginRenderPass(half);
+                    Rect column;
+                    column.x = i * 40;
+                    column.width = 40;
+                    column.height = 240;
+                    driver->setScissor(column);
+                    driver->bindUniformBuffer(2, params, kParamGreen * stride, sizeof(Params));
+                    driver->bindStorageBuffer(1, changing, 0, sizeof(kTwoColors));
+                    driver->bindPipeline(storagePipeline);
+                    driver->bindVertexBuffer(0, buffer, 0);
+                    driver->draw(3, 0);
+                    driver->endRenderPass();
+                }
+                for (int i = 0; i < 6; ++i)
+                    CHECK(pixelIs(i * 40 + 20, 120, i % 3 == 0 ? 255 : 0, i % 3 == 1 ? 255 : 0,
+                            i % 3 == 2 ? 255 : 0));
+                float kept[8] = {};
+                CHECK(driver->readBuffer(changing, 0, sizeof(kept), kept));
+                CHECK(kept[4] == 0.0f && kept[5] == 0.0f && kept[6] == 1.0f && kept[7] == 1.0f);
+                driver->destroy(changing);
+
                 driver->beginRenderPass(black);
                 driver->bindUniformBuffer(2, params, kParamGreen * stride, sizeof(Params));
                 driver->bindStorageBuffer(1, colors, 0, sizeof(kTwoColors));
@@ -6741,7 +7188,9 @@ int main(int argc, char** argv)
             if (messages) printf("unexpected: %s\n", lastMessage);
         }
 
-        if (!skipIf(useD3D12, "multiple windows", "the d3d12 driver has one offscreen window"))
+        const bool offscreen = hasArgument(argc, argv, "offscreen");
+        if (offscreen) CHECK(!driver->caps().multipleWindows);
+        if (!skipIf(useD3D12 || offscreen, "multiple windows", "an offscreen driver has no windows"))
         {
             CHECK(driver->caps().multipleWindows);
             PlatformWindow* secondWindow = nullptr;
@@ -7943,6 +8392,7 @@ int main(int argc, char** argv)
         platform_shutdown();
     }
 
+    if (performanceMessages) printf("%d performance messages\n", performanceMessages);
     printf("%d checks, %d failed, %d skipped\n", checks, failures, skipped);
     if (failures)
     {

@@ -43,11 +43,18 @@ Usage flag                 Meaning
 ``kTextureRenderTarget``   Drawn into
 ``kTextureStorage``        Read and written by shaders
 ``kTextureTransient``      Contents exist only inside a render pass
+``kTextureAliasable``      Others may share its memory (see below)
 =========================  ====================================================
 
 A transient texture is a render target with one mip and no data; its passes never
 load it and nothing else may access it. With ``Caps::memorylessTargets`` it takes
 no memory.
+
+A texture with more than one of ``samples`` is a 2D render target with one mip and
+no data. With ``Caps::sampledMultisample`` it may also be ``kTextureSampled``: a
+shader declares it as ``sampler2DMS`` and reads one sample with ``texelFetch``, for
+a resolve of its own. The sampler given to ``bindTexture`` has no effect. OpenGL ES
+needs 3.1, and WebGL does not have it.
 
 Formats include 8, 16 and 32-bit colour, depth and depth-stencil, and the
 compressed BC, ETC2/EAC and ASTC families (``Caps::textureBC``,
@@ -72,8 +79,9 @@ Shared memory
 
 ``TextureDesc::alias`` places a render target or storage texture in the memory of
 another, for textures used in different parts of a frame. Writing one makes the
-contents of the other undefined. Without ``Caps::memoryAliasing`` each texture has
-its own memory, with the same rules.
+contents of the other undefined. Create the first one with ``kTextureAliasable``.
+Without that flag or ``Caps::memoryAliasing`` each texture has its own memory, with
+the same rules.
 
 Preparing from another thread
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

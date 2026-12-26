@@ -154,6 +154,10 @@ foreach(group ubos textures ssbos images separate_images separate_samplers)
     string(JSON type GET "${reflection}" ${group} ${index} type)
     if(type MATCHES "CubeArray")
       set(min_es 320)
+    elseif(type MATCHES "2DMSArray")
+      set(min_es 320)
+    elseif(type MATCHES "2DMS" AND min_es LESS 310)
+      set(min_es 310)
     endif()
     set(read_only "")
     if(group STREQUAL "ssbos")
@@ -177,9 +181,31 @@ endif()
 
 set(emit_fixup "{ gl_Position.z = 2.0 * gl_Position.z - gl_Position.w; EmitVertex(); }")
 
+# What spirv-cross writes from plain glslang output runs slower on some OpenGL drivers. -O inlines
+# every function: a shader with specialization constants holds many paths and would grow several
+# times, so it keeps its functions.
+set(gl_spv ${spv})
+set(optimize -O)
+if(reflection MATCHES "\"specialization_constants\"")
+  set(optimize --eliminate-dead-branches --merge-return --private-to-local
+               --eliminate-local-single-block --eliminate-local-single-store --ssa-rewrite --ccp
+               --eliminate-dead-code-aggressive --simplify-instructions --redundancy-elimination
+               --merge-blocks --eliminate-dead-code-aggressive)
+endif()
+if(SPIRV_OPT AND NOT vulkan_only)
+  execute_process(COMMAND ${SPIRV_OPT} ${optimize} --preserve-interface --preserve-bindings ${spv}
+                          -o ${WORK}/shader.gl.spv
+                  RESULT_VARIABLE result OUTPUT_VARIABLE log ERROR_VARIABLE log)
+  if(result EQUAL 0)
+    set(gl_spv ${WORK}/shader.gl.spv)
+  else()
+    message(WARNING "${SOURCE}: spirv-opt failed, the OpenGL shader is not optimized\n${log}")
+  endif()
+endif()
+
 set(glsl "")
 if(NOT vulkan_only)
-  execute_process(COMMAND ${SPIRV_CROSS} ${spv} --no-es --version 460
+  execute_process(COMMAND ${SPIRV_CROSS} ${gl_spv} --no-es --version 460
                   RESULT_VARIABLE result OUTPUT_VARIABLE glsl ERROR_VARIABLE log)
   if(NOT result EQUAL 0)
     message(FATAL_ERROR "${SOURCE}: GLSL 460 generation failed\n${glsl}${log}")
@@ -292,7 +318,7 @@ foreach(version 300 310 320)
   if(version LESS min_es)
     continue()
   endif()
-  execute_process(COMMAND ${SPIRV_CROSS} ${spv} --es --version ${version} ${fixup}
+  execute_process(COMMAND ${SPIRV_CROSS} ${gl_spv} --es --version ${version} ${fixup}
                   RESULT_VARIABLE result OUTPUT_VARIABLE essl ERROR_VARIABLE log)
   if(NOT result EQUAL 0)
     continue()
@@ -316,7 +342,7 @@ endforeach()
 
 set(essl320_inner "nullptr")
 if(ESSL AND NOT vulkan_only AND (stage STREQUAL "Vertex" OR stage STREQUAL "TessEval"))
-  execute_process(COMMAND ${SPIRV_CROSS} ${spv} --es --version 320
+  execute_process(COMMAND ${SPIRV_CROSS} ${gl_spv} --es --version 320
                   RESULT_VARIABLE result OUTPUT_VARIABLE inner ERROR_VARIABLE log)
   if(result EQUAL 0)
     drop_unused_samplers(inner)

@@ -1,11 +1,13 @@
 #include "prisma/rhi/Driver.h"
 #include "prisma/rhi/Format.h"
 #include "prisma/rhi/HandleCast.h"
+#include "prisma/rhi/vulkan/PointCoord.h"
 #include "prisma/rhi/vulkan/VulkanFunctions.h"
 #include "prisma/rhi/vulkan/VulkanMemory.h"
 
 #include <ct/hashmap.hpp>
 #include <ct/thread.hpp>
+#include <ct/threadpool.hpp>
 #include <ct/vector.hpp>
 
 #include <stdio.h>
@@ -27,6 +29,7 @@ const VkDescriptorBindingFlags kBindlessFlags = VK_DESCRIPTOR_BINDING_UPDATE_AFT
 // frames of a scene create pipelines frame after frame, and saving inside that burst would only
 // mean saving again.
 const std::uint32_t kPipelineCacheQuietFrames = 120;
+const unsigned kPipelineThreads = 4;
 const char kPipelineCacheKey[] = "prisma.vulkan.VkPipelineCache";
 const std::uint64_t kStagingBudget = 64u * 1024u * 1024u;
 const char* const kValidationLayer = "VK_LAYER_KHRONOS_validation";
@@ -92,6 +95,8 @@ struct VulkanBuffer
 struct VulkanShader
 {
     VkShaderModule module = VK_NULL_HANDLE;
+    // The same shader for pipelines that draw into textures, when it reads gl_PointCoord.
+    VkShaderModule textureModule = VK_NULL_HANDLE;
     ShaderStage stage = ShaderStage::Vertex;
     std::uint32_t slotCount[4] = {};
     std::uint32_t slots[4][PipelineDesc::kMaxTextures] = {};
@@ -133,8 +138,54 @@ struct VulkanSpecialization
     }
 };
 
+// What vkCreateGraphicsPipelines reads; the structures point at each other, so it never moves.
+struct VulkanGraphicsState
+{
+    VkPipelineShaderStageCreateInfo stages[5] = {};
+    VulkanSpecialization specialization;
+    VkPipelineTessellationDomainOriginStateCreateInfo domainOrigin = {};
+    VkPipelineTessellationStateCreateInfo tessellation = {};
+    VkVertexInputBindingDescription bindings[PipelineDesc::kMaxVertexBuffers] = {};
+    VkVertexInputAttributeDescription attributes[PipelineDesc::kMaxAttributes] = {};
+    VkPipelineVertexInputStateCreateInfo vertexInput = {};
+    VkPipelineInputAssemblyStateCreateInfo assembly = {};
+    VkPipelineViewportStateCreateInfo viewport = {};
+    VkPipelineRasterizationStateCreateInfo raster = {};
+    VkPipelineMultisampleStateCreateInfo multisample = {};
+    VkPipelineDepthStencilStateCreateInfo depthStencil = {};
+    VkFormat colorFormats[TargetFormats::kMaxColors] = {};
+    VkPipelineColorBlendAttachmentState blends[TargetFormats::kMaxColors] = {};
+    VkPipelineColorBlendStateCreateInfo blend = {};
+    VkDynamicState dynamicStates[5] = {};
+    VkPipelineDynamicStateCreateInfo dynamic = {};
+    VkPipelineRenderingCreateInfo rendering = {};
+    VkGraphicsPipelineCreateInfo info = {};
+
+    VulkanGraphicsState() = default;
+    VulkanGraphicsState(const VulkanGraphicsState&) = delete;
+    VulkanGraphicsState& operator=(const VulkanGraphicsState&) = delete;
+};
+
+struct VulkanPendingPipeline
+{
+    VulkanGraphicsState state;
+    ct::Vector<char> name;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkResult result = VK_NOT_READY;
+    ct::Atomic<bool> done{ false };
+};
+
+// Pipelines with the same shaders and constants, built one after the other: the first one
+// leaves the code in the cache, instead of several threads compiling it at once.
+struct VulkanPendingGroup
+{
+    std::uint64_t key = 0;
+    ct::Vector<VulkanPendingPipeline*> waiting;
+};
+
 struct VulkanPipeline
 {
+    VulkanPendingPipeline* pending = nullptr;
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
@@ -236,6 +287,23 @@ struct ComputeAccess
 const std::uint64_t kAnyBuffer = 1;
 const ComputeAccess kAnyAccess = { kAnyBuffer, ~0u };
 const std::uint32_t kCapabilityPhysicalStorageBufferAddresses = 5347;
+
+const char* vendorName(std::uint32_t id)
+{
+    switch (id)
+    {
+        case 0x1002: return "AMD";
+        case 0x1010: return "Imagination";
+        case 0x106B: return "Apple";
+        case 0x10DE: return "NVIDIA";
+        case 0x13B5: return "ARM";
+        case 0x1414: return "Microsoft";
+        case 0x5143: return "Qualcomm";
+        case 0x8086: return "Intel";
+        case 0x10005: return "Mesa";
+        default: return "";
+    }
+}
 
 bool usesCapability(const std::uint32_t* words, std::uint32_t count, std::uint32_t capability)
 {
@@ -600,7 +668,8 @@ bool validSamples(const TextureDesc& desc, std::uint32_t maxSamples)
     if (desc.samples == 1) return true;
     return (desc.samples == 2 || desc.samples == 4 || desc.samples == 8) &&
            desc.samples <= maxSamples && desc.type == TextureType::Texture2D &&
-           desc.mipLevels == 1 && (desc.usage & ~kTextureTransient) == kTextureRenderTarget &&
+           desc.mipLevels == 1 && (desc.usage & kTextureRenderTarget) &&
+           !(desc.usage & kTextureStorage) &&
            !desc.data;
 }
 
@@ -1023,6 +1092,8 @@ public:
     {
         if (device_)
         {
+            waitForPending();
+            delete pipelineThreads_;
             vkDeviceWaitIdle(device_);
             if (pipelinesCreated_ > 0) savePipelineCache();
             if (pipelineCache_) vkDestroyPipelineCache(device_, pipelineCache_, nullptr);
@@ -1060,7 +1131,10 @@ public:
                 memory_.free(accel.storage.allocation);
             }
             for (VulkanShader& shader: shaders_)
+            {
                 vkDestroyShaderModule(device_, shader.module, nullptr);
+                vkDestroyShaderModule(device_, shader.textureModule, nullptr);
+            }
             for (VulkanBuffer& buffer: buffers_)
             {
                 for (std::uint32_t i = 0; i < buffer.versionCount; ++i)
@@ -1618,10 +1692,144 @@ public:
             return ShaderHandle();
         }
         setName(VK_OBJECT_TYPE_SHADER_MODULE, (std::uint64_t) shader.module, desc.debugName);
+        ct::Vector<std::uint32_t> mirrored;
+        if (desc.stage == ShaderStage::Fragment &&
+                mirrorPointCoord(info.pCode, desc.spirvSize / 4, &mirrored))
+        {
+            info.codeSize = mirrored.size() * 4;
+            info.pCode = mirrored.data();
+            if (vkCreateShaderModule(device_, &info, nullptr, &shader.textureModule) != VK_SUCCESS)
+            {
+                log("createShader: could not create the shader module");
+                vkDestroyShaderModule(device_, shader.module, nullptr);
+                return ShaderHandle();
+            }
+            setName(VK_OBJECT_TYPE_SHADER_MODULE, (std::uint64_t) shader.textureModule,
+                    desc.debugName);
+        }
         return handleCast<ShaderHandle>(shaders_.insert(shader));
     }
 
     PipelineHandle createPipeline(const PipelineDesc& desc) override
+    {
+        VulkanGraphicsState state;
+        return createGraphicsPipeline(desc, state, nullptr);
+    }
+
+    PipelineHandle createPipelineDeferred(const PipelineDesc& desc) override
+    {
+        if (!ct::Thread::kAvailable) return createPipeline(desc);
+        VulkanPendingPipeline* pending = new VulkanPendingPipeline();
+        const PipelineHandle handle = createGraphicsPipeline(desc, pending->state, pending);
+        if (!handle.valid()) delete pending;
+        return handle;
+    }
+
+    PipelineStatus pipelineStatus(PipelineHandle handle) override
+    {
+        VulkanPipeline* pipeline = pipelines_.get(handleCast<PipelineSlot>(handle));
+        if (!pipeline) return PipelineStatus::Failed;
+        if (pipeline->pending)
+        {
+            if (!pipeline->pending->done.load()) return PipelineStatus::Pending;
+            takePending(*pipeline);
+        }
+        return pipeline->pipeline ? PipelineStatus::Ready : PipelineStatus::Failed;
+    }
+
+    static std::uint64_t shaderKey(const PipelineDesc& desc)
+    {
+        std::uint64_t key = 1469598103934665603ull;
+        const auto add = [&key](const void* data, std::size_t size) {
+            const unsigned char* bytes = static_cast<const unsigned char*>(data);
+            for (std::size_t i = 0; i < size; ++i) key = (key ^ bytes[i]) * 1099511628211ull;
+        };
+        const ShaderHandle stages[] = { desc.vertexShader, desc.fragmentShader,
+            desc.geometryShader, desc.tessControlShader, desc.tessEvalShader, desc.meshShader,
+            desc.taskShader };
+        for (const ShaderHandle& stage: stages) add(&stage, sizeof stage);
+        for (std::uint32_t i = 0; i < desc.specializationConstantCount; ++i)
+        {
+            add(&desc.specializationConstants[i].id, sizeof desc.specializationConstants[i].id);
+            add(&desc.specializationConstants[i].u, sizeof desc.specializationConstants[i].u);
+        }
+        return key;
+    }
+
+    // True if a job with the same shaders is running and will build this one too.
+    bool joinGroup(std::uint64_t key, VulkanPendingPipeline* pending)
+    {
+        ct::LockGuard guard(pendingMutex_);
+        for (VulkanPendingGroup& group: pendingGroups_)
+        {
+            if (group.key != key) continue;
+            group.waiting.push_back(pending);
+            return true;
+        }
+        VulkanPendingGroup group;
+        group.key = key;
+        pendingGroups_.push_back(group);
+        return false;
+    }
+
+    VulkanPendingPipeline* nextInGroup(std::uint64_t key)
+    {
+        ct::LockGuard guard(pendingMutex_);
+        for (std::size_t i = 0; i < pendingGroups_.size(); ++i)
+        {
+            VulkanPendingGroup& group = pendingGroups_[i];
+            if (group.key != key) continue;
+            if (group.waiting.empty())
+            {
+                pendingGroups_.erase(pendingGroups_.begin() + i);
+                return nullptr;
+            }
+            VulkanPendingPipeline* next = group.waiting.back();
+            group.waiting.pop_back();
+            return next;
+        }
+        return nullptr;
+    }
+
+    void buildGroup(std::uint64_t key, VulkanPendingPipeline* pending)
+    {
+        while (pending)
+        {
+            pending->result = vkCreateGraphicsPipelines(device_, pipelineCache_, 1,
+                    &pending->state.info, nullptr, &pending->pipeline);
+            VulkanPendingPipeline* next = nextInGroup(key);
+            pending->done.store(true); // the other thread may free it from here on
+            pending = next;
+        }
+    }
+
+    void takePending(VulkanPipeline& pipeline)
+    {
+        VulkanPendingPipeline* pending = pipeline.pending;
+        pipeline.pending = nullptr;
+        pipeline.pipeline = pending->result == VK_SUCCESS ? pending->pipeline : VK_NULL_HANDLE;
+        if (pipeline.pipeline)
+        {
+            setName(VK_OBJECT_TYPE_PIPELINE, (std::uint64_t) pipeline.pipeline,
+                    pending->name.empty() ? nullptr : pending->name.data());
+            ++pipelinesCreated_;
+            quietFrames_ = 0;
+        }
+        else
+            log("createPipeline: could not create the pipeline");
+        delete pending;
+    }
+
+    void waitForPending()
+    {
+        if (!pipelineThreads_) return;
+        pipelineThreads_->wait_all();
+        for (VulkanPipeline& pipeline: pipelines_)
+            if (pipeline.pending) takePending(pipeline);
+    }
+
+    PipelineHandle createGraphicsPipeline(const PipelineDesc& desc, VulkanGraphicsState& state,
+            VulkanPendingPipeline* pending)
     {
         const VulkanShader* vertex = shaders_.get(handleCast<ShaderSlot>(desc.vertexShader));
         const VulkanShader* fragment = shaders_.get(handleCast<ShaderSlot>(desc.fragmentShader));
@@ -1686,7 +1894,7 @@ public:
             return PipelineHandle();
         }
 
-        VkPipelineShaderStageCreateInfo stages[5] = {};
+        VkPipelineShaderStageCreateInfo(&stages)[5] = state.stages;
         std::uint32_t stageCount = 1;
         stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         stages[0].stage = mesh ? VK_SHADER_STAGE_MESH_BIT_EXT : VK_SHADER_STAGE_VERTEX_BIT;
@@ -1696,7 +1904,9 @@ public:
         {
             stages[stageCount].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
             stages[stageCount].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-            stages[stageCount].module = fragment->module;
+            stages[stageCount].module = !desc.targets.window && fragment->textureModule
+                                                  ? fragment->textureModule
+                                                  : fragment->module;
             stages[stageCount].pName = "main";
             ++stageCount;
         }
@@ -1731,7 +1941,7 @@ public:
         }
         const VulkanShader* const shaders[kGraphicsStages] = { first, fragment, geometry, control,
             evaluation, task };
-        VulkanSpecialization specialization;
+        VulkanSpecialization& specialization = state.specialization;
         const VkSpecializationInfo* specializationInfo =
                 specialization.fill(desc.specializationConstants, desc.specializationConstantCount,
                         shaders, kGraphicsStages);
@@ -1740,16 +1950,16 @@ public:
         // The viewport is flipped to OpenGL's y-up, so the tessellator's domain is too: with a
         // lower-left origin the vertex order of the evaluation shader means what it means in
         // OpenGL.
-        VkPipelineTessellationDomainOriginStateCreateInfo domainOrigin = {};
+        VkPipelineTessellationDomainOriginStateCreateInfo& domainOrigin = state.domainOrigin;
         domainOrigin.sType =
                 VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_DOMAIN_ORIGIN_STATE_CREATE_INFO;
         domainOrigin.domainOrigin = VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT;
-        VkPipelineTessellationStateCreateInfo tessellation = {};
+        VkPipelineTessellationStateCreateInfo& tessellation = state.tessellation;
         tessellation.sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO;
         tessellation.pNext = &domainOrigin;
         tessellation.patchControlPoints = desc.patchControlPoints;
 
-        VkVertexInputBindingDescription bindings[PipelineDesc::kMaxVertexBuffers] = {};
+        VkVertexInputBindingDescription* const bindings = state.bindings;
         for (std::uint32_t i = 0; i < desc.vertexBufferCount; ++i)
         {
             bindings[i].binding = i;
@@ -1758,7 +1968,7 @@ public:
                                             ? VK_VERTEX_INPUT_RATE_INSTANCE
                                             : VK_VERTEX_INPUT_RATE_VERTEX;
         }
-        VkVertexInputAttributeDescription attributes[PipelineDesc::kMaxAttributes] = {};
+        VkVertexInputAttributeDescription* const attributes = state.attributes;
         for (std::uint32_t i = 0; i < desc.attributeCount; ++i)
         {
             attributes[i].location = desc.attributes[i].location;
@@ -1766,14 +1976,14 @@ public:
             attributes[i].format = toVkFormat(desc.attributes[i].format);
             attributes[i].offset = desc.attributes[i].offset;
         }
-        VkPipelineVertexInputStateCreateInfo vertexInput = {};
+        VkPipelineVertexInputStateCreateInfo& vertexInput = state.vertexInput;
         vertexInput.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
         vertexInput.vertexBindingDescriptionCount = desc.vertexBufferCount;
         vertexInput.pVertexBindingDescriptions = bindings;
         vertexInput.vertexAttributeDescriptionCount = desc.attributeCount;
         vertexInput.pVertexAttributeDescriptions = attributes;
 
-        VkPipelineInputAssemblyStateCreateInfo assembly = {};
+        VkPipelineInputAssemblyStateCreateInfo& assembly = state.assembly;
         assembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
         assembly.topology = toVkTopology(desc.topology);
         assembly.primitiveRestartEnable = desc.topology == Topology::TriangleStrip ||
@@ -1781,12 +1991,12 @@ public:
                                           desc.topology == Topology::LineStripAdjacency ||
                                           desc.topology == Topology::TriangleStripAdjacency;
 
-        VkPipelineViewportStateCreateInfo viewport = {};
+        VkPipelineViewportStateCreateInfo& viewport = state.viewport;
         viewport.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
         viewport.viewportCount = 1;
         viewport.scissorCount = 1;
 
-        VkPipelineRasterizationStateCreateInfo raster = {};
+        VkPipelineRasterizationStateCreateInfo& raster = state.raster;
         raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
         raster.polygonMode = VK_POLYGON_MODE_FILL;
         raster.lineWidth = 1.0f;
@@ -1802,7 +2012,7 @@ public:
         raster.frontFace = desc.frontFace == FrontFace::Clockwise ? VK_FRONT_FACE_CLOCKWISE
                                                                   : VK_FRONT_FACE_COUNTER_CLOCKWISE;
 
-        VkPipelineMultisampleStateCreateInfo multisample = {};
+        VkPipelineMultisampleStateCreateInfo& multisample = state.multisample;
         multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
         multisample.alphaToCoverageEnable = desc.alphaToCoverage;
         multisample.sampleShadingEnable = desc.minSampleShading > 0.0f;
@@ -1810,7 +2020,7 @@ public:
         multisample.rasterizationSamples =
                 desc.targets.window ? VK_SAMPLE_COUNT_1_BIT : toSampleCount(desc.targets.samples);
 
-        VkPipelineDepthStencilStateCreateInfo depthStencil = {};
+        VkPipelineDepthStencilStateCreateInfo& depthStencil = state.depthStencil;
         depthStencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
         depthStencil.depthTestEnable = desc.depthTest;
         depthStencil.depthWriteEnable = desc.depthWrite;
@@ -1830,8 +2040,8 @@ public:
         }
 
         const std::uint32_t colorCount = desc.targets.window ? 1 : desc.targets.colorCount;
-        VkFormat colorFormats[TargetFormats::kMaxColors] = {};
-        VkPipelineColorBlendAttachmentState blends[TargetFormats::kMaxColors] = {};
+        VkFormat* const colorFormats = state.colorFormats;
+        VkPipelineColorBlendAttachmentState* const blends = state.blends;
         BlendState shared;
         shared.blend = desc.blend;
         shared.srcColor = desc.srcColor;
@@ -1858,7 +2068,7 @@ public:
             if (state.colorMask & kColorBlue) blends[i].colorWriteMask |= VK_COLOR_COMPONENT_B_BIT;
             if (state.colorMask & kColorAlpha) blends[i].colorWriteMask |= VK_COLOR_COMPONENT_A_BIT;
         }
-        VkPipelineColorBlendStateCreateInfo blend = {};
+        VkPipelineColorBlendStateCreateInfo& blend = state.blend;
         blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
         blend.attachmentCount = colorCount;
         blend.pAttachments = blends;
@@ -1866,12 +2076,13 @@ public:
         const VkDynamicState dynamicStates[5] = { VK_DYNAMIC_STATE_VIEWPORT,
             VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_FRONT_FACE,
             VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_BLEND_CONSTANTS };
-        VkPipelineDynamicStateCreateInfo dynamic = {};
+        memcpy(state.dynamicStates, dynamicStates, sizeof(dynamicStates));
+        VkPipelineDynamicStateCreateInfo& dynamic = state.dynamic;
         dynamic.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
         dynamic.dynamicStateCount = 5;
-        dynamic.pDynamicStates = dynamicStates;
+        dynamic.pDynamicStates = state.dynamicStates;
 
-        VkPipelineRenderingCreateInfo rendering = {};
+        VkPipelineRenderingCreateInfo& rendering = state.rendering;
         rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
         rendering.colorAttachmentCount = colorCount;
         rendering.pColorAttachmentFormats = colorFormats;
@@ -1998,7 +2209,7 @@ public:
             return PipelineHandle();
         }
 
-        VkGraphicsPipelineCreateInfo info = {};
+        VkGraphicsPipelineCreateInfo& info = state.info;
         info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
         info.pNext = &rendering;
         info.stageCount = stageCount;
@@ -2013,6 +2224,25 @@ public:
         info.pColorBlendState = &blend;
         info.pDynamicState = &dynamic;
         info.layout = pipeline.layout;
+        if (pending)
+        {
+            if (desc.debugName)
+            {
+                pending->name.resize(strlen(desc.debugName) + 1);
+                memcpy(pending->name.data(), desc.debugName, pending->name.size());
+            }
+            pipeline.pending = pending;
+            if (!pipelineThreads_)
+            {
+                const unsigned cores = ct::Thread::hardware_concurrency();
+                pipelineThreads_ =
+                        new ct::ThreadPool(cores > 2 * kPipelineThreads ? kPipelineThreads : 2);
+            }
+            const std::uint64_t key = shaderKey(desc);
+            if (!joinGroup(key, pending))
+                pipelineThreads_->submit([this, key, pending] { buildGroup(key, pending); });
+            return handleCast<PipelineHandle>(pipelines_.insert(pipeline));
+        }
         if (vkCreateGraphicsPipelines(device_, pipelineCache_, 1, &info, nullptr,
                     &pipeline.pipeline) != VK_SUCCESS)
         {
@@ -2082,6 +2312,7 @@ public:
                 "generation or view formats");
             return false;
         }
+        if (source->allocation.own) return buildTexture(desc, texture);
         std::uint32_t group = source->aliasGroup;
         if (!group)
         {
@@ -2368,7 +2599,9 @@ public:
         const ShaderSlot slot = handleCast<ShaderSlot>(handle);
         const VulkanShader* shader = shaders_.get(slot);
         if (!shader) return;
+        waitForPending(); // they read the module
         vkDestroyShaderModule(device_, shader->module, nullptr);
+        vkDestroyShaderModule(device_, shader->textureModule, nullptr);
         shaders_.erase(slot);
     }
 
@@ -2377,6 +2610,7 @@ public:
         const PipelineSlot slot = handleCast<PipelineSlot>(handle);
         const VulkanPipeline* pipeline = pipelines_.get(slot);
         if (!pipeline) return;
+        if (pipeline->pending) waitForPending();
         Garbage item;
         item.frame = frameNumber_;
         item.pipeline = pipeline->pipeline;
@@ -2433,7 +2667,8 @@ public:
     QueryHandle createQuery(QueryType type) override
     {
         const bool time = type == QueryType::Time;
-        if ((time && !caps_.timerQueries) || (!time && !caps_.occlusionQueries))
+        if ((time && !caps_.timerQueries) || (!time && !caps_.occlusionQueries) ||
+                (type == QueryType::Samples && !caps_.sampleQueries))
             return QueryHandle();
 
         VulkanQuery query;
@@ -2469,7 +2704,7 @@ public:
         const QuerySlotHandle slot = handleCast<QuerySlotHandle>(handle);
         const VulkanQuery* query = queries_.get(slot);
         if (!query) return;
-        if (query->active >= 0 && query->type == QueryType::Occlusion) endQuery(handle);
+        if (query->active >= 0 && query->type != QueryType::Time) endQuery(handle);
         for (std::uint32_t i = 0; i < kQuerySlots; ++i)
         {
             Garbage item;
@@ -2487,7 +2722,7 @@ public:
         if (onList("beginQuery: not on a command list, only on the frame list")) return;
         VulkanQuery* query = queries_.get(handleCast<QuerySlotHandle>(handle));
         if (!query || !frameReady_ || query->active >= 0 ||
-                (query->type == QueryType::Occlusion && (!rec.passActive_ || rec.occlusionActive_)))
+                (query->type != QueryType::Time && (!rec.passActive_ || rec.occlusionActive_)))
         {
             log("beginQuery: invalid or already open query, or an occlusion query outside a "
                 "render pass");
@@ -2514,10 +2749,11 @@ public:
 
         VkCommandBuffer commands = cmd(rec);
         const std::uint32_t index = query->slots[slot];
-        if (query->type == QueryType::Occlusion)
+        if (query->type != QueryType::Time)
         {
             vkResetQueryPool(device_, occlusionPool_, index, 1);
-            vkCmdBeginQuery(commands, occlusionPool_, index, 0);
+            vkCmdBeginQuery(commands, occlusionPool_, index,
+                    query->type == QueryType::Samples ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
             rec.occlusionActive_ = true;
             rec.openOcclusion_ = handle;
         }
@@ -2544,7 +2780,7 @@ public:
 
         VkCommandBuffer commands = cmd(rec);
         const std::uint32_t index = query->slots[slot];
-        if (query->type == QueryType::Occlusion)
+        if (query->type != QueryType::Time)
         {
             vkCmdEndQuery(commands, occlusionPool_, index);
             rec.occlusionActive_ = false;
@@ -2604,7 +2840,7 @@ public:
                         static_cast<double>((data[2] - data[0]) & timestampMask_) *
                         timestampPeriod_);
             else
-                *result = data[0] ? 1 : 0;
+                *result = query->type == QueryType::Samples ? data[0] : (data[0] ? 1 : 0);
         }
         if (found) query->sequence[bestSlot] = 0;
         return found;
@@ -3097,7 +3333,8 @@ public:
     {
         Recording& rec = r();
         const VulkanTexture* bound = textures_.get(handleCast<TextureSlotHandle>(texture));
-        if (slot >= kMaxTextureSlots || !bound || (bound->usage & kTextureTransient) || bound->samples > 1 ||
+        if (slot >= kMaxTextureSlots || !bound || (bound->usage & kTextureTransient) ||
+                (bound->samples > 1 && !(bound->usage & kTextureSampled)) ||
                 !samplers_.contains(handleCast<SamplerSlotHandle>(sampler)))
         {
             log("bindTexture: invalid texture handle, sampler handle or slot");
@@ -4309,8 +4546,8 @@ private:
         }
         if (!validSamples(desc, caps_.maxSamples))
         {
-            log("createTexture: a multisampled texture must be a 2D render target only, with one "
-                "mip, no data and a supported sample count");
+            log("createTexture: a multisampled texture must be a 2D render target, with one mip, "
+                "no storage use, no data and a supported sample count");
             return false;
         }
         if (!validTransient(desc))
@@ -4427,11 +4664,10 @@ private:
             return false;
         }
 
-        VkMemoryRequirements requirements;
-        vkGetImageMemoryRequirements(device_, texture.image, &requirements);
-
         if (borrowed)
         {
+            VkMemoryRequirements requirements;
+            vkGetImageMemoryRequirements(device_, texture.image, &requirements);
             const bool fits = requirements.size <= borrowed->size &&
                               borrowed->offset % requirements.alignment == 0 &&
                               (requirements.memoryTypeBits & (1u << borrowed->type));
@@ -4449,12 +4685,14 @@ private:
             return false;
         }
         const bool lazy = transient &&
-                          memory_.allocate(requirements,
+                          memory_.allocateImage(texture.image,
                                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
                                           VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT,
-                                  VulkanMemoryKind::Image, &texture.allocation);
-        if ((!lazy && !memory_.allocate(requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                              VulkanMemoryKind::Image, &texture.allocation)) ||
+                                  true, &texture.allocation);
+        const bool shared = !(target || (desc.usage & kTextureStorage)) ||
+                            (desc.usage & kTextureAliasable);
+        if ((!lazy && !memory_.allocateImage(texture.image, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                              shared, &texture.allocation)) ||
                 vkBindImageMemory(device_, texture.image, texture.allocation.memory,
                         texture.allocation.offset) != VK_SUCCESS ||
                 !createFullView(texture))
@@ -5859,7 +6097,8 @@ private:
         Recording& rec = r();
         const VulkanPipeline* pipeline = pipelines_.get(handleCast<PipelineSlot>(rec.pipeline_));
         if (rec.passSkipped_) return nullptr;
-        if (!rec.passActive_ || !pipeline || pipeline->compute || instanceCount == 0)
+        if (!rec.passActive_ || !pipeline || !pipeline->pipeline || pipeline->compute ||
+                instanceCount == 0)
         {
             log("draw: no active render pass, no pipeline bound in this pass or no instances");
             return nullptr;
@@ -6324,7 +6563,8 @@ private:
             }
             BufferVersion& version = buffer->versions[buffer->current];
             markUsed(version.lastUsedFrame, frameNumber_);
-            buffer->gpuWritten = true;
+            if (!(pipeline.storageReadOnly & (1u << pipeline.storageSlots[i])))
+                buffer->gpuWritten = true;
             infos[i].buffer = version.buffer;
             infos[i].offset = binding.offset;
             infos[i].range = binding.size;
@@ -6780,6 +7020,7 @@ private:
         vkEnumeratePhysicalDevices(instance_, &count, devices.data());
 
         int bestScore = -1;
+        VkPhysicalDeviceProperties skippedDevice = {};
         for (std::uint32_t d = 0; d < count; ++d)
         {
             VkPhysicalDeviceProperties properties;
@@ -6812,11 +7053,16 @@ private:
                             &presents);
                 if ((families[f].queueFlags & VK_QUEUE_GRAPHICS_BIT) && presents) family = f;
             }
-            if (family == familyCount) continue;
+            const bool cpu = properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+            if (family == familyCount)
+            {
+                if (!cpu) skippedDevice = properties;
+                continue;
+            }
 
-            int score = 0;
-            if (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) score = 2;
-            if (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) score = 1;
+            int score = cpu ? 0 : 1;
+            if (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) score = 3;
+            if (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) score = 2;
             if (score > bestScore)
             {
                 bestScore = score;
@@ -6828,6 +7074,10 @@ private:
                 timestampMask_ = families[family].timestampValidBits >= 64
                                          ? ~0ull
                                          : (1ull << families[family].timestampValidBits) - 1;
+                caps_.softwareDevice = cpu;
+                snprintf(caps_.deviceName, sizeof(caps_.deviceName), "%s", properties.deviceName);
+                snprintf(caps_.deviceVendor, sizeof(caps_.deviceVendor), "%s",
+                        vendorName(properties.vendorID));
                 caps_.versionMajor = VK_API_VERSION_MAJOR(properties.apiVersion);
                 caps_.versionMinor = VK_API_VERSION_MINOR(properties.apiVersion);
                 caps_.maxTextureSize = properties.limits.maxImageDimension2D;
@@ -6868,6 +7118,7 @@ private:
                 caps_.textureETC2 = features.features.textureCompressionETC2;
                 caps_.textureASTC = features.features.textureCompressionASTC_LDR;
                 caps_.cubeArrays = features.features.imageCubeArray;
+                caps_.sampledMultisample = true;
                 VkFormatProperties floatProperties = {};
                 vkGetPhysicalDeviceFormatProperties(devices[d], VK_FORMAT_R32G32B32A32_SFLOAT,
                         &floatProperties);
@@ -6899,6 +7150,8 @@ private:
                         properties.limits.maxPerStageDescriptorStorageImages;
                 caps_.compressedTextureCopy = true;
                 caps_.occlusionQueries = features12.hostQueryReset;
+                caps_.sampleQueries =
+                        caps_.occlusionQueries && features.features.occlusionQueryPrecise;
                 caps_.timerQueries =
                         features12.hostQueryReset && properties.limits.timestampComputeAndGraphics;
                 timestampPeriod_ = properties.limits.timestampPeriod;
@@ -6919,6 +7172,15 @@ private:
             log("Vulkan: no device with Vulkan 1.3, dynamic rendering and presentation");
             return false;
         }
+        if (caps_.softwareDevice && skippedDevice.apiVersion != 0)
+        {
+            char text[640];
+            snprintf(text, sizeof(text),
+                    "Vulkan: %s cannot present to this window, drawing on the CPU with %s",
+                    skippedDevice.deviceName, caps_.deviceName);
+            log(text);
+        }
+        caps_.windowFragCoordFromTop = true;
         caps_.compute = true;
         caps_.textureViews = true;
         caps_.indirectDraw = true;
@@ -7111,6 +7373,7 @@ private:
         }
 
         VkPhysicalDeviceFeatures enabled = {};
+        enabled.occlusionQueryPrecise = caps_.sampleQueries;
         enabled.samplerAnisotropy = caps_.maxAnisotropy > 1.0f;
         enabled.fillModeNonSolid = caps_.wireframe;
         enabled.depthClamp = caps_.depthClamp;
@@ -7454,10 +7717,8 @@ private:
         if (vkCreateImage(device_, &image, nullptr, &window_->depthImage) != VK_SUCCESS)
             return false;
 
-        VkMemoryRequirements requirements;
-        vkGetImageMemoryRequirements(device_, window_->depthImage, &requirements);
-        if (!memory_.allocate(requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                    VulkanMemoryKind::Image, &window_->depthAllocation) ||
+        if (!memory_.allocateImage(window_->depthImage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false,
+                    &window_->depthAllocation) ||
                 vkBindImageMemory(device_, window_->depthImage, window_->depthAllocation.memory,
                         window_->depthAllocation.offset) != VK_SUCCESS)
             return false;
@@ -7555,10 +7816,8 @@ private:
             image.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
             image.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
             if (vkCreateImage(device_, &image, nullptr, &target.image) != VK_SUCCESS) return false;
-            VkMemoryRequirements requirements;
-            vkGetImageMemoryRequirements(device_, target.image, &requirements);
-            if (!memory_.allocate(requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                        VulkanMemoryKind::Image, &target.allocation) ||
+            if (!memory_.allocateImage(target.image, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false,
+                        &target.allocation) ||
                     vkBindImageMemory(device_, target.image, target.allocation.memory,
                             target.allocation.offset) != VK_SUCCESS)
             {
@@ -7827,6 +8086,9 @@ private:
     VkPipelineCache pipelineCache_ = VK_NULL_HANDLE;
     std::size_t savedCacheSize_ = 0;
     std::uint64_t pipelinesCreated_ = 0;
+    ct::ThreadPool* pipelineThreads_ = nullptr;
+    ct::Mutex pendingMutex_;
+    ct::Vector<VulkanPendingGroup> pendingGroups_;
     std::uint64_t savedPipelines_ = 0;
     std::uint32_t quietFrames_ = 0;
     VkDevice device_ = VK_NULL_HANDLE;

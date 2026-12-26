@@ -400,6 +400,12 @@ struct ResolvePair
     D3D12_CPU_DESCRIPTOR_HANDLE destinationView = {};
 };
 
+D3D12_QUERY_TYPE occlusionType(QueryType type)
+{
+    return type == QueryType::Samples ? D3D12_QUERY_TYPE_OCCLUSION
+                                      : D3D12_QUERY_TYPE_BINARY_OCCLUSION;
+}
+
 struct D3D12Query
 {
     QueryType type = QueryType::Occlusion;
@@ -1674,7 +1680,7 @@ public:
         const QuerySlot slot = handleCast<QuerySlot>(handle);
         const D3D12Query* query = queries_.get(slot);
         if (!query) return;
-        if (query->active >= 0 && query->type == QueryType::Occlusion) endQuery(handle);
+        if (query->active >= 0 && query->type != QueryType::Time) endQuery(handle);
         const bool time = query->type == QueryType::Time;
         for (std::uint32_t i = 0; i < kQuerySlots; ++i)
             (time ? freeTime_ : freeOcclusion_).push_back(query->slots[i]);
@@ -1824,7 +1830,7 @@ public:
         if (onList("d3d12: beginQuery: not on a command list, only on the frame list")) return;
         D3D12Query* query = queries_.get(handleCast<QuerySlot>(handle));
         if (!query || !frameOpen_ || query->active >= 0 ||
-                (query->type == QueryType::Occlusion && (!r().passActive_ || r().occlusionActive_)))
+                (query->type != QueryType::Time && (!r().passActive_ || r().occlusionActive_)))
         {
             log("d3d12: beginQuery: invalid or already open query, or an occlusion query outside a "
                 "render pass");
@@ -1851,9 +1857,9 @@ public:
 
         ID3D12GraphicsCommandList* list = commands();
         const std::uint32_t index = query->slots[slot];
-        if (query->type == QueryType::Occlusion)
+        if (query->type != QueryType::Time)
         {
-            list->BeginQuery(occlusionHeap_.get(), D3D12_QUERY_TYPE_BINARY_OCCLUSION, index);
+            list->BeginQuery(occlusionHeap_.get(), occlusionType(query->type), index);
             r().occlusionActive_ = true;
             r().openOcclusion_ = handle;
         }
@@ -1877,9 +1883,9 @@ public:
 
         ID3D12GraphicsCommandList* list = commands();
         const std::uint32_t index = query->slots[slot];
-        if (query->type == QueryType::Occlusion)
+        if (query->type != QueryType::Time)
         {
-            list->EndQuery(occlusionHeap_.get(), D3D12_QUERY_TYPE_BINARY_OCCLUSION, index);
+            list->EndQuery(occlusionHeap_.get(), occlusionType(query->type), index);
             r().occlusionActive_ = false;
             r().openOcclusion_ = QueryHandle();
         }
@@ -1940,7 +1946,7 @@ public:
                                                      1000000000.0 /
                                                      static_cast<double>(timestampFrequency_));
             else
-                *result = values[0] ? 1 : 0;
+                *result = query->type == QueryType::Samples ? values[0] : (values[0] ? 1 : 0);
         }
         if (found) query->sequence[bestSlot] = 0;
         return found;
@@ -2185,7 +2191,8 @@ public:
     {
         const D3D12Texture* bound = textures_.get(handleCast<TextureSlot>(texture));
         if (slot >= kTextureSlots || !bound || (bound->usage & kTextureTransient) ||
-                bound->samples > 1 || !samplers_.contains(handleCast<SamplerSlot>(sampler)))
+                (bound->samples > 1 && !(bound->usage & kTextureSampled)) ||
+                !samplers_.contains(handleCast<SamplerSlot>(sampler)))
         {
             log("d3d12: bindTexture: invalid texture handle, sampler handle or slot");
             return;
@@ -2917,7 +2924,7 @@ private:
             const bool time = query->type == QueryType::Time;
             const std::uint32_t index = query->slots[queryResolves_[i].slot];
             list->ResolveQueryData(time ? timeHeap_.get() : occlusionHeap_.get(),
-                    time ? D3D12_QUERY_TYPE_TIMESTAMP : D3D12_QUERY_TYPE_BINARY_OCCLUSION, index,
+                    time ? D3D12_QUERY_TYPE_TIMESTAMP : occlusionType(query->type), index,
                     time ? 2 : 1, time ? timeData_.get() : occlusionData_.get(), index * 8ull);
         }
     }
@@ -2927,7 +2934,8 @@ private:
         if (desc.samples == 1) return true;
         return (desc.samples == 2 || desc.samples == 4 || desc.samples == 8) &&
                desc.samples <= caps_.maxSamples && desc.type == TextureType::Texture2D &&
-               desc.mipLevels == 1 && (desc.usage & ~kTextureTransient) == kTextureRenderTarget &&
+               desc.mipLevels == 1 && (desc.usage & kTextureRenderTarget) &&
+               !(desc.usage & kTextureStorage) &&
                !desc.data;
     }
 
@@ -3002,8 +3010,8 @@ private:
         }
         if (!validSamples(desc))
         {
-            log("d3d12: createTexture: a multisampled texture must be a 2D render target only, "
-                "with one mip, no data and a supported sample count");
+            log("d3d12: createTexture: a multisampled texture must be a 2D render target, "
+                "with one mip, no storage use, no data and a supported sample count");
             return false;
         }
         if (!validTransient(desc))
@@ -4557,6 +4565,8 @@ private:
         nullDescSampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
         device_->CreateSampler(&nullDescSampler, nullSampler_);
 
+        caps_.windowFragCoordFromTop = true;
+        caps_.sampleQueries = true;
         caps_.versionMajor = 12;
         caps_.versionMinor = 0;
         caps_.compute = true;
@@ -4598,6 +4608,7 @@ private:
         caps_.maxTextureBindings = kTextureSlots;
         caps_.maxStageTextures = kTextureSlots;
         caps_.cubeArrays = true;
+        caps_.sampledMultisample = true;
         caps_.textureBC = true;
         caps_.compressedTextureCopy = true;
         caps_.floatColorTargets = true;
@@ -4677,6 +4688,17 @@ private:
                                          &architecture, sizeof(architecture))) &&
                                  architecture.UMA;
             memoryCapacity_ = adapterDesc.DedicatedVideoMemory;
+            WideCharToMultiByte(CP_UTF8, 0, adapterDesc.Description, -1, caps_.deviceName,
+                    sizeof(caps_.deviceName) - 1, nullptr, nullptr);
+            snprintf(caps_.deviceVendor, sizeof(caps_.deviceVendor), "%s",
+                    adapterDesc.VendorId == 0x10DE   ? "NVIDIA"
+                    : adapterDesc.VendorId == 0x1002 ? "AMD"
+                    : adapterDesc.VendorId == 0x8086 ? "Intel"
+                    : adapterDesc.VendorId == 0x5143 ? "Qualcomm"
+                    : adapterDesc.VendorId == 0x1414 ? "Microsoft"
+                                                     : "");
+            // The Microsoft Basic Render Driver.
+            caps_.softwareDevice = adapterDesc.VendorId == 0x1414 && adapterDesc.DeviceId == 0x8C;
             if (unified) memoryCapacity_ += adapterDesc.SharedSystemMemory;
         }
         caps_.memoryBudget = true;

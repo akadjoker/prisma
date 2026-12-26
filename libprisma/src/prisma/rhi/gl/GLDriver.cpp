@@ -37,11 +37,16 @@ struct GLBuffer
     bool stream = false;
     std::uint32_t current = 0;
     std::uint64_t updatedFrame = ~0ull;
+    // Nothing was ever written from here on, so new versions do not copy it.
+    std::uint32_t writtenEnd = 0;
     GLuint versions[kVersions] = {};
     bool mapped = false;
     bool copyOnUnmap = false;
     std::uint32_t mapOffset = 0;
     ct::Vector<unsigned char> mapCopy;
+    // Small writes one after the other, not sent yet.
+    std::uint32_t writeOffset = 0;
+    ct::Vector<unsigned char> writes;
 };
 
 struct GLBinding
@@ -212,12 +217,13 @@ bool isCube(TextureType type)
     return type == TextureType::TextureCube || type == TextureType::TextureCubeArray;
 }
 
-bool validSamples(const TextureDesc& desc, std::uint32_t maxSamples)
+bool validSamples(const TextureDesc& desc, std::uint32_t maxSamples, bool sampled)
 {
     if (desc.samples == 1) return true;
     return (desc.samples == 2 || desc.samples == 4 || desc.samples == 8) &&
            desc.samples <= maxSamples && desc.type == TextureType::Texture2D &&
-           desc.mipLevels == 1 && (desc.usage & ~kTextureTransient) == kTextureRenderTarget &&
+           desc.mipLevels == 1 && (desc.usage & kTextureRenderTarget) &&
+           !(desc.usage & kTextureStorage) && (sampled || !(desc.usage & kTextureSampled)) &&
            !desc.data;
 }
 
@@ -381,6 +387,15 @@ struct GLReadback
     bool flip = false;
 };
 
+GLenum occlusionTarget(QueryType type)
+{
+#ifndef PRISMA_GLES
+    if (type == QueryType::Samples) return GL_SAMPLES_PASSED;
+#endif
+    (void) type;
+    return GL_ANY_SAMPLES_PASSED;
+}
+
 struct GLQuery
 {
     QueryType type = QueryType::Occlusion;
@@ -420,6 +435,7 @@ struct GLPendingLink
     PipelineDesc desc;
     GLuint program = 0;
     std::atomic<std::uint32_t> state{ kRunning };
+    bool byDriver = false; // compiled and linked by the driver's own threads
     ct::Vector<char> names;
 
     void keepNames(const PipelineDesc& source)
@@ -450,7 +466,15 @@ struct GLPendingLink
             keep(desc.storageBuffers[i].name);
     }
 
-    bool done() const { return state.load(std::memory_order_acquire) == kDone; }
+    bool done() const
+    {
+        if (!byDriver) return state.load(std::memory_order_acquire) == kDone;
+        GLint complete = GL_TRUE;
+#ifndef PRISMA_GLES
+        glGetProgramiv(program, GL_COMPLETION_STATUS_KHR, &complete);
+#endif
+        return complete != GL_FALSE;
+    }
 
     static void run(void* arg)
     {
@@ -502,6 +526,7 @@ struct GLProgramUse
 {
     GLProgramKey key;
     std::uint32_t pipelines = 0;
+    bool linking = false; // shared from the start of the link, not yet checked
 };
 
 const std::uint32_t kMaxGLPushConstants = 64;
@@ -883,6 +908,17 @@ public:
 #endif
         caps_.debugOutput = debug_;
         caps_.occlusionQueries = true;
+#ifndef PRISMA_GLES
+        caps_.sampleQueries = true;
+#endif
+        const char* renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+        const char* vendor = reinterpret_cast<const char*>(glGetString(GL_VENDOR));
+        snprintf(caps_.deviceName, sizeof(caps_.deviceName), "%s", renderer ? renderer : "");
+        snprintf(caps_.deviceVendor, sizeof(caps_.deviceVendor), "%s", vendor ? vendor : "");
+        const char* const softwareNames[] = { "llvmpipe", "softpipe", "SwiftShader",
+            "Software Rasterizer", "GDI Generic" };
+        for (const char* name: softwareNames)
+            if (strstr(caps_.deviceName, name)) caps_.softwareDevice = true;
 #ifdef PRISMA_GLES
         caps_.textureBC = (hasExtension("EXT_texture_compression_s3tc") ||
                                   hasExtension("WEBGL_compressed_texture_s3tc")) &&
@@ -907,9 +943,13 @@ public:
 #endif
 #ifdef PRISMA_GLES
         caps_.cubeArrays = major > 3 || (major == 3 && minor >= 2);
+#ifndef __EMSCRIPTEN__
+        caps_.sampledMultisample = major > 3 || (major == 3 && minor >= 1);
+#endif
         copyImage_ = caps_.cubeArrays && glCopyImageSubData != nullptr;
 #else
         caps_.cubeArrays = true;
+        caps_.sampledMultisample = true;
         copyImage_ = true;
 #endif
         caps_.compressedTextureCopy = copyImage_;
@@ -961,6 +1001,7 @@ public:
         caps_.multipleWindows = true;
         if (webProfile_)
         {
+            caps_.sampleQueries = false;
             caps_.compute = false;
             caps_.indirectDraw = false;
             caps_.indirectCount = false;
@@ -972,6 +1013,7 @@ public:
             caps_.geometryShaders = false;
             caps_.tessellation = false;
             caps_.cubeArrays = false;
+            caps_.sampledMultisample = false;
             caps_.independentBlend = false;
             caps_.wireframe = false;
             caps_.depthClamp = false;
@@ -1049,6 +1091,7 @@ public:
 #ifndef PRISMA_GLES
         glEnable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
         glEnable(GL_PROGRAM_POINT_SIZE);
+        if (compilesInBackground()) glMaxShaderCompilerThreadsKHR(kCompilerThreads);
         glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
         glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
 #endif
@@ -1070,7 +1113,7 @@ public:
             glDeleteFramebuffers(1, &framebuffers_[i].id);
         for (GLTexture& texture: textures_)
         {
-            if (texture.samples > 1) glDeleteRenderbuffers(1, &texture.id);
+            if (texture.target == GL_RENDERBUFFER) glDeleteRenderbuffers(1, &texture.id);
             else
             {
                 for (GLuint view: texture.mipViews)
@@ -1108,6 +1151,7 @@ public:
 
         GLBuffer buffer;
         buffer.size = desc.size;
+        buffer.writtenEnd = desc.data ? desc.size : 0;
         buffer.usage = desc.usage;
         buffer.indexFormat = desc.indexFormat;
         glGenBuffers(1, &buffer.id);
@@ -1215,7 +1259,6 @@ public:
     void updateBuffer(BufferHandle handle, std::uint32_t offset, const void* data,
             std::uint32_t size) override
     {
-        settleWrites(GL_ALL_BARRIER_BITS);
         if (passActive_)
         {
             log("updateBuffer: not allowed inside a render pass");
@@ -1228,8 +1271,26 @@ public:
             log("updateBuffer: invalid buffer handle or range, or the buffer is mapped");
             return;
         }
+        settleBarriers(GL_ALL_BARRIER_BITS);
+        const std::uint32_t kSmallWrite = 4096;
+        if (!buffer->stream && size <= kSmallWrite)
+        {
+            if (buffer->writes.size() && buffer->writeOffset + buffer->writes.size() != offset)
+                sendWrites(*buffer);
+            if (!buffer->writes.size())
+            {
+                buffer->writeOffset = offset;
+                writtenBuffers_.push_back(handleCast<BufferSlot>(handle));
+            }
+            const std::size_t used = buffer->writes.size();
+            buffer->writes.resize(used + size);
+            memcpy(buffer->writes.data() + used, data, size);
+            return;
+        }
+        sendWrites(*buffer);
         if (buffer->stream && buffer->updatedFrame != frameNumber_)
             rotateStreamBuffer(buffer, offset, size);
+        if (offset + size > buffer->writtenEnd) buffer->writtenEnd = offset + size;
         const GLenum target = bindForEdit(*buffer);
         glBufferSubData(target, offset, size, data);
     }
@@ -1254,6 +1315,7 @@ public:
         }
         if (buffer->stream && buffer->updatedFrame != frameNumber_)
             rotateStreamBuffer(buffer, offset, size);
+        if (offset + size > buffer->writtenEnd) buffer->writtenEnd = offset + size;
         const GLenum target = bindForEdit(*buffer);
         void* pointer = glMapBufferRange(target, offset, size,
                 GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT);
@@ -1403,10 +1465,11 @@ public:
                 "as a 3D texture");
             return TextureHandle();
         }
-        if (!validSamples(desc, caps_.maxSamples))
+        if (!validSamples(desc, caps_.maxSamples, caps_.sampledMultisample))
         {
-            log("createTexture: a multisampled texture must be a 2D render target only, with one "
-                "mip, no data and a supported sample count");
+            log("createTexture: a multisampled texture must be a 2D render target, with one mip, "
+                "no storage use, no data and a supported sample count, and may be sampled "
+                "only with Caps::sampledMultisample");
             return TextureHandle();
         }
         if (!validTransient(desc))
@@ -1459,10 +1522,12 @@ public:
         if (texture.mipLevels > fullChain) texture.mipLevels = fullChain;
 
         const GLFormat format = toGLFormat(desc.format);
+        const bool renderbuffer = desc.samples > 1 && !(desc.usage & kTextureSampled);
         if (desc.samples > 1)
         {
             GLint supported = 0;
-            glGetInternalformativ(GL_RENDERBUFFER, format.internal, GL_SAMPLES, 1, &supported);
+            glGetInternalformativ(renderbuffer ? GL_RENDERBUFFER : GL_TEXTURE_2D_MULTISAMPLE,
+                    format.internal, GL_SAMPLES, 1, &supported);
             if (supported < static_cast<GLint>(desc.samples))
             {
                 log("createTexture: sample count not supported for this format");
@@ -1470,6 +1535,26 @@ public:
             }
             texture.samples = desc.samples;
             texture.mipLevels = 1;
+        }
+#ifndef __EMSCRIPTEN__
+        if (desc.samples > 1 && !renderbuffer)
+        {
+            texture.target = GL_TEXTURE_2D_MULTISAMPLE;
+            glGenTextures(1, &texture.id);
+            bindForEdit(texture);
+            // Fixed sample positions, so that it can share a pass with a renderbuffer.
+            glTexStorage2DMultisample(texture.target, static_cast<GLsizei>(desc.samples),
+                    format.internal, static_cast<GLsizei>(desc.width),
+                    static_cast<GLsizei>(desc.height), GL_TRUE);
+            label(GL_TEXTURE, texture.id, desc.debugName);
+            texture.storage = texture.id;
+            countTexture(texture);
+            return handleCast<TextureHandle>(textures_.insert(texture));
+        }
+#endif
+        if (renderbuffer)
+        {
+            texture.target = GL_RENDERBUFFER;
             glGenRenderbuffers(1, &texture.id);
             glBindRenderbuffer(GL_RENDERBUFFER, texture.id);
             glRenderbufferStorageMultisample(GL_RENDERBUFFER, static_cast<GLsizei>(desc.samples),
@@ -1500,7 +1585,7 @@ public:
                 uploadLevel(texture, 0, i, static_cast<const char*>(desc.data) + i * imageBytes);
             if (desc.generateMipmaps && texture.mipLevels > 1 &&
                     canGenerateMipmaps(desc.format, caps_.floatLinearFiltering))
-                glGenerateMipmap(texture.target);
+                buildMipmaps(texture);
         }
         label(GL_TEXTURE, texture.id, desc.debugName);
         texture.storage = texture.id;
@@ -1643,7 +1728,7 @@ public:
         }
         if (texture->mipLevels < 2) return;
         bindForEdit(*texture);
-        glGenerateMipmap(texture->target);
+        buildMipmaps(*texture);
     }
 
     void copyTexture(const TextureCopy& copy) override
@@ -1720,7 +1805,7 @@ public:
     {
         settleWrites(GL_ALL_BARRIER_BITS);
         const GLBuffer* source = buffers_.get(handleCast<BufferSlot>(sourceHandle));
-        const GLBuffer* destination = buffers_.get(handleCast<BufferSlot>(destinationHandle));
+        GLBuffer* destination = buffers_.get(handleCast<BufferSlot>(destinationHandle));
         if (passActive_ || !source || !destination ||
                 !validBufferCopy(true, source == destination, source->usage == BufferUsage::Index,
                         destination->usage == BufferUsage::Index, source->size, sourceOffset,
@@ -1734,6 +1819,8 @@ public:
         glBindBuffer(GL_COPY_WRITE_BUFFER, destination->id);
         glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, sourceOffset,
                 destinationOffset, size);
+        if (destinationOffset + size > destination->writtenEnd)
+            destination->writtenEnd = destinationOffset + size;
     }
 
     void fillBuffer(BufferHandle handle, std::uint32_t offset, std::uint32_t size,
@@ -1750,6 +1837,7 @@ public:
         }
         if (buffer->stream && buffer->updatedFrame != frameNumber_)
             rotateStreamBuffer(buffer, offset, size);
+        if (offset + size > buffer->writtenEnd) buffer->writtenEnd = offset + size;
 #ifdef PRISMA_GLES
         std::uint32_t words[256];
         for (std::uint32_t& word: words) word = value;
@@ -1846,7 +1934,8 @@ public:
     }
 
     // Validates desc and attaches its shaders to a new program, which is left to be linked.
-    bool beginPipeline(const PipelineDesc& desc, GLPipeline& pipeline, GLuint shared = 0)
+    bool beginPipeline(const PipelineDesc& desc, GLPipeline& pipeline, GLuint shared = 0,
+            bool wait = true)
     {
         const GLShader* vertex = shaders_.get(handleCast<ShaderSlot>(desc.vertexShader));
         const GLShader* fragment = shaders_.get(handleCast<ShaderSlot>(desc.fragmentShader));
@@ -1947,7 +2036,7 @@ public:
             if (!stages[i]) continue;
             plain[i] = inner[i] ? stages[i]->innerId : stages[i]->id;
             ids[i] = specializeShader(*stages[i], inner[i], desc.specializationConstants,
-                    desc.specializationConstantCount, desc.debugName);
+                    desc.specializationConstantCount, desc.debugName, wait);
             if (ids[i]) continue;
             for (std::uint32_t j = 0; j < i; ++j)
                 if (ids[j] != plain[j]) glDeleteShader(ids[j]);
@@ -1999,10 +2088,9 @@ public:
             return false;
         }
         const bool patches = desc.topology == Topology::Patches;
-        if (!shared) detachShaders(pipeline.program);
-
         GLint linked = GL_FALSE;
         glGetProgramiv(pipeline.program, GL_LINK_STATUS, &linked);
+        if (!shared) detachShaders(pipeline.program, !linked);
         if (!linked)
         {
             char message[1024];
@@ -2068,13 +2156,15 @@ public:
         pipeline.wireframe = desc.wireframe && caps_.wireframe;
         pipeline.alphaToCoverage = desc.alphaToCoverage;
 
+        // The constants may turn off what a binding is for, and the driver then removes it.
+        const bool specialized = desc.specializationConstantCount > 0;
         for (std::uint32_t i = 0; i < desc.uniformBlockCount; ++i)
         {
             const UniformBlockBinding& block = desc.uniformBlocks[i];
             const GLuint index = glGetUniformBlockIndex(pipeline.program, block.name);
             if (index == GL_INVALID_INDEX)
             {
-                log("createPipeline: uniform block not found in the shaders");
+                if (!specialized) log("createPipeline: uniform block not found in the shaders");
                 continue;
             }
             glUniformBlockBinding(pipeline.program, index, block.slot);
@@ -2122,6 +2212,7 @@ public:
             const GLint location = glGetUniformLocation(pipeline.program, binding.name);
             if (location < 0)
             {
+                if (specialized) continue;
                 char message[256];
                 snprintf(message, sizeof(message),
                         "createPipeline: texture %s not found in the shaders of %s", binding.name,
@@ -2273,21 +2364,43 @@ public:
         glDeleteProgram(program);
     }
 
+    static bool compilesInBackground()
+    {
+#if defined(PRISMA_GLES) || defined(__EMSCRIPTEN__)
+        return false;
+#else
+        return glExt::KHR_parallel_shader_compile;
+#endif
+    }
+
     PipelineHandle createPipelineDeferred(const PipelineDesc& desc) override
     {
-        if (!platform_.runShared || programs_.contains(programKey(desc)))
+        const bool byDriver = compilesInBackground();
+        const GLProgramKey key = programKey(desc);
+        const GLuint* cached = programs_.find(key);
+        const GLuint shared = cached ? *cached : 0;
+        if ((!byDriver && !platform_.runShared) || (shared && !programUses_.find(shared)->linking))
             return createPipeline(desc);
         GLPipeline pipeline;
-        if (!beginPipeline(desc, pipeline)) return PipelineHandle();
+        if (!beginPipeline(desc, pipeline, shared, !byDriver)) return PipelineHandle();
         if (pipeline.binary)
         {
             if (!finishPipeline(desc, pipeline)) return PipelineHandle();
-            keepProgram(programKey(desc), pipeline.program);
+            keepProgram(key, pipeline.program);
             return handleCast<PipelineHandle>(pipelines_.insert(pipeline));
         }
         GLPendingLink* link = new GLPendingLink();
         link->keepNames(desc);
         link->program = pipeline.program;
+        link->byDriver = byDriver;
+        if (byDriver)
+        {
+            if (!shared) glLinkProgram(pipeline.program);
+            keepProgram(key, pipeline.program);
+            if (!shared) programUses_.find(pipeline.program)->linking = true;
+            pipeline.pending = link;
+            return handleCast<PipelineHandle>(pipelines_.insert(pipeline));
+        }
         // The other context only sees the program and its shaders once they are flushed.
         glFlush();
         if (!platform_.runShared(platform_.user, GLPendingLink::run, link))
@@ -2301,6 +2414,19 @@ public:
         return handleCast<PipelineHandle>(pipelines_.insert(pipeline));
     }
 
+    // The part of a shared link that is done once, by the first pipeline to see it finished.
+    void finishLink(const PipelineDesc& desc, GLuint program)
+    {
+        GLProgramUse* use = programUses_.find(program);
+        if (!use || !use->linking) return;
+        use->linking = false;
+        GLint linked = GL_FALSE;
+        glGetProgramiv(program, GL_LINK_STATUS, &linked);
+        detachShaders(program, !linked);
+        if (linked && programBinaries_ && blobs_.insert)
+            storeProgram(blobKey(programKey(desc, true)), program);
+    }
+
     PipelineStatus pipelineStatus(PipelineHandle handle) override
     {
         GLPipeline* pipeline = pipelines_.get(handleCast<PipelineSlot>(handle));
@@ -2309,8 +2435,10 @@ public:
         if (!link) return PipelineStatus::Ready;
         if (!link->done()) return PipelineStatus::Pending;
         pipeline->pending = nullptr;
-        const bool finished = finishPipeline(link->desc, *pipeline);
-        if (finished) keepProgram(programKey(link->desc), pipeline->program);
+        if (link->byDriver) finishLink(link->desc, pipeline->program);
+        const bool finished = finishPipeline(link->desc, *pipeline, link->byDriver);
+        if (finished && !link->byDriver) keepProgram(programKey(link->desc), pipeline->program);
+        if (!finished && link->byDriver) releaseProgram(pipeline->program);
         delete link;
         if (finished) return PipelineStatus::Ready;
         pipeline->program = 0;
@@ -2340,6 +2468,12 @@ public:
         GLPendingLink* link = pipeline.pending;
         if (!link) return;
         pipeline.pending = nullptr;
+        if (link->byDriver)
+        {
+            // Deleting the program is safe at any time.
+            delete link;
+            return;
+        }
         const std::uint64_t start = ct::Thread::monotonic_ms();
         while (!link->done() && ct::Thread::monotonic_ms() - start < kLinkWaitMs)
             ct::Thread::yield();
@@ -2411,7 +2545,7 @@ public:
             framebuffers_.erase(framebuffers_.begin() + (i - 1));
         }
         usedBytes_ -= texture->bytes;
-        if (texture->samples > 1) glDeleteRenderbuffers(1, &texture->id);
+        if (texture->target == GL_RENDERBUFFER) glDeleteRenderbuffers(1, &texture->id);
         else
         {
             for (GLuint view: texture->mipViews)
@@ -2463,6 +2597,7 @@ public:
     QueryHandle createQuery(QueryType type) override
     {
         if (type == QueryType::Time && !caps_.timerQueries) return QueryHandle();
+        if (type == QueryType::Samples && !caps_.sampleQueries) return QueryHandle();
         GLQuery query;
         query.type = type;
         glGenQueries(kQuerySlots * 2, &query.ids[0][0]);
@@ -2474,9 +2609,9 @@ public:
         const QuerySlot slot = handleCast<QuerySlot>(handle);
         GLQuery* query = queries_.get(slot);
         if (!query) return;
-        if (query->active >= 0 && query->type == QueryType::Occlusion)
+        if (query->active >= 0 && query->type != QueryType::Time)
         {
-            glEndQuery(GL_ANY_SAMPLES_PASSED);
+            glEndQuery(occlusionTarget(query->type));
             occlusionActive_ = false;
             openOcclusion_ = QueryHandle();
         }
@@ -2488,7 +2623,7 @@ public:
     {
         GLQuery* query = queries_.get(handleCast<QuerySlot>(handle));
         if (!query || query->active >= 0 ||
-                (query->type == QueryType::Occlusion && (!passActive_ || occlusionActive_)))
+                (query->type != QueryType::Time && (!passActive_ || occlusionActive_)))
         {
             log("beginQuery: invalid or already open query, or an occlusion query outside a "
                 "render pass");
@@ -2498,9 +2633,9 @@ public:
         query->next = (slot + 1) % kQuerySlots;
         query->active = static_cast<std::int32_t>(slot);
         query->sequence[slot] = 0;
-        if (query->type == QueryType::Occlusion)
+        if (query->type != QueryType::Time)
         {
-            glBeginQuery(GL_ANY_SAMPLES_PASSED, query->ids[slot][0]);
+            glBeginQuery(occlusionTarget(query->type), query->ids[slot][0]);
             occlusionActive_ = true;
             openOcclusion_ = handle;
         }
@@ -2519,9 +2654,9 @@ public:
         const std::uint32_t slot = static_cast<std::uint32_t>(query->active);
         query->active = -1;
         query->sequence[slot] = ++querySequence_;
-        if (query->type == QueryType::Occlusion)
+        if (query->type != QueryType::Time)
         {
-            glEndQuery(GL_ANY_SAMPLES_PASSED);
+            glEndQuery(occlusionTarget(query->type));
             occlusionActive_ = false;
             openOcclusion_ = QueryHandle();
         }
@@ -2537,7 +2672,7 @@ public:
 #ifdef __EMSCRIPTEN__
         wait = false;
 #endif
-        const int last = query->type == QueryType::Occlusion ? 0 : 1;
+        const int last = query->type != QueryType::Time ? 0 : 1;
         int best = -1;
         for (std::uint32_t slot = 0; slot < kQuerySlots; ++slot)
         {
@@ -2550,11 +2685,11 @@ public:
         }
         if (best < 0) return false;
 
-        if (query->type == QueryType::Occlusion)
+        if (query->type != QueryType::Time)
         {
             GLuint passed = 0;
             glGetQueryObjectuiv(query->ids[best][0], GL_QUERY_RESULT, &passed);
-            *result = passed ? 1 : 0;
+            *result = query->type == QueryType::Samples ? passed : (passed ? 1 : 0);
         }
         else
         {
@@ -2676,6 +2811,9 @@ public:
         state_.viewport(0, 0, static_cast<std::int32_t>(width), static_cast<std::int32_t>(height));
         state_.depthRange(0.0f, 1.0f);
         state_.scissorTest(false);
+
+        // NVIDIA checks the last program against the bound textures on clears too.
+        state_.useProgram(0);
 
         GLbitfield mask = 0;
         if (desc.colorLoad == LoadOp::Clear && !passOffscreen_)
@@ -2838,7 +2976,8 @@ public:
     {
         const GLTexture* texture = textures_.get(handleCast<TextureSlot>(textureHandle));
         const GLSampler* sampler = samplers_.get(handleCast<SamplerSlot>(samplerHandle));
-        if (!texture || !sampler || texture->samples > 1 || (texture->usage & kTextureTransient) ||
+        if (!texture || !sampler || texture->target == GL_RENDERBUFFER ||
+                (texture->usage & kTextureTransient) ||
                 slot >= caps_.maxTextureBindings)
         {
             log("bindTexture: invalid texture handle, sampler handle or slot");
@@ -3265,6 +3404,7 @@ public:
 
     void present() override
     {
+        settleWrites(0);
         leaveSurface();
         if (currentSurface_.valid() || surfacesUsed_)
         {
@@ -3718,12 +3858,16 @@ private:
 #endif
     }
 
-    static void detachShaders(GLuint program)
+    void detachShaders(GLuint program, bool logErrors)
     {
         GLuint shaders[5];
         GLsizei count = 0;
         glGetAttachedShaders(program, 5, &count, shaders);
-        for (GLsizei i = 0; i < count; ++i) glDetachShader(program, shaders[i]);
+        for (GLsizei i = 0; i < count; ++i)
+        {
+            if (logErrors) logCompileError(shaders[i]);
+            glDetachShader(program, shaders[i]);
+        }
     }
 
     static void keepText(ct::Vector<char>& text, const char* source)
@@ -3742,7 +3886,8 @@ private:
     // after the #version line ahead of the defaults the cross compiler wrote; the plain shader when
     // none of the values is for it, 0 when the compile fails.
     GLuint specializeShader(const GLShader& shader, bool inner,
-            const SpecializationConstant* constants, std::uint32_t count, const char* name)
+            const SpecializationConstant* constants, std::uint32_t count, const char* name,
+            bool wait = true)
     {
         const GLuint plain = inner ? shader.innerId : shader.id;
         const ct::Vector<char>& text = inner ? shader.innerSource : shader.source;
@@ -3767,7 +3912,7 @@ private:
         const char* rest = line ? line + 1 : source + strlen(source);
         const char* parts[3] = { source, defines, rest };
         const GLint lengths[3] = { static_cast<GLint>(rest - source), used, -1 };
-        return compileShader(toGLShaderType(shader.stage), 3, parts, lengths, name);
+        return compileShader(toGLShaderType(shader.stage), 3, parts, lengths, name, wait);
     }
 
     static void specializationText(BindingKind kind, const SpecializationConstant& constant,
@@ -3798,19 +3943,26 @@ private:
         }
     }
 
+    bool logCompileError(GLuint shader)
+    {
+        GLint compiled = GL_FALSE;
+        glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
+        if (compiled) return false;
+        char message[1024];
+        glGetShaderInfoLog(shader, sizeof(message), nullptr, message);
+        log(message);
+        return true;
+    }
+
+    // Without wait a failure only shows when the program is linked.
     GLuint compileShader(GLenum type, GLsizei count, const char** parts, const GLint* lengths,
-            const char* name)
+            const char* name, bool wait = true)
     {
         const GLuint id = glCreateShader(type);
         label(GL_SHADER, id, name);
         glShaderSource(id, count, parts, lengths);
         glCompileShader(id);
-        GLint compiled = GL_FALSE;
-        glGetShaderiv(id, GL_COMPILE_STATUS, &compiled);
-        if (compiled) return id;
-        char message[1024];
-        glGetShaderInfoLog(id, sizeof(message), nullptr, message);
-        log(message);
+        if (!wait || !logCompileError(id)) return id;
         glDeleteShader(id);
         return 0;
     }
@@ -4144,7 +4296,7 @@ private:
 
     static void attach(GLenum point, const GLTexture& texture, const RenderTarget& target)
     {
-        if (texture.samples > 1)
+        if (texture.target == GL_RENDERBUFFER)
         {
             glFramebufferRenderbuffer(GL_FRAMEBUFFER, point, GL_RENDERBUFFER, texture.id);
             return;
@@ -4153,7 +4305,7 @@ private:
         switch (texture.type)
         {
             case TextureType::Texture2D:
-                glFramebufferTexture2D(GL_FRAMEBUFFER, point, GL_TEXTURE_2D, texture.id, mip);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, point, texture.target, texture.id, mip);
                 break;
             case TextureType::TextureCube:
                 glFramebufferTexture2D(GL_FRAMEBUFFER, point,
@@ -4270,9 +4422,9 @@ private:
             glBindBuffer(GL_COPY_READ_BUFFER, buffer->versions[buffer->current]);
             if (offset > 0)
                 glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, offset);
-            if (end < buffer->size)
+            if (end < buffer->writtenEnd)
                 glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, end, end,
-                        buffer->size - end);
+                        buffer->writtenEnd - end);
         }
         buffer->current = next;
         buffer->id = buffer->versions[next];
@@ -4316,10 +4468,30 @@ private:
 
     // Shader writes are made visible lazily: a dispatch, or a pass that wrote storage, leaves
     // every barrier pending, and each later use issues only the bits it reads through.
+    void sendWrites(GLBuffer& buffer)
+    {
+        if (!buffer.writes.size()) return;
+        glBufferSubData(bindForEdit(buffer), buffer.writeOffset,
+                static_cast<GLsizeiptr>(buffer.writes.size()), buffer.writes.data());
+        buffer.writes.clear();
+    }
+
     void settleWrites(GLbitfield uses)
     {
-        const GLbitfield bits = pendingBarriers_ & uses;
-        if (!bits) return;
+        if (writtenBuffers_.size())
+        {
+            for (std::size_t i = 0; i < writtenBuffers_.size(); ++i)
+                if (GLBuffer* buffer = buffers_.get(writtenBuffers_[i])) sendWrites(*buffer);
+            writtenBuffers_.clear();
+        }
+        settleBarriers(uses);
+    }
+
+    void settleBarriers(GLbitfield uses)
+    {
+        if (!(pendingBarriers_ & uses)) return;
+        // What is left of GL_ALL_BARRIER_BITS has undefined bits, and GL refuses the whole call.
+        const GLbitfield bits = uses == GL_ALL_BARRIER_BITS ? uses : pendingBarriers_ & uses;
         glMemoryBarrier(bits);
         pendingBarriers_ &= ~bits;
     }
@@ -4344,6 +4516,67 @@ private:
             if (texture) restoreMipRange(*texture);
         }
         restrictedTextures_.clear();
+    }
+
+    // The driver picks glGenerateMipmap's filter; linear blits match the Vulkan backend.
+    void buildMipmaps(const GLTexture& texture)
+    {
+        if (texture.type == TextureType::Texture3D || !blitMipmaps(texture))
+            glGenerateMipmap(texture.target);
+    }
+
+    // False when the format cannot be attached to a framebuffer.
+    bool blitMipmaps(const GLTexture& texture)
+    {
+        GLint passBinding = 0;
+        bool passScissor = false;
+        if (passActive_)
+        {
+            glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &passBinding);
+            passScissor = glIsEnabled(GL_SCISSOR_TEST) == GL_TRUE;
+        }
+        if (!copyFramebuffers_[0]) glGenFramebuffers(2, copyFramebuffers_);
+        state_.scissorTest(false);
+        state_.framebufferSrgb(true);
+
+        bool complete = true;
+        for (std::uint32_t mip = 1; mip < texture.mipLevels && complete; ++mip)
+        {
+            const GLint width = static_cast<GLint>(mipSize(texture.width, mip - 1));
+            const GLint height = static_cast<GLint>(mipSize(texture.height, mip - 1));
+            const GLint outWidth = static_cast<GLint>(mipSize(texture.width, mip));
+            const GLint outHeight = static_cast<GLint>(mipSize(texture.height, mip));
+            const std::uint32_t layers = layerCount(texture, mip);
+            for (std::uint32_t layer = 0; layer < layers && complete; ++layer)
+            {
+                RenderTarget target;
+                target.layer = layer;
+                target.mip = mip - 1;
+                state_.bindFramebuffer(copyFramebuffers_[0]);
+                attach(GL_COLOR_ATTACHMENT0, texture, target);
+                target.mip = mip;
+                state_.bindFramebuffer(copyFramebuffers_[1]);
+                attach(GL_COLOR_ATTACHMENT0, texture, target);
+                complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+                if (!complete) break;
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, copyFramebuffers_[0]);
+                glBlitFramebuffer(0, 0, width, height, 0, 0, outWidth, outHeight,
+                        GL_COLOR_BUFFER_BIT, GL_LINEAR);
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, copyFramebuffers_[1]);
+            }
+        }
+        for (GLuint framebuffer: copyFramebuffers_)
+        {
+            state_.bindFramebuffer(framebuffer);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+        }
+        if (passActive_)
+        {
+            state_.bindFramebuffer(static_cast<GLuint>(passBinding));
+            state_.framebufferSrgb(passOffscreen_);
+            state_.scissorTest(passScissor);
+        }
+        return complete;
     }
 
     void bindForEdit(const GLTexture& texture)
@@ -4630,6 +4863,7 @@ private:
     bool contextWarned_ = false;
     mutable bool contextLost_ = false;
     static constexpr std::uint64_t kLinkWaitMs = 10000;
+    static constexpr GLuint kCompilerThreads = 4;
     std::uint64_t frameNumber_ = 0;
     std::uint64_t usedBytes_ = 0;
     bool mainSwapped_ = false;
@@ -4638,6 +4872,7 @@ private:
     QueryHandle openOcclusion_;
     ct::Vector<GLFramebuffer> framebuffers_;
     ct::Vector<TextureHandle> restrictedTextures_;
+    ct::Vector<BufferSlot> writtenBuffers_;
     GLbitfield pendingBarriers_ = 0;
     std::uint32_t openGroups_ = 0;
     ct::HashMap<GLProgramKey, GLuint> programs_;

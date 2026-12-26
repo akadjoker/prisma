@@ -34,6 +34,7 @@ ZP_SAME(ZP_TEXTURE_SAMPLED, kTextureSampled);
 ZP_SAME(ZP_TEXTURE_RENDER_TARGET, kTextureRenderTarget);
 ZP_SAME(ZP_TEXTURE_STORAGE, kTextureStorage);
 ZP_SAME(ZP_TEXTURE_TRANSIENT, kTextureTransient);
+ZP_SAME(ZP_TEXTURE_ALIASABLE, kTextureAliasable);
 ZP_SAME(ZP_TEXTURE_CUBE_ARRAY, TextureType::TextureCubeArray);
 ZP_SAME(ZP_COMPARE_ALWAYS, CompareOp::Always);
 ZP_SAME(ZP_FILTER_LINEAR, Filter::Linear);

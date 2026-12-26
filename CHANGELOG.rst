@@ -9,6 +9,29 @@ Next
   ``DriverType::Vulkan`` returns null with ``DriverError::LoaderFailed``.
 * A ``sampler2DShadow`` that one stage only declares no longer breaks the link of an
   OpenGL pipeline: samplers a stage never reads are left out of its GLSL.
+* ``gl_PointCoord`` runs the same way on OpenGL and Vulkan also when drawing into a
+  texture; there Vulkan drew sprites upside down.
+* ``QueryType::Samples`` (``Caps::sampleQueries``) counts the samples that passed.
+* ``Caps::deviceName``, ``deviceVendor`` and ``softwareDevice`` tell what draws. Vulkan
+  logs a message when it falls back to a CPU device because the graphics card cannot
+  present to the window.
+* ``Caps::windowFragCoordFromTop`` tells which way ``gl_FragCoord.y`` runs in the window.
+* Shaders can read textures with several samples (``Caps::sampledMultisample``): create them with
+  ``kTextureSampled`` and use ``sampler2DMS``.
+* Vulkan render targets and storage textures get memory of their own when the driver prefers
+  it. A scene with shadow maps and 4x MSAA takes 28% less time on a GTX 1050 Ti. A texture
+  others name in ``TextureDesc::alias`` now needs ``kTextureAliasable``; without it they still
+  work but share no memory.
+* OpenGL shaders are optimized with ``spirv-opt`` when CMake finds it.
+* OpenGL sends small neighbouring writes of ``updateBuffer`` together, and no longer copies the
+  part of a ``Stream`` buffer that was never written.
+* Vulkan no longer takes a storage buffer that shaders only read (``readonly`` in GLSL) for one
+  the GPU wrote. Each ``updateBuffer`` of such a buffer cost a new staging buffer, a copy and
+  two barriers; now it costs as much as for a uniform buffer.
+* The null driver takes shaders that only have SPIR-V.
+* Newest containers, math and zen_plataform.
+* Vulkan images and buffers over 16 MiB get their own memory. Before, 2048x2048 images with
+  mips left a third of each 64 MiB block unused.
 
 v0.1.0
 ------

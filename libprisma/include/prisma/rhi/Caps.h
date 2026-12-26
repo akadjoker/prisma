@@ -10,6 +10,14 @@ struct Caps
     bool gles = false;
     std::uint32_t versionMajor = 0;
     std::uint32_t versionMinor = 0;
+    // The graphics card as its driver names it; browsers may hide it.
+    char deviceName[256] = {};
+    char deviceVendor[64] = {};
+    // Drawing is done by the CPU (llvmpipe, SwiftShader, WARP).
+    bool softwareDevice = false;
+    // gl_FragCoord.y of the window counts from the top; false: from the bottom. In a texture it
+    // counts from the bottom of clip space on every backend.
+    bool windowFragCoordFromTop = false;
     bool compute = false;
     bool geometryShaders = false;
     bool tessellation = false;
@@ -32,8 +40,13 @@ struct Caps
     bool textureETC2 = false;
     bool textureASTC = false;
     bool cubeArrays = false;
+    // Textures with several samples may be kTextureSampled: shaders read them through
+    // sampler2DMS and texelFetch.
+    bool sampledMultisample = false;
     bool compressedTextureCopy = false;
     bool occlusionQueries = false;
+    // QueryType::Samples.
+    bool sampleQueries = false;
     bool timerQueries = false;
     // Compiled pipelines can be kept between runs through DriverDesc::blobCache.
     bool pipelineCache = false;
