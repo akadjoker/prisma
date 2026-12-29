@@ -40,6 +40,7 @@
 #include "no_buffer.vert.h"
 #include "notch.tesc.h"
 #include "notch.tese.h"
+#include "peek.comp.h"
 #include "plain.vert.h"
 #include "points.geom.h"
 #include "push.comp.h"
@@ -55,6 +56,7 @@
 #include "spec.frag.h"
 #include "spec.vert.h"
 #include "storage.frag.h"
+#include "store.frag.h"
 #include "tasked.mesh.h"
 #include "textured.frag.h"
 #include "textured.vert.h"
@@ -6739,6 +6741,40 @@ int main(int argc, char** argv)
             CHECK(messages == 1);
             messages = 0;
 
+            {
+                const ShaderHandle peekShader = makeShader(driver, peek_comp);
+                ComputePipelineDesc peekDesc = verticesDesc;
+                peekDesc.shader = peekShader;
+                const PipelineHandle peekPipeline = driver->createComputePipeline(peekDesc);
+                CHECK(peekPipeline.valid());
+                BufferDesc positionsDesc;
+                positionsDesc.usage = BufferUsage::Storage;
+                positionsDesc.update = BufferUpdate::Dynamic;
+                positionsDesc.size = sizeof(float) * 12;
+                const BufferHandle positions = driver->createBuffer(positionsDesc);
+                BufferDesc countsDesc;
+                countsDesc.usage = BufferUsage::Storage;
+                countsDesc.size = sizeof(std::uint32_t) * 4;
+                const BufferHandle counts = driver->createBuffer(countsDesc);
+                driver->beginComputePass();
+                driver->bindStorageBuffer(0, positions, 0, positionsDesc.size);
+                driver->bindStorageBuffer(1, counts, 0, countsDesc.size);
+                driver->bindPipeline(peekPipeline);
+                driver->dispatch(1, 1, 1);
+                driver->bindPipeline(verticesPipeline);
+                driver->dispatch(1, 1, 1);
+                driver->endComputePass();
+                const float kLast[4] = { 5.0f, 6.0f, 7.0f, 8.0f };
+                driver->updateBuffer(positions, 32, kLast, sizeof(kLast));
+                float written[12] = {};
+                CHECK(driver->readBuffer(positions, 0, sizeof(written), written));
+                CHECK(written[0] == -1.0f && written[4] == 3.0f && written[8] == 5.0f);
+                driver->destroy(counts);
+                driver->destroy(positions);
+                driver->destroy(peekPipeline);
+                driver->destroy(peekShader);
+            }
+
             driver->beginComputePass();
             driver->bindPipeline(fillPipeline);
             driver->bindUniformBuffer(2, params, kParamBlueMid * stride, sizeof(Params));
@@ -6875,6 +6911,38 @@ int main(int argc, char** argv)
                 CHECK(driver->readBuffer(changing, 0, sizeof(kept), kept));
                 CHECK(kept[4] == 0.0f && kept[5] == 0.0f && kept[6] == 1.0f && kept[7] == 1.0f);
                 driver->destroy(changing);
+
+                // Two pipelines of one layout: the second writes what the first only reads.
+                const ShaderHandle storeFragment = makeShader(driver, store_frag);
+                PipelineDesc storeDesc = wideDesc;
+                storeDesc.vertexBuffers[0].stride = sizeof(float) * 2;
+                storeDesc.vertexShader = storageVertex;
+                storeDesc.fragmentShader = storeFragment;
+                storeDesc.storageBufferCount = 1;
+                storeDesc.storageBuffers[0].name = "Colors";
+                storeDesc.storageBuffers[0].slot = 1;
+                const PipelineHandle storePipeline = driver->createPipeline(storeDesc);
+                CHECK(storePipeline.valid());
+                BufferDesc drawnDesc = colorsDesc;
+                drawnDesc.update = BufferUpdate::Dynamic;
+                const BufferHandle drawn = driver->createBuffer(drawnDesc);
+                driver->beginRenderPass(black);
+                driver->bindUniformBuffer(2, params, kParamGreen * stride, sizeof(Params));
+                driver->bindStorageBuffer(1, drawn, 0, sizeof(kTwoColors));
+                driver->bindPipeline(storagePipeline);
+                driver->bindVertexBuffer(0, buffer, 0);
+                driver->draw(3, 0);
+                driver->bindPipeline(storePipeline);
+                driver->draw(3, 0);
+                driver->endRenderPass();
+                const float kWhite[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+                driver->updateBuffer(drawn, 16, kWhite, sizeof(kWhite));
+                float drawnColors[8] = {};
+                CHECK(driver->readBuffer(drawn, 0, sizeof(drawnColors), drawnColors));
+                CHECK(drawnColors[0] == 0.0f && drawnColors[1] == 1.0f && drawnColors[4] == 1.0f);
+                driver->destroy(drawn);
+                driver->destroy(storePipeline);
+                driver->destroy(storeFragment);
 
                 driver->beginRenderPass(black);
                 driver->bindUniformBuffer(2, params, kParamGreen * stride, sizeof(Params));

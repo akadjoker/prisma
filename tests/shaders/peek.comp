@@ -1,0 +1,18 @@
+#version 450
+
+layout(local_size_x = 1) in;
+
+layout(set = 2, binding = 0, std430) readonly buffer Vertices
+{
+    vec4 uPositions[3];
+};
+
+layout(set = 2, binding = 1, std430) buffer Arguments
+{
+    uint uArguments[4];
+};
+
+void main()
+{
+    uArguments[0] = floatBitsToUint(uPositions[0].x);
+}

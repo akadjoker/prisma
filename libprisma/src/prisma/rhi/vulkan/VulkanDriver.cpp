@@ -6176,6 +6176,7 @@ private:
                 rec.bindlessDirty_ = true;
                 rec.accelerationDirty_ = true;
             }
+            if (!rec.storageDirty_) markStorageWrites(*pipeline);
 
             VkFrontFace frontFace = pipeline->frontFace;
             if (rec.passOffscreen_)
@@ -6568,6 +6569,18 @@ private:
         return true;
     }
 
+    void markStorageWrites(const VulkanPipeline& pipeline)
+    {
+        const Recording& rec = r();
+        for (std::uint32_t i = 0; i < pipeline.storageCount; ++i)
+        {
+            const std::uint32_t slot = pipeline.storageSlots[i];
+            VulkanBuffer* buffer =
+                    buffers_.get(handleCast<BufferSlot>(rec.storageBindings_[slot].handle));
+            if (buffer && !(pipeline.storageReadOnly & (1u << slot))) buffer->gpuWritten = true;
+        }
+    }
+
     bool bindStorageBuffers(const VulkanPipeline& pipeline, VkCommandBuffer commands)
     {
         Recording& rec = r();
@@ -6583,12 +6596,11 @@ private:
             }
             BufferVersion& version = buffer->versions[buffer->current];
             markUsed(version.lastUsedFrame, frameNumber_);
-            if (!(pipeline.storageReadOnly & (1u << pipeline.storageSlots[i])))
-                buffer->gpuWritten = true;
             infos[i].buffer = version.buffer;
             infos[i].offset = binding.offset;
             infos[i].range = binding.size;
         }
+        markStorageWrites(pipeline);
         bool sameSet = rec.lastStorageSet_ != VK_NULL_HANDLE &&
                        rec.lastStorageSetLayout_ == pipeline.storageSetLayout;
         for (std::uint32_t i = 0; sameSet && i < pipeline.storageCount; ++i)
@@ -6839,6 +6851,7 @@ private:
                 rec.bindlessDirty_ = true;
                 rec.accelerationDirty_ = true;
             }
+            if (!rec.storageDirty_) markStorageWrites(*pipeline);
         }
         if (rec.uniformDirty_ && pipeline->uniformCount > 0)
         {
