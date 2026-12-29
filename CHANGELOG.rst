@@ -31,6 +31,9 @@ Next
 * Vulkan no longer misses the writes of a pipeline bound after another of the same bindings
   that only reads the buffer. A later ``updateBuffer`` of a ``Dynamic`` buffer lost what the
   GPU had written.
+* OpenGL writes a buffer with a copy once a copy or a shader has written it (Storage and
+  Indirect buffers always, a Uniform buffer also once ``readBuffer`` read it). NVIDIA's driver
+  (580.196) loses the ``glBufferSubData`` of such a buffer, without a GL error.
 * The null driver takes shaders that only have SPIR-V.
 * Newest containers, math and zen_plataform.
 * Vulkan images and buffers over 16 MiB get their own memory. Before, 2048x2048 images with

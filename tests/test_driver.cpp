@@ -1833,6 +1833,135 @@ void checkSmallWrites(Driver* driver)
     messages = 0;
 }
 
+// What the GPU reads from a buffer: a copy of it, read back.
+bool gpuHolds(Driver* driver, BufferHandle buffer, BufferUsage usage,
+        const std::uint32_t* expected, std::uint32_t count)
+{
+    BufferDesc desc;
+    desc.usage = usage;
+    desc.size = count * 4;
+    const BufferHandle copy = driver->createBuffer(desc);
+    driver->copyBuffer(buffer, 0, copy, 0, desc.size);
+    std::uint32_t read[64] = {};
+    const bool done = driver->readBuffer(copy, 0, desc.size, read);
+    driver->destroy(copy);
+    return done && memcmp(read, expected, desc.size) == 0;
+}
+
+// Updates that follow a GPU copy, a fill or a read back of the same buffer arrive.
+void checkWritesAfterCopies(Driver* driver)
+{
+    messages = 0;
+    const std::uint32_t kCount = 64;
+    const BufferUsage kUsages[] = { BufferUsage::Vertex, BufferUsage::Index, BufferUsage::Uniform,
+        BufferUsage::Storage };
+    const BufferUpdate kUpdates[] = { BufferUpdate::Static, BufferUpdate::Dynamic,
+        BufferUpdate::Stream };
+    for (BufferUsage usage: kUsages)
+    {
+        if (usage == BufferUsage::Storage && !driver->caps().compute) continue;
+        for (BufferUpdate update: kUpdates)
+        {
+            std::uint32_t expected[kCount] = {};
+            std::uint32_t copied[kCount];
+            for (std::uint32_t i = 0; i < kCount; ++i) copied[i] = 100 + i;
+            BufferDesc desc;
+            desc.usage = usage;
+            desc.size = kCount * 4;
+            desc.data = copied;
+            const BufferHandle source = driver->createBuffer(desc);
+            desc.data = nullptr;
+            desc.update = update;
+            const BufferHandle buffer = driver->createBuffer(desc);
+            const auto write = [&](std::uint32_t first, std::uint32_t count, std::uint32_t value) {
+                for (std::uint32_t i = first; i < first + count; ++i) expected[i] = value + i;
+                driver->updateBuffer(buffer, first * 4, expected + first, count * 4);
+            };
+            for (int round = 0; round < 3; ++round)
+            {
+                driver->beginFrame();
+                driver->copyBuffer(source, 0, buffer, 0, desc.size);
+                memcpy(expected, copied, sizeof(expected));
+                write(2, 2, 1000);
+                CHECK(gpuHolds(driver, buffer, usage, expected, kCount));
+                write(4, 2, 2000);
+                write(3, 2, 3000);
+                CHECK(gpuHolds(driver, buffer, usage, expected, kCount));
+                write(0, kCount, 4000);
+                CHECK(gpuHolds(driver, buffer, usage, expected, kCount));
+                driver->fillBuffer(buffer, 0, 64, 7);
+                for (std::uint32_t i = 0; i < 16; ++i) expected[i] = 7;
+                write(1, 2, 5000);
+                CHECK(gpuHolds(driver, buffer, usage, expected, kCount));
+                std::uint32_t read[kCount] = {};
+                CHECK(driver->readBuffer(buffer, 0, desc.size, read));
+                CHECK(driver->readBuffer(source, 0, desc.size, read));
+                write(8, 4, 6000);
+                CHECK(gpuHolds(driver, buffer, usage, expected, kCount));
+                driver->endFrame();
+                driver->present();
+            }
+            // A read back asked for right after a write holds it.
+            driver->beginFrame();
+            driver->copyBuffer(source, 0, buffer, 0, desc.size);
+            memcpy(expected, copied, sizeof(expected));
+            write(6, 2, 7000);
+            const ReadbackHandle readback = driver->requestBufferReadback(buffer, 0, desc.size);
+            CHECK(readback.valid());
+            driver->endFrame();
+            driver->present();
+            std::uint32_t late[kCount] = {};
+            const std::uint64_t start = ct::Thread::monotonic_ms();
+            bool ready = false;
+            while (!(ready = driver->readbackResult(readback, late)) &&
+                    ct::Thread::monotonic_ms() - start < 10000)
+                ct::Thread::yield();
+            CHECK(ready && memcmp(late, expected, sizeof(late)) == 0);
+            driver->destroy(readback);
+            driver->destroy(buffer);
+            driver->destroy(source);
+        }
+        // A new version of a Stream buffer takes the rest of the old one with a copy, and
+        // later writes of the frame go over it.
+        BufferDesc streamDesc;
+        streamDesc.usage = usage;
+        streamDesc.size = kCount * 4;
+        streamDesc.update = BufferUpdate::Stream;
+        if (usage == BufferUsage::Storage) continue;
+        const BufferHandle stream = driver->createBuffer(streamDesc);
+        std::uint32_t expected[kCount] = {};
+        for (std::uint32_t frame = 0; frame < 8; ++frame)
+        {
+            driver->beginFrame();
+            const std::uint32_t parts = frame ? 3 : 1;
+            for (std::uint32_t part = 0; part < parts; ++part)
+            {
+                const std::uint32_t count = frame ? 4 : kCount;
+                const std::uint32_t first = part * 4;
+                for (std::uint32_t i = first; i < first + count; ++i)
+                    expected[i] = frame * 1000 + i;
+                // Every other frame the first write, the one that rotates, is a mapping.
+                if (part == 0 && frame % 2 == 1)
+                {
+                    void* mapped = driver->mapBuffer(stream, 0, count * 4);
+                    CHECK(mapped != nullptr);
+                    if (mapped) memcpy(mapped, expected, count * 4);
+                    driver->unmapBuffer(stream);
+                }
+                else
+                    driver->updateBuffer(stream, first * 4, expected + first, count * 4);
+            }
+            CHECK(gpuHolds(driver, stream, usage, expected, kCount));
+            driver->endFrame();
+            driver->present();
+        }
+        driver->destroy(stream);
+    }
+    CHECK(messages == 0);
+    if (messages) printf("unexpected: %s\n", lastMessage);
+    messages = 0;
+}
+
 void checkAliasing(Driver* driver, PlatformWindow* window)
 {
     messages = 0;
@@ -3190,6 +3319,7 @@ int main(int argc, char** argv)
         checkMemoryUsage(driver);
         checkAliasing(driver, window);
         checkSmallWrites(driver);
+        checkWritesAfterCopies(driver);
         checkDepthTextures(driver, window);
         checkPipelineExtras(driver, window);
         checkMeshShaders(driver, window, quad);
@@ -5327,8 +5457,12 @@ int main(int argc, char** argv)
             const PipelineHandle deferred = driver->createPipelineDeferred(deferredDesc);
             memset(blockName, 'x', sizeof(blockName) - 1);
             PipelineStatus status = PipelineStatus::Pending;
-            for (int poll = 0; poll < 100000 && status == PipelineStatus::Pending; ++poll)
+            const double deferredStart = nowSeconds();
+            while (status == PipelineStatus::Pending && nowSeconds() - deferredStart < 10.0)
+            {
+                ct::Thread::yield();
                 status = driver->pipelineStatus(deferred);
+            }
             CHECK(status == PipelineStatus::Ready);
             driver->beginFrame();
             driver->beginRenderPass(black);
@@ -5359,7 +5493,12 @@ int main(int argc, char** argv)
             for (int i = 3; i > 0; --i)
             {
                 status = PipelineStatus::Pending;
-                while (status == PipelineStatus::Pending) status = driver->pipelineStatus(equal[i]);
+                const double equalStart = nowSeconds();
+                while (status == PipelineStatus::Pending && nowSeconds() - equalStart < 10.0)
+                {
+                    ct::Thread::yield();
+                    status = driver->pipelineStatus(equal[i]);
+                }
                 CHECK(status == PipelineStatus::Ready);
             }
             driver->destroy(equal[2]);
@@ -6350,6 +6489,49 @@ int main(int argc, char** argv)
             CHECK(pixelIs(20, 200, 255, 0, 0));
             CHECK(pixelIs(300, 200, 0, 0, 0));
 
+            const float kNothing[6] = {};
+            BufferDesc partsDesc;
+            partsDesc.size = sizeof(kNothing) * 2;
+            partsDesc.update = BufferUpdate::Stream;
+            const BufferHandle parts = driver->createBuffer(partsDesc);
+            for (int frame = 0; frame < 14; ++frame)
+            {
+                // Only the first part, then in the last frames a second one behind it.
+                const bool covering = frame % 2 == 0;
+                driver->updateBuffer(parts, 0, covering ? kCoveringTriangle : kNothing,
+                        sizeof(kNothing));
+                driver->beginRenderPass(black);
+                driver->bindUniformBuffer(2, params, kParamRed * stride, sizeof(Params));
+                driver->bindPipeline(flat);
+                driver->bindVertexBuffer(0, parts, 0);
+                driver->draw(3, 0);
+                driver->endRenderPass();
+                CHECK(pixelIs(160, 120, covering ? 255 : 0, 0, 0));
+                // Another buffer takes the vertex binding.
+                driver->beginRenderPass(black);
+                driver->bindPipeline(flat);
+                driver->bindUniformBuffer(2, params, kParamRed * stride, sizeof(Params));
+                driver->bindVertexBuffer(0, buffer, 0);
+                driver->draw(3, 0);
+                driver->endRenderPass();
+                if (frame >= 8)
+                {
+                    driver->updateBuffer(parts, sizeof(kNothing),
+                            covering ? kNothing : kCoveringTriangle, sizeof(kNothing));
+                    driver->beginRenderPass(black);
+                    driver->bindUniformBuffer(2, params, kParamRed * stride, sizeof(Params));
+                    driver->bindPipeline(flat);
+                    driver->bindVertexBuffer(0, parts, sizeof(kNothing));
+                    driver->draw(3, 0);
+                    driver->endRenderPass();
+                    CHECK(pixelIs(160, 120, covering ? 0 : 255, 0, 0));
+                }
+                driver->endFrame();
+                driver->present();
+                driver->beginFrame();
+            }
+            driver->destroy(parts);
+
             driver->beginRenderPass(black);
             driver->bindPipeline(textured);
             driver->bindVertexBuffer(0, buffer, 0);
@@ -6769,6 +6951,13 @@ int main(int argc, char** argv)
                 float written[12] = {};
                 CHECK(driver->readBuffer(positions, 0, sizeof(written), written));
                 CHECK(written[0] == -1.0f && written[4] == 3.0f && written[8] == 5.0f);
+                const float kNext[4] = { 9.0f, 10.0f, 11.0f, 12.0f };
+                driver->updateBuffer(positions, 0, kNext, sizeof(kNext));
+                const BufferHandle seen = driver->createBuffer(positionsDesc);
+                driver->copyBuffer(positions, 0, seen, 0, positionsDesc.size);
+                CHECK(driver->readBuffer(seen, 0, sizeof(written), written));
+                CHECK(written[0] == 9.0f && written[4] == 3.0f && written[8] == 5.0f);
+                driver->destroy(seen);
                 driver->destroy(counts);
                 driver->destroy(positions);
                 driver->destroy(peekPipeline);
@@ -6911,6 +7100,29 @@ int main(int argc, char** argv)
                 CHECK(driver->readBuffer(changing, 0, sizeof(kept), kept));
                 CHECK(kept[4] == 0.0f && kept[5] == 0.0f && kept[6] == 1.0f && kept[7] == 1.0f);
                 driver->destroy(changing);
+
+                // A buffer a pass read is updated after another one took its slot.
+                BufferDesc replacedDesc = colorsDesc;
+                replacedDesc.update = BufferUpdate::Dynamic;
+                const BufferHandle replaced = driver->createBuffer(replacedDesc);
+                const BufferHandle other = driver->createBuffer(replacedDesc);
+                const float kGreenColor[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
+                const BufferHandle order[3] = { replaced, other, replaced };
+                for (int i = 0; i < 3; ++i)
+                {
+                    if (i == 2)
+                        driver->updateBuffer(replaced, 16, kGreenColor, sizeof(kGreenColor));
+                    driver->beginRenderPass(black);
+                    driver->bindUniformBuffer(2, params, kParamGreen * stride, sizeof(Params));
+                    driver->bindStorageBuffer(1, order[i], 0, sizeof(kTwoColors));
+                    driver->bindPipeline(storagePipeline);
+                    driver->bindVertexBuffer(0, buffer, 0);
+                    driver->draw(3, 0);
+                    driver->endRenderPass();
+                }
+                CHECK(pixelIs(160, 120, 0, 255, 0));
+                driver->destroy(other);
+                driver->destroy(replaced);
 
                 // Two pipelines of one layout: the second writes what the first only reads.
                 const ShaderHandle storeFragment = makeShader(driver, store_frag);

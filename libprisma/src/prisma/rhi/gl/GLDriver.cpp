@@ -39,6 +39,8 @@ struct GLBuffer
     std::uint64_t updatedFrame = ~0ull;
     // Nothing was ever written from here on, so new versions do not copy it.
     std::uint32_t writtenEnd = 0;
+    // A bit per version whose updates go through a copy, see writeData.
+    std::uint8_t staged = 0;
     GLuint versions[kVersions] = {};
     bool mapped = false;
     bool copyOnUnmap = false;
@@ -1123,6 +1125,7 @@ public:
         }
         for (GLSampler& sampler: samplers_) glDeleteSamplers(1, &sampler.id);
         if (copyFramebuffers_[0]) glDeleteFramebuffers(2, copyFramebuffers_);
+        glDeleteBuffers(2, staging_);
         if (clearFramebuffer_) glDeleteFramebuffers(1, &clearFramebuffer_);
         for (GLQuery& query: queries_) glDeleteQueries(kQuerySlots * 2, &query.ids[0][0]);
         for (GLReadback& readback: readbacks_)
@@ -1159,6 +1162,9 @@ public:
         usedBytes_ += buffer.size;
         buffer.stream = desc.update == BufferUpdate::Stream && desc.usage != BufferUsage::Storage &&
                         desc.usage != BufferUsage::Indirect;
+        // Shaders and indirect draws reach these through targets other than their own.
+        if (desc.usage == BufferUsage::Storage || desc.usage == BufferUsage::Indirect)
+            buffer.staged = 1;
 #ifdef __EMSCRIPTEN__
         buffer.copyOnUnmap = true;
 #endif
@@ -1291,8 +1297,7 @@ public:
         if (buffer->stream && buffer->updatedFrame != frameNumber_)
             rotateStreamBuffer(buffer, offset, size);
         if (offset + size > buffer->writtenEnd) buffer->writtenEnd = offset + size;
-        const GLenum target = bindForEdit(*buffer);
-        glBufferSubData(target, offset, size, data);
+        writeData(*buffer, offset, data, size);
     }
 
     void* mapBuffer(BufferHandle handle, std::uint32_t offset, std::uint32_t size) override
@@ -1340,8 +1345,8 @@ public:
         if (buffer->copyOnUnmap)
         {
             settleWrites(GL_ALL_BARRIER_BITS);
-            glBufferSubData(bindForEdit(*buffer), buffer->mapOffset,
-                    static_cast<GLsizeiptr>(buffer->mapCopy.size()), buffer->mapCopy.data());
+            writeData(*buffer, buffer->mapOffset, buffer->mapCopy.data(),
+                    static_cast<std::uint32_t>(buffer->mapCopy.size()));
             buffer->mapCopy.clear();
         }
         else if (glUnmapBuffer(bindForEdit(*buffer)) == GL_FALSE)
@@ -1819,6 +1824,7 @@ public:
         glBindBuffer(GL_COPY_WRITE_BUFFER, destination->id);
         glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, sourceOffset,
                 destinationOffset, size);
+        markStaged(*destination);
         if (destinationOffset + size > destination->writtenEnd)
             destination->writtenEnd = destinationOffset + size;
     }
@@ -1841,16 +1847,16 @@ public:
 #ifdef PRISMA_GLES
         std::uint32_t words[256];
         for (std::uint32_t& word: words) word = value;
-        const GLenum target = bindForEdit(*buffer);
         for (std::uint32_t done = 0; done < size;)
         {
             const std::uint32_t bytes = size - done < sizeof(words) ? size - done : sizeof(words);
-            glBufferSubData(target, offset + done, bytes, words);
+            writeData(*buffer, offset + done, words, bytes);
             done += bytes;
         }
 #else
         glClearNamedBufferSubData(buffer->id, GL_R32UI, offset, size, GL_RED_INTEGER,
                 GL_UNSIGNED_INT, &value);
+        markStaged(*buffer);
 #endif
         if (caps_.compute) glMemoryBarrier(kShaderStorageBarrierBit);
     }
@@ -3231,7 +3237,7 @@ public:
     {
         settleWrites(GL_ALL_BARRIER_BITS);
         const GLPipeline* pipeline = pipelines_.get(handleCast<PipelineSlot>(pipeline_));
-        const GLBuffer* out = buffers_.get(handleCast<BufferSlot>(output));
+        GLBuffer* out = buffers_.get(handleCast<BufferSlot>(output));
         if (passActive_ || !pipeline || !pipeline->feedback || !out || size == 0 ||
                 static_cast<std::uint64_t>(offset) + size > out->size || vertexCount == 0)
         {
@@ -3270,6 +3276,7 @@ public:
         glEndTransformFeedback();
         glDisable(GL_RASTERIZER_DISCARD);
         glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+        markStaged(*out);
     }
 
     void beginComputePass() override
@@ -3531,6 +3538,8 @@ public:
             log("requestBufferReadback: invalid buffer or range, or called inside a render pass");
             return ReadbackHandle();
         }
+        // Sending pending writes binds buffers, so before the binding of the target.
+        settleWrites(GL_ALL_BARRIER_BITS);
         GLReadback readback;
         readback.bytes = size;
         glGenBuffers(1, &readback.buffer);
@@ -3545,7 +3554,7 @@ public:
     bool readBuffer(BufferHandle sourceHandle, std::uint32_t offset, std::uint32_t size,
             void* data) override
     {
-        const GLBuffer* source = buffers_.get(handleCast<BufferSlot>(sourceHandle));
+        GLBuffer* source = buffers_.get(handleCast<BufferSlot>(sourceHandle));
         if (passActive_ || !source || !data || size == 0 ||
                 static_cast<std::uint64_t>(offset) + size > source->size)
         {
@@ -3554,6 +3563,8 @@ public:
         }
         settleWrites(GL_ALL_BARRIER_BITS);
         glBindBuffer(GL_COPY_READ_BUFFER, source->id);
+        // Reading a uniform buffer through another target is enough to lose its next update.
+        if (source->usage == BufferUsage::Uniform) markStaged(*source);
 #ifdef __EMSCRIPTEN__
         glGetBufferSubData(GL_COPY_READ_BUFFER, offset, size, data);
 #else
@@ -3567,7 +3578,6 @@ public:
 
     void copyFrom(const GLBuffer& source, std::uint32_t offset, std::uint32_t size)
     {
-        settleWrites(GL_ALL_BARRIER_BITS);
         glBindBuffer(GL_COPY_READ_BUFFER, source.id);
         glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, offset, 0, size);
     }
@@ -4416,6 +4426,9 @@ private:
             glBindBuffer(target, buffer->versions[next]);
             glBufferData(target, buffer->size, nullptr, GL_STREAM_DRAW);
         }
+        if (created || whole) buffer->staged &= static_cast<std::uint8_t>(~(1u << next));
+        if (offset > 0 || end < buffer->writtenEnd)
+            buffer->staged |= static_cast<std::uint8_t>(1u << next);
         glBindBuffer(GL_COPY_WRITE_BUFFER, buffer->versions[next]);
         if (!whole)
         {
@@ -4466,13 +4479,47 @@ private:
     }
 #endif
 
+    void markStaged(GLBuffer& buffer)
+    {
+        buffer.staged |= static_cast<std::uint8_t>(1u << buffer.current);
+    }
+
+    // Some drivers lose a glBufferSubData on storage that a copy or a shader wrote, or that was
+    // bound or read through another target. Such storage is written with a copy.
+    void writeData(GLBuffer& buffer, std::uint32_t offset, const void* data, std::uint32_t size)
+    {
+        if (!(buffer.staged & (1u << buffer.current)))
+        {
+            const GLenum target = bindForEdit(buffer);
+            glBufferSubData(target, offset, size, data);
+            return;
+        }
+        // WebGL copies index data only between index buffers.
+        const bool index = buffer.usage == BufferUsage::Index;
+        GLuint& staging = staging_[index ? 1 : 0];
+        if (!staging)
+        {
+            glGenBuffers(1, &staging);
+            if (index)
+            {
+                state_.bindVertexArray(scratchVertexArray_);
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, staging);
+            }
+        }
+        glBindBuffer(GL_COPY_READ_BUFFER, staging);
+        // New storage each time: a copy still in flight keeps the old one.
+        glBufferData(GL_COPY_READ_BUFFER, size, data, GL_STREAM_DRAW);
+        glBindBuffer(GL_COPY_WRITE_BUFFER, buffer.id);
+        glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, offset, size);
+    }
+
     // Shader writes are made visible lazily: a dispatch, or a pass that wrote storage, leaves
     // every barrier pending, and each later use issues only the bits it reads through.
     void sendWrites(GLBuffer& buffer)
     {
         if (!buffer.writes.size()) return;
-        glBufferSubData(bindForEdit(buffer), buffer.writeOffset,
-                static_cast<GLsizeiptr>(buffer.writes.size()), buffer.writes.data());
+        writeData(buffer, buffer.writeOffset, buffer.writes.data(),
+                static_cast<std::uint32_t>(buffer.writes.size()));
         buffer.writes.clear();
     }
 
@@ -4879,6 +4926,8 @@ private:
     ct::HashMap<GLuint, GLProgramUse> programUses_;
     GLuint colorResolves_[RenderPassDesc::kMaxColorTargets] = {};
     GLuint copyFramebuffers_[2] = { 0, 0 };
+    // Sources of the copies of writeData: data and index.
+    GLuint staging_[2] = { 0, 0 };
     GLuint clearFramebuffer_ = 0;
     bool computeActive_ = false;
     bool copyImage_ = false;
