@@ -2,6 +2,7 @@
 #include "prisma/rhi/Format.h"
 #include "prisma/rhi/HandleCast.h"
 #include "prisma/rhi/vulkan/PointCoord.h"
+#include "prisma/rhi/vulkan/StorageWrites.h"
 #include "prisma/rhi/vulkan/VulkanFunctions.h"
 #include "prisma/rhi/vulkan/VulkanMemory.h"
 
@@ -1836,6 +1837,24 @@ public:
                 shader.addresses &&
                 writesThroughAddresses(static_cast<const std::uint32_t*>(desc.spirv),
                         desc.spirvSize / 4);
+        const bool fragmentStage = desc.stage == ShaderStage::Fragment;
+        const bool vertexStage =
+                desc.stage == ShaderStage::Vertex || desc.stage == ShaderStage::TessControl ||
+                desc.stage == ShaderStage::TessEval || desc.stage == ShaderStage::Geometry;
+        if (((fragmentStage && !fragmentStores_) || (vertexStage && !vertexStores_)) &&
+                (shader.writesAddresses ||
+                        declaresWritableStorage(static_cast<const std::uint32_t*>(desc.spirv),
+                                desc.spirvSize / 4)))
+        {
+            if (fragmentStage)
+                log("createShader: writable storage in a fragment shader needs "
+                    "Caps::storageWritesInGraphics; declare what is only read as readonly");
+            else
+                log("createShader: writable storage in a vertex, tessellation or geometry shader "
+                    "needs Caps::storageWritesInVertexStages; declare what is only read as "
+                    "readonly");
+            return ShaderHandle();
+        }
         VkShaderModuleCreateInfo info = {};
         info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
         info.codeSize = desc.spirvSize;
@@ -7411,6 +7430,7 @@ private:
 #endif
         caps_.storageBuffersInGraphics = true;
         caps_.storageWritesInGraphics = fragmentStores_;
+        caps_.storageWritesInVertexStages = vertexStores_;
         caps_.floatColorTargets = true;
         caps_.halfFloatColorTargets = true;
         return true;

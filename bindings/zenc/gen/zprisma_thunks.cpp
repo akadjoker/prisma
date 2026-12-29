@@ -98,6 +98,11 @@ void t_zp_caps_storage_writes_in_graphics(Slot* a)
     n::setUnsigned(a[0], zp_caps_storage_writes_in_graphics());
 }
 
+void t_zp_caps_storage_writes_in_vertex_stages(Slot* a)
+{
+    n::setUnsigned(a[0], zp_caps_storage_writes_in_vertex_stages());
+}
+
 void t_zp_caps_debug_output(Slot* a) { n::setUnsigned(a[0], zp_caps_debug_output()); }
 
 void t_zp_caps_float_color_targets(Slot* a) { n::setUnsigned(a[0], zp_caps_float_color_targets()); }
@@ -956,6 +961,7 @@ extern const zvm::NativeEntry gZprismaNatives[] = {
     { "zp_caps_transform_feedback", t_zp_caps_transform_feedback },
     { "zp_caps_storage_buffers_in_graphics", t_zp_caps_storage_buffers_in_graphics },
     { "zp_caps_storage_writes_in_graphics", t_zp_caps_storage_writes_in_graphics },
+    { "zp_caps_storage_writes_in_vertex_stages", t_zp_caps_storage_writes_in_vertex_stages },
     { "zp_caps_debug_output", t_zp_caps_debug_output },
     { "zp_caps_float_color_targets", t_zp_caps_float_color_targets },
     { "zp_caps_half_float_color_targets", t_zp_caps_half_float_color_targets },

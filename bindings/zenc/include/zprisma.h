@@ -354,6 +354,7 @@ extern "C"
     ZPAPI bool zp_caps_transform_feedback(void);
     ZPAPI bool zp_caps_storage_buffers_in_graphics(void);
     ZPAPI bool zp_caps_storage_writes_in_graphics(void);
+    ZPAPI bool zp_caps_storage_writes_in_vertex_stages(void);
     ZPAPI bool zp_caps_debug_output(void);
     ZPAPI bool zp_caps_float_color_targets(void);
     ZPAPI bool zp_caps_half_float_color_targets(void);

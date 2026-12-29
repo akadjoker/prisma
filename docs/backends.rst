@@ -19,34 +19,36 @@ Capabilities
 "device" means the value depends on the GPU, driver or API version: read
 ``driver->caps()`` at run time.
 
-============================  ==============  ==============  ==============  ==============
-Capability                    OpenGL 4.6      OpenGL ES       Vulkan          Direct3D 12
-============================  ==============  ==============  ==============  ==============
-``compute``                   yes             3.1+            yes             yes
-``geometryShaders``           yes             3.2+            device          yes
-``tessellation``              yes             3.2+            device          yes
-``indirectDraw``              yes             3.1+            yes             yes
-``indirectCount``             device          no              device          yes
-``baseVertex``                yes             device          yes             yes
-``baseInstance``              yes             no              yes             yes
-``textureViews``              device          no              yes             yes
-``multipleWindows``           yes             device          yes [#win]_     no
-``transformFeedback``         yes             yes             no              no
-``commandLists``              no              no              yes             yes
-``bindless``                  no              no              device          no
-``bufferAddress``             no              no              device          no
-``meshShaders``               no              no              device          no
-``rayQuery``                  no              no              device          no
-``memoryAliasing``            no              no              yes             no
-``memorylessTargets``         no              no              device          no
-``wireframe``                 yes             no              device          yes
-``depthClamp``                yes             device          device          yes
-``sampleShading``             device          device          device          no
-``dualSourceBlend``           yes             device          device          yes
-``textureBC``                 device          device          device          yes
-``textureETC2``               yes             device          device          no
-``textureASTC``               device          device          device          no
-============================  ==============  ==============  ==============  ==============
+===============================  ==============  ==============  ==============  ==============
+Capability                       OpenGL 4.6      OpenGL ES       Vulkan          Direct3D 12
+===============================  ==============  ==============  ==============  ==============
+``compute``                      yes             3.1+            yes             yes
+``geometryShaders``              yes             3.2+            device          yes
+``tessellation``                 yes             3.2+            device          yes
+``indirectDraw``                 yes             3.1+            yes             yes
+``indirectCount``                device          no              device          yes
+``baseVertex``                   yes             device          yes             yes
+``baseInstance``                 yes             no              yes             yes
+``textureViews``                 device          no              yes             yes
+``multipleWindows``              yes             device          yes [#win]_     no
+``transformFeedback``            yes             yes             no              no
+``storageWritesInGraphics``      device          3.1+, device    device          yes
+``storageWritesInVertexStages``  device          3.1+, device    device          yes
+``commandLists``                 no              no              yes             yes
+``bindless``                     no              no              device          no
+``bufferAddress``                no              no              device          no
+``meshShaders``                  no              no              device          no
+``rayQuery``                     no              no              device          no
+``memoryAliasing``               no              no              yes             no
+``memorylessTargets``            no              no              device          no
+``wireframe``                    yes             no              device          yes
+``depthClamp``                   yes             device          device          yes
+``sampleShading``                device          device          device          no
+``dualSourceBlend``              yes             device          device          yes
+``textureBC``                    device          device          device          yes
+``textureETC2``                  yes             device          device          no
+``textureASTC``                  device          device          device          no
+===============================  ==============  ==============  ==============  ==============
 
 .. [#win] Not when the driver runs off-screen.
 

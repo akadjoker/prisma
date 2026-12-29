@@ -29,7 +29,10 @@ struct Caps
     bool baseInstance = false;
     bool transformFeedback = false;
     bool storageBuffersInGraphics = false;
+    // storageWritesInGraphics: fragment shaders may write storage buffers and images.
+    // storageWritesInVertexStages: vertex, tessellation and geometry shaders too.
     bool storageWritesInGraphics = false;
+    bool storageWritesInVertexStages = false;
     bool debugOutput = false;
     bool floatColorTargets = false;
     bool halfFloatColorTargets = false;

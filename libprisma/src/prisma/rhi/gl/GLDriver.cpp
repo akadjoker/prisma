@@ -1012,6 +1012,7 @@ public:
             caps_.baseInstance = false;
             caps_.storageBuffersInGraphics = false;
             caps_.storageWritesInGraphics = false;
+            caps_.storageWritesInVertexStages = false;
             caps_.geometryShaders = false;
             caps_.tessellation = false;
             caps_.cubeArrays = false;
@@ -1048,6 +1049,7 @@ public:
                     vertexBlocks >= static_cast<GLint>(PipelineDesc::kMaxStorageBuffers) &&
                     fragmentBlocks >= static_cast<GLint>(PipelineDesc::kMaxStorageBuffers);
             caps_.storageWritesInGraphics = caps_.storageBuffersInGraphics;
+            caps_.storageWritesInVertexStages = caps_.storageWritesInGraphics;
             GLint computeBlocks = 0;
             glGetIntegerv(kMaxComputeShaderStorageBlocks, &computeBlocks);
             caps_.maxComputeStorageBuffers =

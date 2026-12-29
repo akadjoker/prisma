@@ -4574,6 +4574,7 @@ private:
         caps_.indirectCount = true;
         caps_.storageBuffersInGraphics = true;
         caps_.storageWritesInGraphics = true;
+        caps_.storageWritesInVertexStages = true;
         caps_.storageBufferOffsetAlignment = 256;
         caps_.maxComputeStorageBuffers = ComputePipelineDesc::kMaxStorageBuffers;
         caps_.maxComputeStorageTextures = ComputePipelineDesc::kMaxStorageTextures;

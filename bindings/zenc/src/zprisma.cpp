@@ -1381,6 +1381,12 @@ extern "C"
         return d != nullptr && d->caps().storageWritesInGraphics;
     }
 
+    bool zp_caps_storage_writes_in_vertex_stages(void)
+    {
+        Driver* d = driver("zp_caps_storage_writes_in_vertex_stages");
+        return d != nullptr && d->caps().storageWritesInVertexStages;
+    }
+
     bool zp_caps_debug_output(void)
     {
         Driver* d = driver("zp_caps_debug_output");

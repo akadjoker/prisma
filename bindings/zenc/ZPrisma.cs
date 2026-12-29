@@ -208,6 +208,7 @@ static class ZP
     public static extern bool zp_caps_transform_feedback();
     public static extern bool zp_caps_storage_buffers_in_graphics();
     public static extern bool zp_caps_storage_writes_in_graphics();
+    public static extern bool zp_caps_storage_writes_in_vertex_stages();
     public static extern bool zp_caps_debug_output();
     public static extern bool zp_caps_float_color_targets();
     public static extern bool zp_caps_half_float_color_targets();

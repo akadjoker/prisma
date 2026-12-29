@@ -7,6 +7,24 @@ target_include_directories(test_free_ranges PRIVATE ${PROJECT_SOURCE_DIR}/libpri
 target_link_libraries(test_free_ranges PRIVATE ct)
 add_test(NAME free_ranges COMMAND test_free_ranges)
 
+if(PRISMA_SHADER_TOOLS)
+  add_executable(test_storage_writes test_storage_writes.cpp)
+  target_include_directories(test_storage_writes PRIVATE ${PROJECT_SOURCE_DIR}/libprisma/src)
+  target_link_libraries(test_storage_writes PRIVATE prisma)
+  prisma_shaders(test_storage_writes
+    shaders/address_write.frag shaders/count.frag shaders/fill.comp shaders/limits.frag
+    shaders/plain.vert shaders/red.frag shaders/storage.frag shaders/storage.geom
+    shaders/storage.vert shaders/storage_all_members.frag shaders/storage_blocks.frag
+    shaders/storage_blocks_readonly.frag shaders/storage_class.frag
+    shaders/storage_class_readonly.frag shaders/storage_image.frag shaders/storage_image_atomic.frag
+    shaders/storage_image_call.frag shaders/storage_image_readonly.frag
+    shaders/storage_one_member.frag shaders/storage_readonly.geom shaders/storage_readonly.vert
+    shaders/storage_subpass.frag shaders/storage_texels.frag shaders/storage_texels_readonly.frag
+    shaders/storage_unmarked.frag shaders/storage_unused.frag shaders/store.frag
+    shaders/textured.frag)
+  add_test(NAME storage_writes COMMAND test_storage_writes)
+endif()
+
 if(PRISMA_OPENGL AND TARGET platform AND PRISMA_SHADER_TOOLS AND NOT WIN32)
   add_executable(test_driver test_driver.cpp)
   target_include_directories(test_driver PRIVATE ${PROJECT_SOURCE_DIR}/libprisma/src)

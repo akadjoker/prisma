@@ -44,6 +44,9 @@ Next
 * Newest containers, math and zen_plataform.
 * Vulkan images and buffers over 16 MiB get their own memory. Before, 2048x2048 images with
   mips left a third of each 64 MiB block unused.
+* Vulkan refuses a vertex, tessellation, geometry or fragment shader with writable storage on
+  a device without the stores feature of that stage, which was invalid Vulkan. Declare what a
+  shader only reads ``readonly``. New ``Caps::storageWritesInVertexStages``.
 
 v0.1.0
 ------
