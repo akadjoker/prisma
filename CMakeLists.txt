@@ -23,9 +23,9 @@ option(PRISMA_WINDOW_TESTS "Also run the GPU tests in a real window" OFF)
 option(PRISMA_ZENC "Build prisma_cs, zenc's command line with the zprisma natives (bindings/zenc)" OFF)
 set(ZENC_DIR ${PROJECT_SOURCE_DIR}/../zenc CACHE PATH "zenc checkout (PRISMA_ZENC)")
 
+# zenc brings its containers, and prisma takes them: one ct in the program.
 if(PRISMA_ZENC)
   add_subdirectory(${ZENC_DIR} zenc EXCLUDE_FROM_ALL)
-  set_target_properties(ct PROPERTIES INTERFACE_INCLUDE_DIRECTORIES ${PROJECT_SOURCE_DIR}/external/containers/include)
 endif()
 
 if(NOT TARGET ct)

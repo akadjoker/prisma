@@ -31,6 +31,5 @@ if(NOT WIN32)
 endif()
 
 add_executable(prisma_cs host/host.cpp gen/zprisma_thunks.cpp)
-target_include_directories(prisma_cs PRIVATE ${ZENC_DIR}/vm)
 target_compile_features(prisma_cs PRIVATE cxx_std_17)
 target_link_libraries(prisma_cs PRIVATE zenc_cli zprisma)

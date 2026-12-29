@@ -1,3 +1,5 @@
+import ZPrisma;
+
 static class Clamp
 {
     static string Error()

@@ -1,6 +1,6 @@
 #include <zprisma.h>
 
-#include <native.hpp>
+#include <zc/native.hpp>
 
 using zvm::Slot;
 namespace n = zvm::nat;
