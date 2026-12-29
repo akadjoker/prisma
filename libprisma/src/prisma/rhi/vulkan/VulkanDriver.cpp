@@ -68,6 +68,22 @@ struct BufferVersion
     VkDeviceAddress address = 0;
 };
 
+struct BufferVersions
+{
+    BufferVersion& operator[](std::size_t i) { return i == 0 ? first_ : rest_[i - 1]; }
+    const BufferVersion& operator[](std::size_t i) const { return i == 0 ? first_ : rest_[i - 1]; }
+
+    void push_back(const BufferVersion& version)
+    {
+        if (!first_.buffer) first_ = version;
+        else
+            rest_.push_back(version);
+    }
+
+    BufferVersion first_;
+    ct::Vector<BufferVersion> rest_;
+};
+
 struct VulkanBuffer
 {
     enum : std::uint32_t
@@ -75,14 +91,14 @@ struct VulkanBuffer
         kMaxVersions = 256
     };
 
-    ct::Vector<BufferVersion> versions;
-    std::uint32_t versionCount = 0;
-    std::uint32_t current = 0;
-    std::uint32_t size = 0;
     VkBufferUsageFlags vkUsage = 0;
-    bool gpuWritten = false;
+    std::uint32_t current = 0;
+    std::uint32_t versionCount = 0;
+    std::uint32_t size = 0;
     BufferUsage usage = BufferUsage::Vertex;
     IndexFormat indexFormat = IndexFormat::UInt16;
+    bool gpuWritten = false;
+    BufferVersions versions;
     ct::Vector<unsigned char> shadow;
     // End of what was ever written: the bytes past it are still the zeros of creation.
     std::uint32_t written = 0;
@@ -1000,6 +1016,9 @@ struct RecordingState
     VkDescriptorSetLayout lastSetLayout_ = VK_NULL_HANDLE;
     VkBuffer lastSetBuffers_[PipelineDesc::kMaxUniformBlocks] = {};
     std::uint32_t lastSetRanges_[PipelineDesc::kMaxUniformBlocks] = {};
+    VkDescriptorSet lastStorageSet_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout lastStorageSetLayout_ = VK_NULL_HANDLE;
+    VkDescriptorBufferInfo lastStorageInfos_[PipelineDesc::kMaxStorageBuffers] = {};
     TextureSlot textureBindings_[PipelineDesc::kMaxTextures];
     bool textureDirty_ = true;
     VkDescriptorSet lastTextureSet_ = VK_NULL_HANDLE;
@@ -5166,6 +5185,7 @@ private:
         state.bindlessDirty_ = true;
         state.accelerationDirty_ = true;
         state.lastSet_ = VK_NULL_HANDLE;
+        state.lastStorageSet_ = VK_NULL_HANDLE;
         state.lastTextureSet_ = VK_NULL_HANDLE;
     }
 
@@ -6550,11 +6570,11 @@ private:
 
     bool bindStorageBuffers(const VulkanPipeline& pipeline, VkCommandBuffer commands)
     {
+        Recording& rec = r();
         VkDescriptorBufferInfo infos[PipelineDesc::kMaxStorageBuffers] = {};
-        VkWriteDescriptorSet writes[PipelineDesc::kMaxStorageBuffers] = {};
         for (std::uint32_t i = 0; i < pipeline.storageCount; ++i)
         {
-            const UniformBinding& binding = r().storageBindings_[pipeline.storageSlots[i]];
+            const UniformBinding& binding = rec.storageBindings_[pipeline.storageSlots[i]];
             VulkanBuffer* buffer = buffers_.get(handleCast<BufferSlot>(binding.handle));
             if (!buffer)
             {
@@ -6569,20 +6589,35 @@ private:
             infos[i].offset = binding.offset;
             infos[i].range = binding.size;
         }
-        const VkDescriptorSet set = allocateSet(pipeline.storageSetLayout);
-        if (!set) return false;
-        for (std::uint32_t i = 0; i < pipeline.storageCount; ++i)
+        bool sameSet = rec.lastStorageSet_ != VK_NULL_HANDLE &&
+                       rec.lastStorageSetLayout_ == pipeline.storageSetLayout;
+        for (std::uint32_t i = 0; sameSet && i < pipeline.storageCount; ++i)
+            if (rec.lastStorageInfos_[i].buffer != infos[i].buffer ||
+                    rec.lastStorageInfos_[i].offset != infos[i].offset ||
+                    rec.lastStorageInfos_[i].range != infos[i].range)
+                sameSet = false;
+
+        if (!sameSet)
         {
-            writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[i].dstSet = set;
-            writes[i].dstBinding = pipeline.storageSlots[i];
-            writes[i].descriptorCount = 1;
-            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            writes[i].pBufferInfo = &infos[i];
+            rec.lastStorageSet_ = allocateSet(pipeline.storageSetLayout);
+            if (!rec.lastStorageSet_) return false;
+
+            VkWriteDescriptorSet writes[PipelineDesc::kMaxStorageBuffers] = {};
+            for (std::uint32_t i = 0; i < pipeline.storageCount; ++i)
+            {
+                writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[i].dstSet = rec.lastStorageSet_;
+                writes[i].dstBinding = pipeline.storageSlots[i];
+                writes[i].descriptorCount = 1;
+                writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                writes[i].pBufferInfo = &infos[i];
+                rec.lastStorageInfos_[i] = infos[i];
+            }
+            vkUpdateDescriptorSets(device_, pipeline.storageCount, writes, 0, nullptr);
+            rec.lastStorageSetLayout_ = pipeline.storageSetLayout;
         }
-        vkUpdateDescriptorSets(device_, pipeline.storageCount, writes, 0, nullptr);
-        vkCmdBindDescriptorSets(commands, bindPoint(pipeline), pipeline.layout, 2, 1, &set, 0,
-                nullptr);
+        vkCmdBindDescriptorSets(commands, bindPoint(pipeline), pipeline.layout, 2, 1,
+                &rec.lastStorageSet_, 0, nullptr);
         return true;
     }
 
