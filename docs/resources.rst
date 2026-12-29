@@ -29,6 +29,9 @@ Buffers
 ``bufferAddress``
    GPU address of the contents (``Caps::bufferAddress``). ``Dynamic`` and
    ``Stream`` buffers move when updated or mapped, so ask again after each update.
+   A buffer stays where it is once the GPU may have written it. A draw or dispatch
+   whose shader writes through addresses counts as writing every buffer whose
+   address was taken before it was recorded.
 
 Textures
 --------

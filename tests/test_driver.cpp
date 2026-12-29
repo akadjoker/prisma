@@ -29,6 +29,9 @@
 #include <ct/vector.hpp>
 
 #include "address.comp.h"
+#include "address_atomic.comp.h"
+#include "address_read.comp.h"
+#include "address_write.frag.h"
 #include "bindless.frag.h"
 #include "blocks.frag.h"
 #include "chain.comp.h"
@@ -1732,6 +1735,319 @@ void checkBufferAddresses(Driver* driver, PlatformWindow* window)
     driver->destroy(shader);
 }
 
+bool holds(Driver* driver, BufferHandle buffer, const std::uint32_t (&expected)[64])
+{
+    std::uint32_t values[64] = {};
+    if (!driver->readBuffer(buffer, 0, sizeof(values), values)) return false;
+    for (std::uint32_t i = 0; i < 64; ++i)
+        if (values[i] != expected[i])
+        {
+            printf("word %u is %u, not %u\n", i, values[i], expected[i]);
+            return false;
+        }
+    return true;
+}
+
+void pushAddress(Driver* driver, std::uint64_t address, std::uint32_t add)
+{
+    const std::uint32_t push[3] = { static_cast<std::uint32_t>(address),
+        static_cast<std::uint32_t>(address >> 32), add };
+    driver->setPushConstants(0, push, sizeof(push));
+}
+
+// What shaders write and read through addresses, around updates of the same buffers.
+void checkAddressUpdates(Driver* driver, PlatformWindow* window)
+{
+    if (!driver->caps().bufferAddress) return;
+    messages = 0;
+    const ShaderHandle writeShader = makeShader(driver, address_comp);
+    const ShaderHandle readShader = makeShader(driver, address_read_comp);
+    const ShaderHandle atomicShader = makeShader(driver, address_atomic_comp);
+    ComputePipelineDesc pipelineDesc;
+    pipelineDesc.shader = writeShader;
+    const PipelineHandle writer = driver->createComputePipeline(pipelineDesc);
+    pipelineDesc.shader = readShader;
+    const PipelineHandle reader = driver->createComputePipeline(pipelineDesc);
+    pipelineDesc.shader = atomicShader;
+    const PipelineHandle adder = driver->createComputePipeline(pipelineDesc);
+    CHECK(writer.valid() && reader.valid() && adder.valid());
+
+    std::uint32_t initial[64];
+    for (std::uint32_t i = 0; i < 64; ++i) initial[i] = i;
+    BufferDesc desc;
+    desc.usage = BufferUsage::Storage;
+    desc.size = sizeof(initial);
+    desc.data = initial;
+    const BufferHandle input = driver->createBuffer(desc);
+    const BufferHandle sink = driver->createBuffer(desc);
+    BufferHandle results[3];
+    for (BufferHandle& result: results) result = driver->createBuffer(desc);
+    const std::uint32_t arguments[3] = { 1, 1, 1 };
+    BufferDesc argumentDesc;
+    argumentDesc.usage = BufferUsage::Indirect;
+    argumentDesc.size = sizeof(arguments);
+    argumentDesc.data = arguments;
+    const BufferHandle indirect =
+            driver->caps().indirectDraw ? driver->createBuffer(argumentDesc) : BufferHandle();
+
+    const auto begin = [&]() {
+        pump(window);
+        driver->beginFrame();
+    };
+    const auto end = [&]() {
+        driver->endFrame();
+        driver->present();
+    };
+    const auto readInto = [&](std::uint64_t address, BufferHandle result) {
+        driver->bindPipeline(reader);
+        driver->bindStorageBuffer(0, result, 0, sizeof(initial));
+        pushAddress(driver, address, 0);
+        driver->dispatch(1, 1, 1);
+    };
+
+    for (BufferUpdate update: { BufferUpdate::Dynamic, BufferUpdate::Stream })
+    {
+        desc.update = update;
+        std::uint32_t expected[64];
+        const auto make = [&]() {
+            memcpy(expected, initial, sizeof(expected));
+            return driver->createBuffer(desc);
+        };
+        // A use the driver sees, so that the next update cannot simply go in place.
+        const auto touch = [&](BufferHandle buffer) {
+            driver->copyBuffer(buffer, 0, sink, 0, sizeof(initial));
+        };
+        const auto change = [&](BufferHandle buffer, std::uint32_t first, std::uint32_t value) {
+            for (std::uint32_t i = first; i < first + 4; ++i) expected[i] = value + i;
+            driver->updateBuffer(buffer, first * 4, expected + first, 16);
+        };
+        const auto map = [&](BufferHandle buffer, std::uint32_t first, std::uint32_t value) {
+            for (std::uint32_t i = first; i < first + 4; ++i) expected[i] = value + i;
+            void* mapped = driver->mapBuffer(buffer, first * 4, 16);
+            CHECK(mapped != nullptr);
+            if (mapped) memcpy(mapped, expected + first, 16);
+            driver->unmapBuffer(buffer);
+        };
+        const auto written = [&](std::uint32_t add) {
+            for (std::uint32_t i = 0; i < 64; ++i) expected[i] = i + add;
+        };
+
+        // A partial update or mapping keeps what a shader wrote: an address taken just before
+        // the dispatch, one taken frames before, one taken after the pipeline was bound, an
+        // indirect dispatch, and an atomic in a function.
+        for (int how = 0; how < 7; ++how)
+        {
+            if (how == 4 && !indirect.valid()) continue;
+            const BufferHandle target = make();
+            std::uint64_t address = how == 3 ? 0 : driver->bufferAddress(target);
+            for (int frame = 0; how == 2 && frame < 4; ++frame)
+            {
+                begin();
+                end();
+            }
+            begin();
+            driver->beginComputePass();
+            driver->bindPipeline(how == 5 ? adder : writer);
+            if (how == 3) address = driver->bufferAddress(target);
+            if (how == 5)
+            {
+                pushAddress(driver, address, 100);
+                driver->dispatch(1, 1, 1);
+            }
+            else if (how == 4)
+            {
+                const std::uint64_t source = driver->bufferAddress(input);
+                const std::uint32_t push[5] = { static_cast<std::uint32_t>(source),
+                    static_cast<std::uint32_t>(source >> 32), static_cast<std::uint32_t>(address),
+                    static_cast<std::uint32_t>(address >> 32), 100 };
+                driver->setPushConstants(0, push, sizeof(push));
+                driver->dispatchIndirect(indirect, 0);
+            }
+            else
+                dispatchAddresses(driver, driver->bufferAddress(input), address, 100);
+            driver->endComputePass();
+            written(100);
+            touch(target);
+            if (how == 1) map(target, 8, 2000);
+            else if (how == 6)
+            {
+                const ReadbackHandle readback =
+                        driver->requestBufferReadback(target, 0, sizeof(initial));
+                end();
+                std::uint32_t late[64] = {};
+                const double start = nowSeconds();
+                bool ready = false;
+                while (!(ready = driver->readbackResult(readback, late)) &&
+                        nowSeconds() - start < 10.0)
+                {
+                    begin();
+                    end();
+                }
+                CHECK(ready && memcmp(late, expected, sizeof(late)) == 0);
+                driver->destroy(readback);
+                begin();
+                change(target, 8, 2000);
+            }
+            else
+                change(target, 8, 2000);
+            end();
+            CHECK(holds(driver, target, expected));
+            driver->destroy(target);
+        }
+
+        // Mapped before the dispatch that writes, unmapped after it.
+        {
+            const BufferHandle target = make();
+            const std::uint64_t address = driver->bufferAddress(target);
+            begin();
+            touch(target);
+            void* mapped = driver->mapBuffer(target, 32, 16);
+            CHECK(mapped != nullptr);
+            driver->beginComputePass();
+            driver->bindPipeline(writer);
+            dispatchAddresses(driver, driver->bufferAddress(input), address, 100);
+            driver->endComputePass();
+            written(100);
+            for (std::uint32_t i = 8; i < 12; ++i) expected[i] = 3000 + i;
+            if (mapped) memcpy(mapped, expected + 8, 16);
+            driver->unmapBuffer(target);
+            end();
+            CHECK(holds(driver, target, expected));
+            driver->destroy(target);
+        }
+
+        // A dispatch recorded on a command list.
+        {
+            const BufferHandle target = make();
+            begin();
+            const CommandListHandle list = driver->createCommandList();
+            CHECK(list.valid());
+            driver->setCommandList(list);
+            driver->beginComputePass();
+            driver->bindPipeline(writer);
+            dispatchAddresses(driver, driver->bufferAddress(input), driver->bufferAddress(target),
+                    100);
+            driver->endComputePass();
+            driver->setCommandList(CommandListHandle());
+            written(100);
+            touch(target);
+            change(target, 8, 2000);
+            end();
+            CHECK(holds(driver, target, expected));
+            driver->destroy(target);
+        }
+
+        // A shader that only reads: each dispatch sees the contents of when it was recorded,
+        // and the buffer still moves to another address when updated or mapped.
+        {
+            const BufferHandle source = make();
+            std::uint64_t address = driver->bufferAddress(source);
+            // The same address for several frames.
+            for (int frame = 0; frame < 5; ++frame)
+            {
+                begin();
+                driver->beginComputePass();
+                readInto(address, results[0]);
+                driver->endComputePass();
+                end();
+                CHECK(holds(driver, results[0], expected));
+            }
+            for (std::uint32_t frame = 0; frame < 8; ++frame)
+            {
+                std::uint32_t seen[3][64];
+                begin();
+                driver->beginComputePass();
+                for (std::uint32_t part = 0; part < 3; ++part)
+                {
+                    if (part)
+                    {
+                        if (part == 1) change(source, frame * 4, 1000 * frame + 100);
+                        else
+                            map(source, 60 - frame * 4, 1000 * frame + 500);
+                        const std::uint64_t next = driver->bufferAddress(source);
+                        CHECK(next != address);
+                        address = next;
+                    }
+                    readInto(address, results[part]);
+                    memcpy(seen[part], expected, sizeof(expected));
+                }
+                driver->endComputePass();
+                end();
+                for (std::uint32_t part = 0; part < 3; ++part)
+                    CHECK(holds(driver, results[part], seen[part]));
+            }
+            CHECK(holds(driver, source, expected));
+            driver->destroy(source);
+        }
+
+        // Destroyed while the recorded dispatch still has to read it.
+        {
+            const BufferHandle source = make();
+            begin();
+            driver->beginComputePass();
+            readInto(driver->bufferAddress(source), results[0]);
+            driver->endComputePass();
+            driver->destroy(source);
+            const BufferHandle reused = driver->createBuffer(desc);
+            const std::uint32_t zeros[64] = {};
+            driver->updateBuffer(reused, 0, zeros, sizeof(zeros));
+            end();
+            CHECK(holds(driver, results[0], expected));
+            driver->destroy(reused);
+        }
+    }
+
+    // A fragment shader writes, the update comes after the pass.
+    if (driver->caps().storageBuffersInGraphics)
+    {
+        const ShaderHandle vertex = makeShader(driver, no_buffer_vert);
+        const ShaderHandle fragment = makeShader(driver, address_write_frag);
+        PipelineDesc draw;
+        draw.vertexShader = vertex;
+        draw.fragmentShader = fragment;
+        draw.depthTest = false;
+        const PipelineHandle pipeline = driver->createPipeline(draw);
+        CHECK(pipeline.valid());
+        for (BufferUpdate update: { BufferUpdate::Dynamic, BufferUpdate::Stream })
+        {
+            desc.update = update;
+            const BufferHandle target = driver->createBuffer(desc);
+            const std::uint64_t address = driver->bufferAddress(target);
+            std::uint32_t expected[64];
+            for (std::uint32_t i = 0; i < 64; ++i) expected[i] = i + 300;
+            begin();
+            driver->beginRenderPass(RenderPassDesc());
+            driver->bindPipeline(pipeline);
+            pushAddress(driver, address, 300);
+            driver->draw(3, 0);
+            driver->endRenderPass();
+            driver->copyBuffer(target, 0, sink, 0, sizeof(initial));
+            for (std::uint32_t i = 8; i < 12; ++i) expected[i] = 4000 + i;
+            driver->updateBuffer(target, 32, expected + 8, 16);
+            end();
+            CHECK(holds(driver, target, expected));
+            driver->destroy(target);
+        }
+        driver->destroy(pipeline);
+        driver->destroy(vertex);
+        driver->destroy(fragment);
+    }
+
+    CHECK(messages == 0);
+    if (messages) printf("unexpected: %s\n", lastMessage);
+    messages = 0;
+    driver->destroy(input);
+    driver->destroy(sink);
+    for (BufferHandle result: results) driver->destroy(result);
+    if (indirect.valid()) driver->destroy(indirect);
+    driver->destroy(writer);
+    driver->destroy(reader);
+    driver->destroy(adder);
+    driver->destroy(writeShader);
+    driver->destroy(readShader);
+    driver->destroy(atomicShader);
+}
+
 void checkMemoryUsage(Driver* driver)
 {
     messages = 0;
@@ -3313,6 +3629,7 @@ int main(int argc, char** argv)
 
         checkBindless(driver, window, quad, quadIndices);
         if (driver->caps().compute) checkBufferAddresses(driver, window);
+        if (driver->caps().compute) checkAddressUpdates(driver, window);
         checkCommandLists(driver, window, quad, quadIndices);
         checkWorkerIndirect(driver, window, quad, quadIndices);
         checkListLimit(driver, window);

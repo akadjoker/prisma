@@ -98,6 +98,10 @@ struct VulkanBuffer
     BufferUsage usage = BufferUsage::Vertex;
     IndexFormat indexFormat = IndexFormat::UInt16;
     bool gpuWritten = false;
+    // The address of the current version was handed out, so the GPU may reach it unseen.
+    mutable bool addressed = false;
+    // In the list of buffers the next shader that writes through addresses may write.
+    mutable bool listed = false;
     BufferVersions versions;
     ct::Vector<unsigned char> shadow;
     // End of what was ever written: the bytes past it are still the zeros of creation.
@@ -123,6 +127,7 @@ struct VulkanShader
     std::uint32_t boolIds[ShaderDesc::kMaxBindings] = {};
     bool bindless = false;
     bool addresses = false;
+    bool writesAddresses = false;
 };
 
 struct VulkanSpecialization
@@ -227,6 +232,7 @@ struct VulkanPipeline
     VkShaderStageFlags pushStages = 0;
     bool bindless = false;
     bool addresses = false;
+    bool writesAddresses = false;
     bool mesh = false;
     std::uint32_t accelerationSlots = 0;
 };
@@ -331,6 +337,104 @@ bool usesCapability(const std::uint32_t* words, std::uint32_t count, std::uint32
         if (length == 0) return false;
         if (opcode == kOpCapability && i + 1 < count && words[i + 1] == capability) return true;
         if (opcode != kOpCapability && opcode != 11 && opcode != 10 && opcode != 14) return false;
+        i += length;
+    }
+    return false;
+}
+
+// Whether the module may write through a physical storage buffer pointer. Every such write
+// takes a value of a pointer type of that class, so any use of one that is not known to only
+// read it counts, whichever function or access chain the value came from.
+bool writesThroughAddresses(const std::uint32_t* words, std::uint32_t count)
+{
+    const std::uint32_t kPhysicalStorageBuffer = 5349;
+    const std::uint8_t kType = 1;
+    const std::uint8_t kValue = 2;
+    const std::uint32_t bound = count > 5 ? words[3] : 0;
+    if (bound == 0 || bound > 0x400000) return true;
+    ct::Vector<std::uint8_t> ids;
+    ids.resize(bound);
+    memset(ids.data(), 0, bound);
+    const auto is = [&](std::uint32_t id, std::uint8_t kind) {
+        return id < bound && (ids[id] & kind) != 0;
+    };
+    bool inFunction = false;
+    for (std::uint32_t i = 5; i < count;)
+    {
+        const std::uint32_t length = words[i] >> 16;
+        const std::uint32_t opcode = words[i] & 0xFFFFu;
+        if (length == 0 || length > count - i) return true;
+        if (opcode == 54) inFunction = true; // OpFunction
+        // OpTypePointer, OpTypeUntypedPointerKHR
+        if ((opcode == 32 || opcode == 4417) && length >= 3 &&
+                words[i + 2] == kPhysicalStorageBuffer && words[i + 1] < bound)
+            ids[words[i + 1]] |= kType;
+        // Values: what a function computes, OpUndef, OpConstantNull and OpSpecConstantOp.
+        else if ((inFunction || opcode == 1 || opcode == 46 || opcode == 52) && length >= 3 &&
+                 is(words[i + 1], kType) && words[i + 2] < bound)
+            ids[words[i + 2]] |= kValue;
+        i += length;
+    }
+    inFunction = false;
+    for (std::uint32_t i = 5; i < count;)
+    {
+        const std::uint32_t length = words[i] >> 16;
+        const std::uint32_t opcode = words[i] & 0xFFFFu;
+        std::uint32_t first = 1;
+        std::uint32_t end = length;
+        if (opcode == 54) inFunction = true;
+        switch (opcode)
+        {
+            // OpStore, OpCopyMemory, OpCopyMemorySized: only the target is written.
+            case 62:
+            case 63:
+            case 64:
+                end = length < 2 ? length : 2;
+                break;
+            case 12: // OpExtInst: the instruction number is a literal
+                first = 5;
+                break;
+            // Only read the pointer, or make another one that is checked where it is used.
+            case 1:   // OpUndef
+            case 8:   // OpLine
+            case 55:  // OpFunctionParameter
+            case 57:  // OpFunctionCall
+            case 59:  // OpVariable
+            case 61:  // OpLoad
+            case 65:  // OpAccessChain
+            case 66:  // OpInBoundsAccessChain
+            case 67:  // OpPtrAccessChain
+            case 68:  // OpArrayLength
+            case 70:  // OpInBoundsPtrAccessChain
+            case 79:  // OpVectorShuffle
+            case 80:  // OpCompositeConstruct
+            case 81:  // OpCompositeExtract
+            case 82:  // OpCompositeInsert
+            case 83:  // OpCopyObject
+            case 117: // OpConvertPtrToU
+            case 120: // OpConvertUToPtr
+            case 124: // OpBitcast
+            case 169: // OpSelect
+            case 227: // OpAtomicLoad
+            case 245: // OpPhi
+            case 246: // OpLoopMerge
+            case 247: // OpSelectionMerge
+            case 248: // OpLabel
+            case 249: // OpBranch
+            case 250: // OpBranchConditional
+            case 251: // OpSwitch
+            case 254: // OpReturnValue
+            case 400: // OpCopyLogical
+            case 401: // OpPtrEqual
+            case 402: // OpPtrNotEqual
+            case 403: // OpPtrDiff
+                end = 0;
+                break;
+            default:
+                break;
+        }
+        for (std::uint32_t w = first; inFunction && w < end; ++w)
+            if (is(words[i + w], kValue)) return true;
         i += length;
     }
     return false;
@@ -1428,6 +1532,7 @@ public:
         {
             pipeline.bindless = shader->bindless;
             pipeline.addresses = shader->addresses;
+            pipeline.writesAddresses = shader->writesAddresses;
             pipeline.accelerationSlots = shader->accelerationSlots;
             const VkDescriptorSetLayout setLayouts[6] = { pipeline.setLayout,
                 pipeline.textureSetLayout, pipeline.storageSetLayout, pipeline.imageSetLayout,
@@ -1581,6 +1686,8 @@ public:
         Recording& rec = r();
         if (offset + size > buffer.written) buffer.written = offset + size;
         const std::uint32_t previous = buffer.current;
+        // Commands may read the address without the driver knowing when.
+        if (buffer.addressed) markUsed(buffer.versions[previous].lastUsedFrame, frameNumber_);
         if (buffer.versions[previous].lastUsedFrame != kNeverUsed)
         {
             std::uint32_t next = buffer.versionCount;
@@ -1608,6 +1715,11 @@ public:
                 memcpy(buffer.versions[next].mapped, buffer.shadow.data(), buffer.written);
                 buffer.versions[next].lastUsedFrame = kNeverUsed;
                 buffer.current = next;
+                if (buffer.addressed)
+                {
+                    SharedLock guard(addressMutex_, listsOpen_);
+                    buffer.addressed = false;
+                }
                 rec.vertexDirty_ = true;
                 rec.indexDirty_ = true;
                 rec.uniformDirty_ = true;
@@ -1701,6 +1813,10 @@ public:
             log("createShader: the shader uses buffer addresses, which need Caps::bufferAddress");
             return ShaderHandle();
         }
+        shader.writesAddresses =
+                shader.addresses &&
+                writesThroughAddresses(static_cast<const std::uint32_t*>(desc.spirv),
+                        desc.spirvSize / 4);
         VkShaderModuleCreateInfo info = {};
         info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
         info.codeSize = desc.spirvSize;
@@ -2198,6 +2314,7 @@ public:
         {
             if (shaders[i] && shaders[i]->bindless) pipeline.bindless = true;
             if (shaders[i] && shaders[i]->addresses) pipeline.addresses = true;
+            if (shaders[i] && shaders[i]->writesAddresses) pipeline.writesAddresses = true;
             if (shaders[i]) pipeline.accelerationSlots |= shaders[i]->accelerationSlots;
         }
         VkDescriptorSetLayout emptyLayout = VK_NULL_HANDLE;
@@ -2602,6 +2719,7 @@ public:
         VulkanBuffer* buffer = buffers_.get(slot);
         if (!buffer) return;
         if (buffer->mapStaging.buffer) releaseMapStaging(*buffer);
+        if (buffer->listed) unlistAddressed(handle);
         for (std::uint32_t i = 0; i < buffer->versionCount; ++i)
         {
             Garbage item;
@@ -6214,6 +6332,7 @@ private:
             if (!(pipeline->storageReadOnly & (1u << pipeline->storageSlots[i])))
                 rec.storageUsedInPass_ = true;
         if (pipeline->addresses) rec.storageUsedInPass_ = true;
+        if (pipeline->writesAddresses) markAddressWrites();
         if (rec.storageDirty_ && pipeline->storageCount > 0)
         {
             if (!bindStorageBuffers(*pipeline, commands)) return nullptr;
@@ -6569,6 +6688,37 @@ private:
         return true;
     }
 
+    // A shader that writes through addresses may write any buffer whose address was handed
+    // out: nothing tells which, and addresses can come from other buffers.
+    void markAddressWrites()
+    {
+        if (addressedCount_.load(ct::MemoryOrder::Relaxed) == 0) return;
+        SharedLock guard(addressMutex_, listsOpen_);
+        for (std::size_t i = 0; i < addressed_.size(); ++i)
+        {
+            VulkanBuffer* buffer = buffers_.get(handleCast<BufferSlot>(addressed_[i]));
+            if (!buffer) continue;
+            buffer->listed = false;
+            if (buffer->addressed) buffer->gpuWritten = true;
+        }
+        addressed_.clear();
+        addressedCount_.store(0, ct::MemoryOrder::Relaxed);
+    }
+
+    void unlistAddressed(BufferHandle handle)
+    {
+        SharedLock guard(addressMutex_, listsOpen_);
+        for (std::size_t i = 0; i < addressed_.size(); ++i)
+        {
+            if (!(addressed_[i] == handle)) continue;
+            addressed_[i] = addressed_.back();
+            addressed_.pop_back();
+            break;
+        }
+        addressedCount_.store(static_cast<std::uint32_t>(addressed_.size()),
+                ct::MemoryOrder::Relaxed);
+    }
+
     void markStorageWrites(const VulkanPipeline& pipeline)
     {
         const Recording& rec = r();
@@ -6885,6 +7035,7 @@ private:
             rec.imageDirty_ = false;
         }
         prepareStorageImages(*pipeline, commands);
+        if (pipeline->writesAddresses) markAddressWrites();
         pushConstants(*pipeline, commands);
         return pipeline;
     }
@@ -7709,7 +7860,22 @@ private:
     std::uint64_t bufferAddress(BufferHandle handle) const override
     {
         const VulkanBuffer* buffer = buffers_.get(handleCast<BufferSlot>(handle));
-        return buffer ? buffer->versions[buffer->current].address : 0;
+        if (!buffer) return 0;
+        const std::uint64_t address = buffer->versions[buffer->current].address;
+        // A gpuWritten buffer never moves, so there is nothing to remember.
+        if (address && !buffer->gpuWritten)
+        {
+            SharedLock guard(addressMutex_, listsOpen_);
+            buffer->addressed = true;
+            if (!buffer->listed)
+            {
+                buffer->listed = true;
+                addressed_.push_back(handle);
+                addressedCount_.store(static_cast<std::uint32_t>(addressed_.size()),
+                        ct::MemoryOrder::Relaxed);
+            }
+        }
+        return address;
     }
 
     std::uint32_t bindlessIndex(TextureHandle handle) const override
@@ -8249,6 +8415,10 @@ private:
     ct::Mutex garbageMutex_;
     ct::Mutex textureSetMutex_;
     ct::Mutex viewMutex_;
+    mutable ct::Mutex addressMutex_;
+    // Buffers whose address was handed out since a shader last wrote through addresses.
+    mutable ct::Vector<BufferHandle> addressed_;
+    mutable ct::Atomic<std::uint32_t> addressedCount_{ 0 };
     std::uint32_t lastMainSegment_ = kMaxSegments;
     std::uint64_t transferValue_ = 0;
     std::uint32_t sharedFamilies_[3] = {};

@@ -34,6 +34,10 @@ Next
 * OpenGL writes a buffer with a copy once a copy or a shader has written it (Storage and
   Indirect buffers always, a Uniform buffer also once ``readBuffer`` read it). NVIDIA's driver
   (580.196) loses the ``glBufferSubData`` of such a buffer, without a GL error.
+* Vulkan keeps what a shader writes through ``bufferAddress``: a partial ``updateBuffer`` or
+  ``mapBuffer`` of a ``Dynamic`` or ``Stream`` buffer lost it.
+* Vulkan no longer updates in place a buffer whose address was taken: commands recorded or in
+  flight that read it saw the new bytes. Its address now changes, as documented.
 * The null driver takes shaders that only have SPIR-V.
 * Newest containers, math and zen_plataform.
 * Vulkan images and buffers over 16 MiB get their own memory. Before, 2048x2048 images with

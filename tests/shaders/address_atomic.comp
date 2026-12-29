@@ -1,0 +1,28 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Values
+{
+    uint values[];
+};
+
+layout(push_constant) uniform AddressPush
+{
+    uint uTargetLow;
+    uint uTargetHigh;
+    uint uAdd;
+} addressPush;
+
+void add(Values target, uint i, uint value)
+{
+    atomicAdd(target.values[i], value);
+}
+
+void main()
+{
+    add(Values(uvec2(addressPush.uTargetLow, addressPush.uTargetHigh)), gl_GlobalInvocationID.x,
+            addressPush.uAdd);
+}

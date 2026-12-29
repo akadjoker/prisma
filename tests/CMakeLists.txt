@@ -24,6 +24,7 @@ if(PRISMA_OPENGL AND TARGET platform AND PRISMA_SHADER_TOOLS AND NOT WIN32)
     shaders/frag_coord_y.frag shaders/point.vert shaders/point.frag
     shaders/push.comp shaders/spec.vert shaders/spec.frag shaders/spec.comp
     shaders/chain.comp shaders/bindless.frag shaders/address.comp shaders/dual.frag
+    shaders/address_read.comp shaders/address_atomic.comp shaders/address_write.frag
     shaders/halves.mesh shaders/tasked.mesh shaders/green.task shaders/mesh_color.frag shaders/ray.frag shaders/ray.comp)
   find_library(PRISMA_EGL EGL)
   if(NOT PRISMA_EGL)

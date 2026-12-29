@@ -69,8 +69,11 @@ public:
     }
     // The GPU address of the buffer's contents that the commands recorded next will see
     // (Caps::bufferAddress), 0 without the cap. Dynamic and Stream buffers move to another
-    // address when updated or mapped, so take it again after each update. Inside a compute pass,
-    // a dispatch whose shader uses addresses waits for every earlier dispatch of the pass.
+    // address when updated or mapped, so take it again after each update. A buffer the GPU may
+    // have written stays where it is: a draw or dispatch with a shader that writes through
+    // addresses counts as writing every buffer whose address was taken before it was recorded.
+    // Inside a compute pass, a dispatch whose shader uses addresses waits for every earlier
+    // dispatch of the pass.
     virtual std::uint64_t bufferAddress(BufferHandle handle) const
     {
         (void) handle;
