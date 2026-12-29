@@ -25,6 +25,10 @@ if(PRISMA_OPENGL AND TARGET platform AND PRISMA_SHADER_TOOLS AND NOT WIN32)
     shaders/push.comp shaders/spec.vert shaders/spec.frag shaders/spec.comp
     shaders/chain.comp shaders/bindless.frag shaders/address.comp shaders/dual.frag
     shaders/address_read.comp shaders/address_atomic.comp shaders/address_write.frag
+    shaders/address_write.vert shaders/address_write.geom shaders/address_write.tesc
+    shaders/address_write.tese shaders/address_patch.tesc shaders/address_write.mesh
+    shaders/address_write.task shaders/address_table.comp shaders/address_table_read.comp
+    shaders/address_copy.comp shaders/address_deep.comp
     shaders/halves.mesh shaders/tasked.mesh shaders/green.task shaders/mesh_color.frag shaders/ray.frag shaders/ray.comp)
   find_library(PRISMA_EGL EGL)
   if(NOT PRISMA_EGL)

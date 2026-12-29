@@ -1,0 +1,30 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 1) in;
+
+struct Contents
+{
+    uint values[64];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Block
+{
+    Contents contents;
+};
+
+layout(push_constant) uniform AddressPush
+{
+    uint uSourceLow;
+    uint uSourceHigh;
+    uint uTargetLow;
+    uint uTargetHigh;
+} addressPush;
+
+void main()
+{
+    Block source = Block(uvec2(addressPush.uSourceLow, addressPush.uSourceHigh));
+    Block target = Block(uvec2(addressPush.uTargetLow, addressPush.uTargetHigh));
+    target.contents = source.contents;
+}

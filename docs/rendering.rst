@@ -95,6 +95,7 @@ Rules:
 * Resources are created, destroyed and updated on the frame's thread while no other
   thread records.
 * The frame's thread creates a worker's lists before the worker uses them.
+* Recording threads may call ``bufferAddress``.
 
 ``Caps::asyncCompute`` and ``asyncTransfer`` say whether those lists run on queues
 of their own; otherwise they run on the graphics queue, in order.

@@ -73,7 +73,7 @@ public:
     // have written stays where it is: a draw or dispatch with a shader that writes through
     // addresses counts as writing every buffer whose address was taken before it was recorded.
     // Inside a compute pass, a dispatch whose shader uses addresses waits for every earlier
-    // dispatch of the pass.
+    // dispatch of the pass. Threads recording command lists may call it.
     virtual std::uint64_t bufferAddress(BufferHandle handle) const
     {
         (void) handle;

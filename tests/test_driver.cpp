@@ -30,8 +30,19 @@
 
 #include "address.comp.h"
 #include "address_atomic.comp.h"
+#include "address_copy.comp.h"
+#include "address_deep.comp.h"
+#include "address_patch.tesc.h"
 #include "address_read.comp.h"
+#include "address_table.comp.h"
+#include "address_table_read.comp.h"
 #include "address_write.frag.h"
+#include "address_write.geom.h"
+#include "address_write.mesh.h"
+#include "address_write.task.h"
+#include "address_write.tesc.h"
+#include "address_write.tese.h"
+#include "address_write.vert.h"
 #include "bindless.frag.h"
 #include "blocks.frag.h"
 #include "chain.comp.h"
@@ -2048,6 +2059,426 @@ void checkAddressUpdates(Driver* driver, PlatformWindow* window)
     driver->destroy(atomicShader);
 }
 
+// A partial update after a pass keeps what any stage of its pipeline wrote through an address.
+void checkAddressStages(Driver* driver, PlatformWindow* window)
+{
+    const Caps& caps = driver->caps();
+    if (!caps.bufferAddress || !caps.storageWritesInGraphics) return;
+    messages = 0;
+    const ShaderHandle plain = makeShader(driver, no_buffer_vert);
+    const ShaderHandle red = makeShader(driver, red_frag);
+    ShaderHandle shaders[7];
+    PipelineHandle pipelines[7];
+    PipelineDesc base;
+    base.vertexShader = plain;
+    base.fragmentShader = red;
+    base.depthTest = false;
+
+    PipelineDesc desc = base;
+    shaders[0] = makeShader(driver, address_write_vert);
+    desc.vertexShader = shaders[0];
+    pipelines[0] = driver->createPipeline(desc);
+    const PipelineHandle deferred = driver->createPipelineDeferred(desc);
+    const double compiling = nowSeconds();
+    PipelineStatus status = driver->pipelineStatus(deferred);
+    while (status == PipelineStatus::Pending && nowSeconds() - compiling < 10.0)
+    {
+        ct::Thread::yield();
+        status = driver->pipelineStatus(deferred);
+    }
+    CHECK(status == PipelineStatus::Ready);
+    if (caps.geometryShaders)
+    {
+        shaders[1] = makeShader(driver, address_write_geom);
+        desc = base;
+        desc.geometryShader = shaders[1];
+        pipelines[1] = driver->createPipeline(desc);
+    }
+    ShaderHandle quietControl;
+    ShaderHandle quietEvaluation;
+    if (caps.tessellation)
+    {
+        quietControl = makeShader(driver, address_patch_tesc);
+        quietEvaluation = makeShader(driver, notch_tese);
+        shaders[2] = makeShader(driver, address_write_tesc);
+        shaders[3] = makeShader(driver, address_write_tese);
+        desc = base;
+        desc.topology = Topology::Patches;
+        desc.patchControlPoints = 3;
+        desc.tessControlShader = shaders[2];
+        desc.tessEvalShader = quietEvaluation;
+        pipelines[2] = driver->createPipeline(desc);
+        desc.tessControlShader = quietControl;
+        desc.tessEvalShader = shaders[3];
+        pipelines[3] = driver->createPipeline(desc);
+    }
+    ShaderHandle halves;
+    if (caps.meshShaders)
+    {
+        shaders[4] = makeShader(driver, address_write_mesh);
+        shaders[5] = makeShader(driver, address_write_task);
+        halves = makeShader(driver, halves_mesh);
+        desc = PipelineDesc();
+        desc.fragmentShader = red;
+        desc.depthTest = false;
+        desc.meshShader = shaders[4];
+        pipelines[4] = driver->createPipeline(desc);
+        desc.meshShader = halves;
+        desc.taskShader = shaders[5];
+        pipelines[5] = driver->createPipeline(desc);
+    }
+
+    const DrawIndirectCommand three = { 3, 1, 0, 0 };
+    BufferDesc argumentsDesc;
+    argumentsDesc.usage = BufferUsage::Indirect;
+    argumentsDesc.size = sizeof(three);
+    argumentsDesc.data = &three;
+    const BufferHandle arguments =
+            caps.indirectDraw ? driver->createBuffer(argumentsDesc) : BufferHandle();
+    BufferDesc targetDesc;
+    targetDesc.usage = BufferUsage::Storage;
+    targetDesc.size = 64 * sizeof(std::uint32_t);
+    const BufferHandle sink = driver->createBuffer(targetDesc);
+
+    // 0 to 5 are the stages, 6 a deferred pipeline and 7 an indirect draw.
+    for (int how = 0; how < 8; ++how)
+    {
+        const PipelineHandle pipeline = how == 6 ? deferred : pipelines[how == 7 ? 0 : how];
+        if ((how == 7 && !arguments.valid()) || (how == 1 && !caps.geometryShaders) ||
+                ((how == 2 || how == 3) && !caps.tessellation) ||
+                ((how == 4 || how == 5) && !caps.meshShaders))
+            continue;
+        CHECK(pipeline.valid());
+        for (BufferUpdate update: { BufferUpdate::Dynamic, BufferUpdate::Stream })
+        {
+            targetDesc.update = update;
+            const BufferHandle target = driver->createBuffer(targetDesc);
+            const std::uint32_t add = 500 + how * 100;
+            std::uint32_t expected[64];
+            for (std::uint32_t i = 0; i < 64; ++i) expected[i] = i + add;
+            pump(window);
+            driver->beginFrame();
+            driver->beginRenderPass(RenderPassDesc());
+            driver->bindPipeline(pipeline);
+            pushAddress(driver, driver->bufferAddress(target), add);
+            if (how == 4 || how == 5) driver->drawMesh(1, 1, 1);
+            else if (how == 7)
+                driver->drawIndirect(arguments, 0, 1);
+            else
+                driver->draw(3, 0);
+            driver->endRenderPass();
+            driver->copyBuffer(target, 0, sink, 0, sizeof(expected));
+            for (std::uint32_t i = 8; i < 12; ++i) expected[i] = 9000 + i;
+            driver->updateBuffer(target, 32, expected + 8, 16);
+            driver->endFrame();
+            driver->present();
+            const bool kept = holds(driver, target, expected);
+            if (!kept) printf("address writer %d\n", how);
+            CHECK(kept);
+            driver->destroy(target);
+        }
+    }
+
+    CHECK(messages == 0);
+    if (messages) printf("unexpected: %s\n", lastMessage);
+    messages = 0;
+    for (PipelineHandle pipeline: pipelines)
+        if (pipeline.valid()) driver->destroy(pipeline);
+    driver->destroy(deferred);
+    for (ShaderHandle shader: shaders)
+        if (shader.valid()) driver->destroy(shader);
+    if (quietControl.valid()) driver->destroy(quietControl);
+    if (quietEvaluation.valid()) driver->destroy(quietEvaluation);
+    if (halves.valid()) driver->destroy(halves);
+    driver->destroy(plain);
+    driver->destroy(red);
+    driver->destroy(sink);
+    if (arguments.valid()) driver->destroy(arguments);
+}
+
+// The struct copy of address_copy.comp, which glslang writes as a load, the access chain of
+// the target and a store, turned into an OpCopyMemory.
+ct::Vector<std::uint32_t> withCopyMemory(const ShaderBlob& blob)
+{
+    const std::uint32_t count = blob.spirvSize / 4;
+    ct::Vector<std::uint32_t> words;
+    for (std::uint32_t i = 0; i < 5; ++i) words.push_back(blob.spirv[i]);
+    bool replaced = false;
+    for (std::uint32_t i = 5; i < count;)
+    {
+        const std::uint32_t* load = blob.spirv + i;
+        std::uint32_t length = load[0] >> 16;
+        // OpLoad with Aligned, then OpAccessChain, then OpStore of what was loaded.
+        if (load[0] == ((6u << 16) | 61u) && i + 6 < count)
+        {
+            const std::uint32_t* chain = load + 6;
+            const std::uint32_t* store = chain + (chain[0] >> 16);
+            if ((chain[0] & 0xFFFFu) == 65u && (store[0] & 0xFFFFu) == 62u && store[2] == load[2])
+            {
+                for (std::uint32_t w = 0; w < (chain[0] >> 16); ++w) words.push_back(chain[w]);
+                words.push_back((5u << 16) | 63u);
+                words.push_back(store[1]);
+                words.push_back(load[3]);
+                words.push_back(load[4]);
+                words.push_back(load[5]);
+                i += 6 + (chain[0] >> 16) + (store[0] >> 16);
+                replaced = true;
+                continue;
+            }
+        }
+        for (std::uint32_t w = 0; w < length; ++w) words.push_back(load[w]);
+        i += length;
+    }
+    if (!replaced) words.clear();
+    return words;
+}
+
+// Writes the analysis of the SPIR-V has to find: through a pointer read from another buffer,
+// a whole struct, OpCopyMemory, and a function called by a function.
+void checkAddressForms(Driver* driver, PlatformWindow* window)
+{
+    if (!driver->caps().bufferAddress) return;
+    messages = 0;
+    const ShaderHandle table = makeShader(driver, address_table_comp);
+    const ShaderHandle tableRead = makeShader(driver, address_table_read_comp);
+    const ShaderHandle structCopy = makeShader(driver, address_copy_comp);
+    const ShaderHandle deep = makeShader(driver, address_deep_comp);
+    const ct::Vector<std::uint32_t> copyWords = withCopyMemory(address_copy_comp);
+    CHECK(!copyWords.empty());
+    ShaderDesc copyDesc = shaderDesc(address_copy_comp, driver->caps());
+    copyDesc.spirv = copyWords.data();
+    copyDesc.spirvSize = static_cast<std::uint32_t>(copyWords.size() * 4);
+    const ShaderHandle memoryCopy = driver->createShader(copyDesc);
+    const ShaderHandle shaders[5] = { table, tableRead, structCopy, memoryCopy, deep };
+    PipelineHandle pipelines[5];
+    for (int i = 0; i < 5; ++i)
+    {
+        ComputePipelineDesc desc;
+        desc.shader = shaders[i];
+        pipelines[i] = driver->createComputePipeline(desc);
+        CHECK(pipelines[i].valid());
+    }
+
+    std::uint32_t initial[64];
+    for (std::uint32_t i = 0; i < 64; ++i) initial[i] = i;
+    std::uint32_t contents[64];
+    for (std::uint32_t i = 0; i < 64; ++i) contents[i] = i + 700;
+    BufferDesc desc;
+    desc.usage = BufferUsage::Storage;
+    desc.size = sizeof(initial);
+    desc.data = contents;
+    const BufferHandle input = driver->createBuffer(desc);
+    desc.data = initial;
+    const BufferHandle sink = driver->createBuffer(desc);
+    const BufferHandle result = driver->createBuffer(desc);
+
+    for (BufferUpdate update: { BufferUpdate::Dynamic, BufferUpdate::Stream })
+    {
+        desc.update = update;
+        // 0 a table, 2 a struct copy, 3 a copy of memory, 4 nested calls; 1 only reads
+        // through the table.
+        for (int how = 0; how < 5; ++how)
+        {
+            const BufferHandle target = driver->createBuffer(desc);
+            const std::uint64_t address = driver->bufferAddress(target);
+            const std::uint32_t pointer[2] = { static_cast<std::uint32_t>(address),
+                static_cast<std::uint32_t>(address >> 32) };
+            BufferDesc tableDesc;
+            tableDesc.usage = BufferUsage::Storage;
+            tableDesc.size = sizeof(pointer);
+            tableDesc.data = pointer;
+            const BufferHandle pointers = driver->createBuffer(tableDesc);
+            std::uint32_t expected[64];
+            memcpy(expected, initial, sizeof(expected));
+            pump(window);
+            driver->beginFrame();
+            driver->beginComputePass();
+            driver->bindPipeline(pipelines[how]);
+            if (how == 0 || how == 1)
+            {
+                if (how == 1) driver->bindStorageBuffer(0, result, 0, sizeof(initial));
+                pushAddress(driver, driver->bufferAddress(pointers), 100);
+                driver->dispatch(1, 1, 1);
+            }
+            else if (how == 4)
+            {
+                pushAddress(driver, address, 100);
+                driver->dispatch(1, 1, 1);
+            }
+            else
+                dispatchAddresses(driver, driver->bufferAddress(input), address, 0);
+            driver->endComputePass();
+            for (std::uint32_t i = 0; i < 64; ++i)
+                if (how != 1) expected[i] = how == 2 || how == 3 ? i + 700 : i + 100;
+            driver->copyBuffer(target, 0, sink, 0, sizeof(initial));
+            for (std::uint32_t i = 8; i < 12; ++i) expected[i] = 9000 + i;
+            driver->updateBuffer(target, 32, expected + 8, 16);
+            // Only reading through the table leaves the buffer it points to free to move.
+            if (how == 1) CHECK(driver->bufferAddress(target) != address);
+            driver->endFrame();
+            driver->present();
+            const bool kept = holds(driver, target, expected);
+            if (!kept) printf("address form %d\n", how);
+            CHECK(kept);
+            if (how == 1) CHECK(holds(driver, result, initial));
+            driver->destroy(pointers);
+            driver->destroy(target);
+        }
+    }
+
+    CHECK(messages == 0);
+    if (messages) printf("unexpected: %s\n", lastMessage);
+    messages = 0;
+    for (PipelineHandle pipeline: pipelines) driver->destroy(pipeline);
+    for (ShaderHandle shader: shaders) driver->destroy(shader);
+    driver->destroy(input);
+    driver->destroy(sink);
+    driver->destroy(result);
+}
+
+// Several threads record lists that take the addresses of shared and own buffers and dispatch
+// shaders that write and read through them. Updates happen while no thread records.
+void checkAddressThreads(Driver* driver, PlatformWindow* window)
+{
+    if (!driver->caps().bufferAddress || !driver->caps().commandLists) return;
+    messages = 0;
+    const int kThreads = 4;
+    const int kRounds = 8;
+    const ShaderHandle writeShader = makeShader(driver, address_comp);
+    const ShaderHandle readShader = makeShader(driver, address_read_comp);
+    ComputePipelineDesc pipelineDesc;
+    pipelineDesc.shader = writeShader;
+    const PipelineHandle writer = driver->createComputePipeline(pipelineDesc);
+    pipelineDesc.shader = readShader;
+    const PipelineHandle reader = driver->createComputePipeline(pipelineDesc);
+    CHECK(writer.valid() && reader.valid());
+
+    std::uint32_t initial[64];
+    for (std::uint32_t i = 0; i < 64; ++i) initial[i] = i;
+    BufferDesc desc;
+    desc.usage = BufferUsage::Storage;
+    desc.size = sizeof(initial);
+    desc.data = initial;
+    desc.update = BufferUpdate::Dynamic;
+    const BufferHandle shared = driver->createBuffer(desc);
+    BufferHandle own[kThreads];
+    BufferHandle results[kThreads];
+    for (int t = 0; t < kThreads; ++t)
+    {
+        desc.update = t % 2 ? BufferUpdate::Stream : BufferUpdate::Dynamic;
+        own[t] = driver->createBuffer(desc);
+        desc.update = BufferUpdate::Static;
+        results[t] = driver->createBuffer(desc);
+    }
+    std::uint32_t values[64];
+    memcpy(values, initial, sizeof(values));
+
+    bool fine = true;
+    for (std::uint32_t frame = 0; frame < 40; ++frame)
+    {
+        // A buffer of this frame only, so that its address is new to every thread.
+        desc.update = BufferUpdate::Dynamic;
+        const BufferHandle fresh = driver->createBuffer(desc);
+        const BufferHandle filled = driver->createBuffer(desc);
+        const BufferHandle copied = driver->createBuffer(desc);
+        pump(window);
+        driver->beginFrame();
+        const std::uint32_t changed = (frame % 16) * 4;
+        for (std::uint32_t i = changed; i < changed + 4; ++i) values[i] = frame * 1000 + i;
+        driver->updateBuffer(shared, changed * 4, values + changed, 16);
+        CommandListHandle lists[kThreads];
+        for (CommandListHandle& list: lists) list = driver->createCommandList();
+        ct::Atomic<int> ready;
+        const auto record = [&](int t) {
+            driver->setCommandList(lists[t]);
+            ready.fetch_add(1);
+            while (ready.load() < kThreads) ct::Thread::yield();
+            // Writes recorded by one thread while others take the addresses.
+            if (t == 0) driver->fillBuffer(filled, 0, 16, 7);
+            if (t == 1) driver->copyBuffer(shared, 0, copied, 0, 16);
+            driver->beginComputePass();
+            for (int round = 0; round < kRounds; ++round)
+            {
+                driver->bufferAddress(fresh);
+                driver->bufferAddress(filled);
+                driver->bufferAddress(copied);
+                driver->bufferAddress(results[(t + 1) % kThreads]);
+                driver->bindPipeline(reader);
+                driver->bindStorageBuffer(0, results[t], 0, sizeof(initial));
+                pushAddress(driver, driver->bufferAddress(shared), 0);
+                driver->dispatch(1, 1, 1);
+                // The last thread only reads.
+                if (t == kThreads - 1) continue;
+                driver->bindPipeline(writer);
+                dispatchAddresses(driver, driver->bufferAddress(shared),
+                        driver->bufferAddress(own[t]), frame * 100 + t + round);
+            }
+            driver->endComputePass();
+            driver->setCommandList(CommandListHandle());
+        };
+        {
+            ct::Thread one([&]() { record(0); });
+            ct::Thread two([&]() { record(1); });
+            ct::Thread three([&]() { record(2); });
+            ct::Thread four([&]() { record(3); });
+            // A list may be created while the workers record into theirs.
+            while (ready.load() < kThreads) ct::Thread::yield();
+            CHECK(driver->createCommandList().valid());
+            for (int round = 0; round < kRounds; ++round)
+            {
+                driver->bufferAddress(shared);
+                driver->bufferAddress(fresh);
+            }
+            one.join();
+            two.join();
+            three.join();
+            four.join();
+        }
+        for (CommandListHandle list: lists) driver->waitCommandList(list);
+        std::uint32_t expected[kThreads][64];
+        for (int t = 0; t < kThreads; ++t)
+        {
+            for (std::uint32_t i = 0; i < 64; ++i)
+                expected[t][i] = t == kThreads - 1 ? i : values[i] + frame * 100 + t + kRounds - 1;
+            const std::uint32_t part = ((frame + t) % 16) * 4;
+            for (std::uint32_t i = part; i < part + 4; ++i) expected[t][i] = 90000 + frame + i;
+            if (t == kThreads - 1)
+            {
+                // Nothing but updates writes this one.
+                driver->updateBuffer(own[t], 0, expected[t], sizeof(initial));
+            }
+            else
+                driver->updateBuffer(own[t], part * 4, expected[t] + part, 16);
+        }
+        driver->endFrame();
+        driver->present();
+        for (int t = 0; t < kThreads; ++t)
+        {
+            fine = holds(driver, own[t], expected[t]) && fine;
+            fine = holds(driver, results[t], values) && fine;
+        }
+        driver->destroy(fresh);
+        driver->destroy(filled);
+        driver->destroy(copied);
+        if (!fine) break;
+    }
+    CHECK(fine);
+    CHECK(messages == 0);
+    if (messages) printf("unexpected: %s\n", lastMessage);
+    messages = 0;
+
+    driver->destroy(shared);
+    for (int t = 0; t < kThreads; ++t)
+    {
+        driver->destroy(own[t]);
+        driver->destroy(results[t]);
+    }
+    driver->destroy(writer);
+    driver->destroy(reader);
+    driver->destroy(writeShader);
+    driver->destroy(readShader);
+}
+
 void checkMemoryUsage(Driver* driver)
 {
     messages = 0;
@@ -3630,6 +4061,9 @@ int main(int argc, char** argv)
         checkBindless(driver, window, quad, quadIndices);
         if (driver->caps().compute) checkBufferAddresses(driver, window);
         if (driver->caps().compute) checkAddressUpdates(driver, window);
+        if (driver->caps().compute) checkAddressStages(driver, window);
+        if (driver->caps().compute) checkAddressForms(driver, window);
+        if (driver->caps().compute) checkAddressThreads(driver, window);
         checkCommandLists(driver, window, quad, quadIndices);
         checkWorkerIndirect(driver, window, quad, quadIndices);
         checkListLimit(driver, window);

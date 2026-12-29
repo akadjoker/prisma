@@ -38,6 +38,8 @@ Next
   ``mapBuffer`` of a ``Dynamic`` or ``Stream`` buffer lost it.
 * Vulkan no longer updates in place a buffer whose address was taken: commands recorded or in
   flight that read it saw the new bytes. Its address now changes, as documented.
+* Vulkan threads that record command lists may call ``bufferAddress``: what it reads is no
+  longer written by the other threads without synchronization.
 * The null driver takes shaders that only have SPIR-V.
 * Newest containers, math and zen_plataform.
 * Vulkan images and buffers over 16 MiB get their own memory. Before, 2048x2048 images with

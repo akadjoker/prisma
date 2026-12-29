@@ -1181,6 +1181,25 @@ inline void markUsed(std::uint64_t& frame, std::uint64_t value)
 #endif
 }
 
+// VulkanBuffer::gpuWritten is set by lists on several threads while bufferAddress reads it.
+inline void markWritten(bool& written)
+{
+#if defined(_MSC_VER)
+    written = true;
+#else
+    __atomic_store_n(&written, true, __ATOMIC_RELAXED);
+#endif
+}
+
+inline bool isWritten(const bool& written)
+{
+#if defined(_MSC_VER)
+    return written;
+#else
+    return __atomic_load_n(&written, __ATOMIC_RELAXED);
+#endif
+}
+
 // Locks only while other threads may record: the frame has command lists.
 class SharedLock
 {
@@ -2576,7 +2595,7 @@ public:
         BufferVersion& to = destination->versions[destination->current];
         markUsed(from.lastUsedFrame, frameNumber_);
         markUsed(to.lastUsedFrame, frameNumber_);
-        destination->gpuWritten = true;
+        markWritten(destination->gpuWritten);
 
         VkCommandBuffer commands = transferCommands();
         VkBufferCopy region = {};
@@ -2601,7 +2620,7 @@ public:
         }
         BufferVersion& version = buffer->versions[buffer->current];
         markUsed(version.lastUsedFrame, frameNumber_);
-        buffer->gpuWritten = true;
+        markWritten(buffer->gpuWritten);
 
         VkCommandBuffer commands = transferCommands();
         writeBarrier(commands, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT);
@@ -5519,7 +5538,8 @@ private:
         }
         Recording* list = takeList(queue);
         if (!list) return CommandListHandle();
-        listsOpen_ = true;
+        // Set once a frame, before any worker has a list: they read it without a lock.
+        if (!listsOpen_) listsOpen_ = true;
         closeMainSegment();
         Segment* segment = pushSegment();
         segment->list = list;
@@ -6699,7 +6719,7 @@ private:
             VulkanBuffer* buffer = buffers_.get(handleCast<BufferSlot>(addressed_[i]));
             if (!buffer) continue;
             buffer->listed = false;
-            if (buffer->addressed) buffer->gpuWritten = true;
+            if (buffer->addressed) markWritten(buffer->gpuWritten);
         }
         addressed_.clear();
         addressedCount_.store(0, ct::MemoryOrder::Relaxed);
@@ -6727,7 +6747,8 @@ private:
             const std::uint32_t slot = pipeline.storageSlots[i];
             VulkanBuffer* buffer =
                     buffers_.get(handleCast<BufferSlot>(rec.storageBindings_[slot].handle));
-            if (buffer && !(pipeline.storageReadOnly & (1u << slot))) buffer->gpuWritten = true;
+            if (buffer && !(pipeline.storageReadOnly & (1u << slot)))
+                markWritten(buffer->gpuWritten);
         }
     }
 
@@ -7863,7 +7884,7 @@ private:
         if (!buffer) return 0;
         const std::uint64_t address = buffer->versions[buffer->current].address;
         // A gpuWritten buffer never moves, so there is nothing to remember.
-        if (address && !buffer->gpuWritten)
+        if (address && !isWritten(buffer->gpuWritten))
         {
             SharedLock guard(addressMutex_, listsOpen_);
             buffer->addressed = true;

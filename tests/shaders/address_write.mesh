@@ -1,0 +1,31 @@
+#version 450
+#extension GL_EXT_mesh_shader : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 1) in;
+layout(triangles, max_vertices = 3, max_primitives = 1) out;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Values
+{
+    uint values[];
+};
+
+layout(push_constant) uniform AddressPush
+{
+    uint uTargetLow;
+    uint uTargetHigh;
+    uint uAdd;
+} addressPush;
+
+void writeAll()
+{
+    Values target = Values(uvec2(addressPush.uTargetLow, addressPush.uTargetHigh));
+    for (uint i = 0u; i < 64u; ++i) target.values[i] = i + addressPush.uAdd;
+}
+
+void main()
+{
+    writeAll();
+    SetMeshOutputsEXT(0, 0);
+}

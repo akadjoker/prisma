@@ -1,0 +1,29 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Values
+{
+    uint values[];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Table
+{
+    Values target;
+};
+
+layout(push_constant) uniform AddressPush
+{
+    uint uTableLow;
+    uint uTableHigh;
+    uint uAdd;
+} addressPush;
+
+void main()
+{
+    Table table = Table(uvec2(addressPush.uTableLow, addressPush.uTableHigh));
+    const uint i = gl_GlobalInvocationID.x;
+    table.target.values[i] = i + addressPush.uAdd;
+}
