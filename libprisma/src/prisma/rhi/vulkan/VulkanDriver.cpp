@@ -261,9 +261,17 @@ struct VulkanReadback
     std::uint32_t width = 0;
     std::uint32_t height = 0;
     std::uint32_t bytes = 0;
+    // Of the buffer.
+    std::uint32_t size = 0;
     bool flip = false;
     bool swapRedBlue = false;
+    // Its result was read: the GPU is done with the buffer.
+    bool done = false;
 };
+
+// The buffers of destroyed readbacks, kept for the next ones of the same size.
+constexpr std::size_t kSpareReadbacks = 8;
+constexpr std::uint64_t kSpareReadbackBytes = 64 * 1024 * 1024;
 
 struct VulkanWindow
 {
@@ -1248,6 +1256,11 @@ public:
             for (auto entry = setLayouts_.begin(); entry != setLayouts_.end(); ++entry)
                 vkDestroyDescriptorSetLayout(device_, entry->value, nullptr);
             for (VulkanReadback& readback: readbacks_)
+            {
+                vkDestroyBuffer(device_, readback.buffer, nullptr);
+                memory_.free(readback.allocation);
+            }
+            for (VulkanReadback& readback: spareReadbacks_)
             {
                 vkDestroyBuffer(device_, readback.buffer, nullptr);
                 memory_.free(readback.allocation);
@@ -4469,20 +4482,14 @@ public:
         ReadSource read;
         if (!readSource(source, rect, read)) return ReadbackHandle();
 
-        VulkanBuffer staging;
-        staging.size = rect.width * rect.height * 4;
-        staging.vkUsage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        if (!createVersion(staging, nullptr))
+        VulkanReadback readback;
+        if (!readbackBuffer(rect.width * rect.height * 4, readback))
         {
             log("requestReadback: could not create the buffer");
             return ReadbackHandle();
         }
-        recordRead(transferCommands(), read, rect, staging.versions[0].buffer);
+        recordRead(transferCommands(), read, rect, readback.buffer);
 
-        VulkanReadback readback;
-        readback.buffer = staging.versions[0].buffer;
-        readback.allocation = staging.versions[0].allocation;
-        readback.mapped = staging.versions[0].mapped;
         readback.frame = frameNumber_;
         readback.width = rect.width;
         readback.height = rect.height;
@@ -4493,15 +4500,16 @@ public:
 
     bool readbackResult(ReadbackHandle handle, void* rgba) override
     {
-        const VulkanReadback* readback = readbacks_.get(handleCast<ReadbackSlotHandle>(handle));
+        VulkanReadback* readback = readbacks_.get(handleCast<ReadbackSlotHandle>(handle));
         if (!readback || !rgba) return false;
 
-        bool ready = readback->frame + kFramesInFlight <= waitedFrame_;
+        bool ready = readback->done || readback->frame + kFramesInFlight <= waitedFrame_;
         if (!ready && frameNumber_ > readback->frame &&
                 frameNumber_ < readback->frame + kFramesInFlight)
             ready = vkGetFenceStatus(device_,
                             frames_[readback->frame % kFramesInFlight].inFlight) == VK_SUCCESS;
         if (!ready) return false;
+        readback->done = true;
         if (readback->bytes) memcpy(rgba, readback->mapped, readback->bytes);
         else
             copyRows(static_cast<const unsigned char*>(readback->mapped), readback->width,
@@ -4521,10 +4529,8 @@ public:
             log("requestBufferReadback: invalid buffer or range, or called inside a render pass");
             return ReadbackHandle();
         }
-        VulkanBuffer staging;
-        staging.size = size;
-        staging.vkUsage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        if (!createVersion(staging, nullptr))
+        VulkanReadback readback;
+        if (!readbackBuffer(size, readback))
         {
             log("requestBufferReadback: could not create the buffer");
             return ReadbackHandle();
@@ -4534,12 +4540,8 @@ public:
         VkBufferCopy region = {};
         region.srcOffset = offset;
         region.size = size;
-        vkCmdCopyBuffer(transferCommands(), version.buffer, staging.versions[0].buffer, 1, &region);
+        vkCmdCopyBuffer(transferCommands(), version.buffer, readback.buffer, 1, &region);
 
-        VulkanReadback readback;
-        readback.buffer = staging.versions[0].buffer;
-        readback.allocation = staging.versions[0].allocation;
-        readback.mapped = staging.versions[0].mapped;
         readback.frame = frameNumber_;
         readback.bytes = size;
         return handleCast<ReadbackHandle>(readbacks_.insert(readback));
@@ -4582,12 +4584,48 @@ public:
         const ReadbackSlotHandle slot = handleCast<ReadbackSlotHandle>(handle);
         const VulkanReadback* readback = readbacks_.get(slot);
         if (!readback) return;
-        Garbage item;
-        item.frame = frameNumber_;
-        item.buffer = readback->buffer;
-        item.allocation = readback->allocation;
-        retire(item);
+        spareReadbacks_.push_back(*readback);
         readbacks_.erase(slot);
+        std::uint64_t bytes = 0;
+        for (const VulkanReadback& spare: spareReadbacks_) bytes += spare.size;
+        while (spareReadbacks_.size() > kSpareReadbacks || bytes > kSpareReadbackBytes)
+        {
+            const VulkanReadback& oldest = spareReadbacks_[0];
+            bytes -= oldest.size;
+            Garbage item;
+            item.frame = frameNumber_;
+            item.buffer = oldest.buffer;
+            item.allocation = oldest.allocation;
+            retire(item);
+            spareReadbacks_.erase(spareReadbacks_.begin());
+        }
+    }
+
+    // A spare buffer of this size that the GPU no longer writes, or a new one.
+    bool readbackBuffer(std::uint32_t size, VulkanReadback& readback)
+    {
+        for (std::size_t i = 0; i < spareReadbacks_.size(); ++i)
+        {
+            const VulkanReadback& spare = spareReadbacks_[i];
+            if (spare.size != size ||
+                    !(spare.done || spare.frame + kFramesInFlight <= waitedFrame_))
+                continue;
+            readback.buffer = spare.buffer;
+            readback.allocation = spare.allocation;
+            readback.mapped = spare.mapped;
+            readback.size = size;
+            spareReadbacks_.erase(spareReadbacks_.begin() + i);
+            return true;
+        }
+        VulkanBuffer staging;
+        staging.size = size;
+        staging.vkUsage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        if (!createVersion(staging, nullptr)) return false;
+        readback.buffer = staging.versions[0].buffer;
+        readback.allocation = staging.versions[0].allocation;
+        readback.mapped = staging.versions[0].mapped;
+        readback.size = size;
+        return true;
     }
 
     bool readSource(const RenderTarget& source, const Rect& rect, ReadSource& read)
@@ -8429,6 +8467,7 @@ private:
     ct::SlotMap32<VulkanQuery> queries_;
     using ReadbackSlotHandle = ct::Handle32<VulkanReadback>;
     ct::SlotMap32<VulkanReadback> readbacks_;
+    ct::Vector<VulkanReadback> spareReadbacks_;
     std::uint64_t waitedFrame_ = 0;
     VkQueryPool occlusionPool_ = VK_NULL_HANDLE;
     VkQueryPool timePool_ = VK_NULL_HANDLE;

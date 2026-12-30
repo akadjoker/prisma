@@ -2710,6 +2710,62 @@ void checkWritesAfterCopies(Driver* driver)
     messages = 0;
 }
 
+// Readbacks destroyed early or late hand their buffers on to later ones: each still holds what
+// the source held when it was asked for.
+void checkReadbackReuse(Driver* driver)
+{
+    messages = 0;
+    const std::uint32_t kCount = 64;
+    BufferDesc desc;
+    desc.usage = BufferUsage::Vertex;
+    desc.size = kCount * 4;
+    const BufferHandle source = driver->createBuffer(desc);
+    ReadbackHandle pending[3] = {};
+    std::uint32_t asked[3] = {};
+    std::uint32_t read = 0;
+    for (std::uint32_t frame = 0; frame < 40; ++frame)
+    {
+        std::uint32_t values[kCount];
+        for (std::uint32_t i = 0; i < kCount; ++i) values[i] = frame * 1000 + i;
+        driver->beginFrame();
+        driver->updateBuffer(source, 0, values, desc.size);
+        for (std::uint32_t p = 0; p < 3; ++p)
+        {
+            std::uint32_t late[kCount] = {};
+            if (pending[p].valid() && driver->readbackResult(pending[p], late))
+            {
+                bool right = true;
+                for (std::uint32_t i = 0; i < kCount; ++i)
+                    right = right && late[i] == asked[p] * 1000 + i;
+                CHECK(right);
+                ++read;
+                driver->destroy(pending[p]);
+                pending[p] = ReadbackHandle();
+            }
+        }
+        // One dropped before the GPU is done with it, so its buffer must wait.
+        driver->destroy(driver->requestBufferReadback(source, 0, desc.size));
+        for (std::uint32_t p = 0; p < 3; ++p)
+        {
+            if (pending[p].valid()) continue;
+            pending[p] = driver->requestBufferReadback(source, 0, desc.size);
+            CHECK(pending[p].valid());
+            asked[p] = frame;
+            break;
+        }
+        driver->endFrame();
+        driver->present();
+        breathe();
+    }
+    CHECK(read > 8);
+    for (const ReadbackHandle readback: pending)
+        if (readback.valid()) driver->destroy(readback);
+    driver->destroy(source);
+    CHECK(messages == 0);
+    if (messages) printf("unexpected: %s\n", lastMessage);
+    messages = 0;
+}
+
 void checkAliasing(Driver* driver, PlatformWindow* window)
 {
     messages = 0;
@@ -4072,6 +4128,7 @@ int main(int argc, char** argv)
         checkAliasing(driver, window);
         checkSmallWrites(driver);
         checkWritesAfterCopies(driver);
+        checkReadbackReuse(driver);
         checkDepthTextures(driver, window);
         checkPipelineExtras(driver, window);
         checkMeshShaders(driver, window, quad);

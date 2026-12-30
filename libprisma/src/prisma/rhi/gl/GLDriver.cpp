@@ -389,6 +389,10 @@ struct GLReadback
     bool flip = false;
 };
 
+// The buffers of destroyed readbacks, kept for the next ones of the same size.
+constexpr std::size_t kSpareReadbacks = 8;
+constexpr std::uint64_t kSpareReadbackBytes = 64 * 1024 * 1024;
+
 GLenum occlusionTarget(QueryType type)
 {
 #ifndef PRISMA_GLES
@@ -1131,6 +1135,11 @@ public:
         if (clearFramebuffer_) glDeleteFramebuffers(1, &clearFramebuffer_);
         for (GLQuery& query: queries_) glDeleteQueries(kQuerySlots * 2, &query.ids[0][0]);
         for (GLReadback& readback: readbacks_)
+        {
+            if (readback.sync) glDeleteSync(readback.sync);
+            glDeleteBuffers(1, &readback.buffer);
+        }
+        for (GLReadback& readback: spareReadbacks_)
         {
             if (readback.sync) glDeleteSync(readback.sync);
             glDeleteBuffers(1, &readback.buffer);
@@ -3514,12 +3523,7 @@ public:
         readback.height = rect.height;
         readback.bytes = static_cast<std::uint32_t>(bytes);
         readback.flip = !source.texture.valid();
-        glGenBuffers(1, &readback.buffer);
-        glBindBuffer(GL_PIXEL_PACK_BUFFER, readback.buffer);
-        glBufferData(GL_PIXEL_PACK_BUFFER,
-                static_cast<GLsizeiptr>(rect.width) * static_cast<GLsizeiptr>(rect.height) * 4,
-                nullptr, GL_STREAM_READ);
-        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        readbackBuffer(readback.bytes, readback);
         if (!readRows(source, rect, nullptr, readback.buffer))
         {
             glDeleteBuffers(1, &readback.buffer);
@@ -3544,9 +3548,8 @@ public:
         settleWrites(GL_ALL_BARRIER_BITS);
         GLReadback readback;
         readback.bytes = size;
-        glGenBuffers(1, &readback.buffer);
+        readbackBuffer(size, readback);
         glBindBuffer(GL_COPY_WRITE_BUFFER, readback.buffer);
-        glBufferData(GL_COPY_WRITE_BUFFER, size, nullptr, GL_STREAM_READ);
         copyFrom(*source, offset, size);
         readback.sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
         glFlush();
@@ -3620,9 +3623,40 @@ public:
         const ReadbackSlot slot = handleCast<ReadbackSlot>(handle);
         const GLReadback* readback = readbacks_.get(slot);
         if (!readback) return;
-        if (readback->sync) glDeleteSync(readback->sync);
-        glDeleteBuffers(1, &readback->buffer);
+        spareReadbacks_.push_back(*readback);
         readbacks_.erase(slot);
+        std::uint64_t bytes = 0;
+        for (const GLReadback& spare: spareReadbacks_) bytes += spare.bytes;
+        while (spareReadbacks_.size() > kSpareReadbacks || bytes > kSpareReadbackBytes)
+        {
+            const GLReadback& oldest = spareReadbacks_[0];
+            bytes -= oldest.bytes;
+            if (oldest.sync) glDeleteSync(oldest.sync);
+            glDeleteBuffers(1, &oldest.buffer);
+            spareReadbacks_.erase(spareReadbacks_.begin());
+        }
+    }
+
+    // A spare buffer of this size that the GPU no longer writes, or a new one.
+    void readbackBuffer(std::uint32_t bytes, GLReadback& readback)
+    {
+        for (std::size_t i = 0; i < spareReadbacks_.size(); ++i)
+        {
+            const GLReadback& spare = spareReadbacks_[i];
+            if (spare.bytes != bytes) continue;
+            if (spare.sync)
+            {
+                const GLenum status = glClientWaitSync(spare.sync, 0, 0);
+                if (status != GL_ALREADY_SIGNALED && status != GL_CONDITION_SATISFIED) continue;
+                glDeleteSync(spare.sync);
+            }
+            readback.buffer = spare.buffer;
+            spareReadbacks_.erase(spareReadbacks_.begin() + i);
+            return;
+        }
+        glGenBuffers(1, &readback.buffer);
+        glBindBuffer(GL_COPY_WRITE_BUFFER, readback.buffer);
+        glBufferData(GL_COPY_WRITE_BUFFER, bytes, nullptr, GL_STREAM_READ);
     }
 
     static void flipRows(unsigned char* pixels, std::uint32_t width, std::uint32_t height)
@@ -4898,6 +4932,7 @@ private:
     ct::SlotMap32<GLSampler> samplers_;
     ct::SlotMap32<GLQuery> queries_;
     ct::SlotMap32<GLReadback> readbacks_;
+    ct::Vector<GLReadback> spareReadbacks_;
     ct::SlotMap32<GLSwapchain> swapchains_;
     SwapchainHandle currentSurface_;
     GLint patchVertices_ = 0;

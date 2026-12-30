@@ -4,6 +4,8 @@ Changelog
 Next
 ----
 
+* ``requestReadback`` and ``requestBufferReadback`` reuse the buffers of destroyed
+  readbacks of the same size (at most 8, 64 MiB) instead of creating one at each call.
 * The Vulkan loader is opened at run time and no longer linked. On a machine without
   Vulkan a program starts and can use another backend; ``createDriver`` with
   ``DriverType::Vulkan`` returns null with ``DriverError::LoaderFailed``.
