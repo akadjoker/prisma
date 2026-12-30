@@ -9,8 +9,8 @@ prisma does not.
 ## Where the work is
 
 In the prisma project's own checkout, `/media/projectos/projects/cpp/prisma`, branch `d3d12` (from `limpar-remendos`
-6676264): it has the build folder with `tests/test_driver` (zengine builds prisma with its tests off, and new build
-folders are not allowed). When a stage is done the branch is pushed and zengine's `external/prisma` moves to it (stage 6),
+6676264): it has the build folder with `tests/test_driver` (Zarco builds prisma with its tests off, and new build
+folders are not allowed). When a stage is done the branch is pushed and Zarco's `external/prisma` moves to it (stage 6),
 so there are no copies of files, only two clones of one git history.
 
 ## Testing on Linux without Wine
@@ -50,7 +50,7 @@ so there are no copies of files, only two clones of one git history.
   paths in the repo: they come from the cache variables.
 - **Shaders at runtime** (Wicked `wiShaderCompiler.cpp` does runtime dxc too): `createShader` takes the SPIR-V every pack
   already has, SPIRV-Cross (the library, `external/SPIRV-Cross`, `spirv_hlsl.hpp`) writes HLSL, dxcompiler makes DXIL
-  (shader model 6.0 base; 6.5 for ray queries, mesh and task; 6.6 for bindless). Every zengine `.zps` works unchanged.
+  (shader model 6.0 base; 6.5 for ray queries, mesh and task; 6.6 for bindless). Every Zarco `.zps` works unchanged.
   SPIRV-Cross options: `force_storage_buffer_as_uav` (every storage buffer is a UAV), vertex inputs as `TEXCOORD<location>`
   (its default), push constants as root constants in their own register space.
 - **One root signature for every pipeline**, as Wicked does (`globals.hlsli`, the default root signature), with the
