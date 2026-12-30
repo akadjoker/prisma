@@ -4009,7 +4009,7 @@ public:
         VulkanBuffer staging;
         staging.size = rect.width * rect.height * 4;
         staging.vkUsage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        if (!createVersion(staging, nullptr)) return false;
+        if (!createVersion(staging, nullptr, true, true)) return false;
 
         bool done = beginImmediate();
         if (done)
@@ -4017,6 +4017,7 @@ public:
             recordRead(immediateCommands_, read, rect, staging.versions[0].buffer);
             done = endImmediate();
         }
+        if (done) memory_.invalidate(staging.versions[0].allocation);
         if (done)
             copyRows(static_cast<const unsigned char*>(staging.versions[0].mapped), rect.width,
                     rect.height, false, read.swapRedBlue, rgba);
@@ -4035,7 +4036,7 @@ public:
         VulkanBuffer staging;
         staging.size = rect.width * rect.height * 4;
         staging.vkUsage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        if (!createVersion(staging, nullptr))
+        if (!createVersion(staging, nullptr, true, true))
         {
             log("requestReadback: could not create the buffer");
             return ReadbackHandle();
@@ -4065,6 +4066,7 @@ public:
             ready = vkGetFenceStatus(device_,
                             frames_[readback->frame % kFramesInFlight].inFlight) == VK_SUCCESS;
         if (!ready) return false;
+        memory_.invalidate(readback->allocation);
         if (readback->bytes) memcpy(rgba, readback->mapped, readback->bytes);
         else
             copyRows(static_cast<const unsigned char*>(readback->mapped), readback->width,
@@ -4087,7 +4089,7 @@ public:
         VulkanBuffer staging;
         staging.size = size;
         staging.vkUsage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        if (!createVersion(staging, nullptr))
+        if (!createVersion(staging, nullptr, true, true))
         {
             log("requestBufferReadback: could not create the buffer");
             return ReadbackHandle();
@@ -4097,7 +4099,9 @@ public:
         VkBufferCopy region = {};
         region.srcOffset = offset;
         region.size = size;
-        vkCmdCopyBuffer(transferCommands(), version.buffer, staging.versions[0].buffer, 1, &region);
+        VkCommandBuffer commands = transferCommands();
+        vkCmdCopyBuffer(commands, version.buffer, staging.versions[0].buffer, 1, &region);
+        hostReadBarrier(commands);
 
         VulkanReadback readback;
         readback.buffer = staging.versions[0].buffer;
@@ -4123,7 +4127,7 @@ public:
         VulkanBuffer staging;
         staging.size = size;
         staging.vkUsage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        if (!createVersion(staging, nullptr)) return false;
+        if (!createVersion(staging, nullptr, true, true)) return false;
         bool done = beginImmediate();
         if (done)
         {
@@ -4132,8 +4136,10 @@ public:
             region.size = size;
             vkCmdCopyBuffer(immediateCommands_, source->versions[source->current].buffer,
                     staging.versions[0].buffer, 1, &region);
+            hostReadBarrier(immediateCommands_);
             done = endImmediate();
         }
+        if (done) memory_.invalidate(staging.versions[0].allocation);
         if (done) memcpy(data, staging.versions[0].mapped, size);
         vkDestroyBuffer(device_, staging.versions[0].buffer, nullptr);
         memory_.free(staging.versions[0].allocation);
@@ -4235,6 +4241,7 @@ public:
         copy.imageExtent.depth = 1;
         vkCmdCopyImageToBuffer(commands, read.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer,
                 1, &copy);
+        hostReadBarrier(commands);
         imageBarrier(commands, read.image, VK_IMAGE_ASPECT_COLOR_BIT, read.mip, 1, read.layer,
                 read.layers, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, read.layout);
     }
@@ -4248,11 +4255,16 @@ public:
         {
             const unsigned char* from = pixels + (flip ? height - 1 - row : row) * rowBytes;
             unsigned char* to = out + row * rowBytes;
+            if (!swapRedBlue)
+            {
+                memcpy(to, from, rowBytes);
+                continue;
+            }
             for (std::uint32_t x = 0; x < width; ++x)
             {
-                to[x * 4 + 0] = from[x * 4 + (swapRedBlue ? 2 : 0)];
+                to[x * 4 + 0] = from[x * 4 + 2];
                 to[x * 4 + 1] = from[x * 4 + 1];
-                to[x * 4 + 2] = from[x * 4 + (swapRedBlue ? 0 : 2)];
+                to[x * 4 + 2] = from[x * 4 + 0];
                 to[x * 4 + 3] = from[x * 4 + 3];
             }
         }
@@ -4628,7 +4640,10 @@ private:
         setObjectName_(device_, &info);
     }
 
-    bool createVersion(VulkanBuffer& buffer, const char* name, bool visible = true)
+    // readback: the CPU reads the buffer (cached memory); every other visible buffer is one the CPU
+    // only writes.
+    bool createVersion(VulkanBuffer& buffer, const char* name, bool visible = true,
+            bool readback = false)
     {
         if (buffer.versionCount >= VulkanBuffer::kMaxVersions) return false;
         BufferVersion version;
@@ -4649,8 +4664,12 @@ private:
         const VkMemoryPropertyFlags wanted =
                 visible ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
                         : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-        if (!memory_.allocate(requirements, wanted, VulkanMemoryKind::Buffer,
-                    &version.allocation) ||
+        const bool allocated =
+                readback ? memory_.allocateReadback(requirements, VulkanMemoryKind::Buffer,
+                                   &version.allocation)
+                         : memory_.allocate(requirements, wanted, VulkanMemoryKind::Buffer,
+                                   &version.allocation);
+        if (!allocated ||
                 vkBindBufferMemory(device_, version.buffer, version.allocation.memory,
                         version.allocation.offset) != VK_SUCCESS)
         {
@@ -4827,6 +4846,22 @@ private:
         barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
         barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
         barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        VkDependencyInfo info = {};
+        info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        info.memoryBarrierCount = 1;
+        info.pMemoryBarriers = &barrier;
+        cmdBarrier(commands, &info);
+    }
+
+    // What a copy wrote, made readable by the host: a fence alone does not do it.
+    void hostReadBarrier(VkCommandBuffer commands)
+    {
+        VkMemoryBarrier2 barrier = {};
+        barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+        barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+        barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        barrier.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+        barrier.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
         VkDependencyInfo info = {};
         info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
         info.memoryBarrierCount = 1;

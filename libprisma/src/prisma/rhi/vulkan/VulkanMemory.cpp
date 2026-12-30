@@ -16,6 +16,9 @@ void VulkanMemory::init(VkPhysicalDevice physicalDevice, VkDevice device, bool d
     device_ = device;
     deviceAddress_ = deviceAddress;
     vkGetPhysicalDeviceMemoryProperties(physicalDevice, &properties_);
+    VkPhysicalDeviceProperties device_properties;
+    vkGetPhysicalDeviceProperties(physicalDevice, &device_properties);
+    atom_ = device_properties.limits.nonCoherentAtomSize;
 }
 
 void VulkanMemory::shutdown()
@@ -106,10 +109,10 @@ bool VulkanMemory::takeFromBlocks(std::uint32_t type, VulkanMemoryKind kind,
 }
 
 bool VulkanMemory::allocate(const VkMemoryRequirements& requirements, VkMemoryPropertyFlags wanted,
-        VulkanMemoryKind kind, VulkanAllocation* allocation)
+        VulkanMemoryKind kind, VulkanAllocation* allocation, VkMemoryPropertyFlags preferred)
 {
     std::uint32_t typeBits = requirements.memoryTypeBits;
-    VkMemoryPropertyFlags flags = wanted;
+    VkMemoryPropertyFlags flags = wanted | preferred;
     for (;;)
     {
         const std::uint32_t type = findType(typeBits, flags);
@@ -119,10 +122,45 @@ bool VulkanMemory::allocate(const VkMemoryRequirements& requirements, VkMemoryPr
             typeBits &= ~(1u << type);
             continue;
         }
+        if (preferred)
+        {
+            preferred = 0;
+            flags = wanted;
+            typeBits = requirements.memoryTypeBits;
+            continue;
+        }
         if (!(flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) return false;
         flags &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         typeBits = requirements.memoryTypeBits;
     }
+}
+
+bool VulkanMemory::allocateReadback(const VkMemoryRequirements& requirements,
+        VulkanMemoryKind kind, VulkanAllocation* allocation)
+{
+    // whole atoms, so that the range of an invalidation is valid as it is
+    VkMemoryRequirements whole = requirements;
+    if (whole.alignment < atom_) whole.alignment = atom_;
+    whole.size = (whole.size + atom_ - 1) / atom_ * atom_;
+    if (allocate(whole, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                kind, allocation, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+        return true;
+    return allocate(whole,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, kind,
+            allocation);
+}
+
+void VulkanMemory::invalidate(const VulkanAllocation& allocation) const
+{
+    if (properties_.memoryTypes[allocation.type].propertyFlags &
+            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+        return;
+    VkMappedMemoryRange range = {};
+    range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+    range.memory = allocation.memory;
+    range.offset = allocation.offset;
+    range.size = allocation.size;
+    vkInvalidateMappedMemoryRanges(device_, 1, &range);
 }
 
 bool VulkanMemory::allocateOfType(std::uint32_t type, const VkMemoryRequirements& requirements,
