@@ -459,6 +459,12 @@ void checkBlobCache(DriverDesc desc, PlatformWindow* window)
 
 // Fills layers or slices 1 and 2 of each texture from data with a padded row and a padded
 // image, in one call, and reads every texel back.
+const char* const* noExtensions(void*, std::uint32_t* count)
+{
+    *count = 0;
+    return nullptr;
+}
+
 // Vulkan without a surface draws the window into images of its own, which take the colour
 // space asked for; a real surface may not offer it (Mesa's headless surface offers sRGB only).
 void checkWindowColorSpace(DriverDesc desc, PlatformWindow* window)
@@ -468,6 +474,7 @@ void checkWindowColorSpace(DriverDesc desc, PlatformWindow* window)
     {
         offscreen = *desc.vulkan;
         offscreen.createSurface = nullptr;
+        offscreen.instanceExtensions = noExtensions;
         desc.vulkan = &offscreen;
     }
     const ColorSpace spaces[2] = { ColorSpace::HDR10, ColorSpace::HDRLinear };

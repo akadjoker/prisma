@@ -51,6 +51,9 @@ Next
   shader only reads ``readonly``. New ``Caps::storageWritesInVertexStages``.
 * OpenGL takes ``flat`` varyings from the first vertex of the primitive, as Vulkan and
   Direct3D 12 do. It took the last one. OpenGL ES and WebGL still do.
+* Vulkan no longer enables ``VK_EXT_swapchain_colorspace`` when the platform asks for no
+  ``VK_KHR_surface``, which it depends on: the validation layer reported it at each off-screen
+  start.
 
 v0.1.0
 ------

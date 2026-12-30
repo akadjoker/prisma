@@ -7208,8 +7208,12 @@ private:
         const char* const* platformExtensions =
                 platform_.instanceExtensions(platform_.user, &platformCount);
         ct::Vector<const char*> extensions;
+        bool surface = false;
         for (std::uint32_t i = 0; i < platformCount; ++i)
+        {
             extensions.push_back(platformExtensions[i]);
+            if (strcmp(platformExtensions[i], VK_KHR_SURFACE_EXTENSION_NAME) == 0) surface = true;
+        }
 
         bool validation = false;
         bool utils = hasInstanceExtension(nullptr, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
@@ -7227,7 +7231,7 @@ private:
         }
         if (utils) extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
         debugUtils_ = utils;
-        if (hasInstanceExtension(nullptr, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME))
+        if (surface && hasInstanceExtension(nullptr, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME))
             extensions.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
 
         VkApplicationInfo application = {};
