@@ -11,7 +11,7 @@ Direct3D 12      Windows; Linux through vkd3d-proton        DXIL via ``dxcompile
 Null             Any                                        No GPU
 ===============  =========================================  =========================
 
-Android, web and native Windows execution still need verification.
+Native Windows execution still needs verification.
 
 A ``flat`` varying has the value of the first vertex of its primitive. OpenGL ES
 and WebGL have no call to choose it and take the last one: give every vertex of a
