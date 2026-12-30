@@ -13,7 +13,8 @@ Principles
   platform functions in a small struct.
 * No exceptions, no RTTI and no standard containers.
 * The same conventions on every backend: clip depth from 0 to 1, viewport,
-  scissor and pixel readback with a top-left origin.
+  scissor and pixel readback with a top-left origin, ``flat`` varyings from the
+  first vertex (not on OpenGL ES, see :doc:`backends`).
 * Optional features are reported through ``prisma::Caps``. Check them before use.
 
 Public headers

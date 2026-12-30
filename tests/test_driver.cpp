@@ -16,6 +16,8 @@
 #include "cube_array.frag.h"
 #include "fill.comp.h"
 #include "flat.frag.h"
+#include "provoking.frag.h"
+#include "provoking.vert.h"
 #include "flat.vert.h"
 #include "frag_coord.frag.h"
 #include "frag_coord_y.frag.h"
@@ -526,6 +528,67 @@ void checkWindowColorSpace(DriverDesc desc, PlatformWindow* window)
         destroyDriver(driver);
     }
     messages = 0;
+}
+
+// A flat varying has the value of the first vertex of its primitive.
+void checkProvokingVertex(Driver* driver, PlatformWindow* window)
+{
+    if (skipIf(driver->caps().gles, "provoking vertex", "OpenGL ES takes the last vertex")) return;
+    messages = 0;
+    const ShaderHandle vertex = makeShader(driver, provoking_vert);
+    const ShaderHandle fragment = makeShader(driver, provoking_frag);
+    PipelineDesc desc;
+    desc.vertexShader = vertex;
+    desc.fragmentShader = fragment;
+    desc.vertexBuffers[0].stride = sizeof(float) * 2;
+    desc.vertexBufferCount = 1;
+    desc.attributeCount = 1;
+    desc.attributes[0].format = VertexFormat::Float2;
+    const PipelineHandle list = driver->createPipeline(desc);
+    desc.topology = Topology::TriangleStrip;
+    const PipelineHandle strip = driver->createPipeline(desc);
+    CHECK(list.valid() && strip.valid());
+
+    // A triangle at each side, and a strip over the whole window.
+    const float sides[] = { -1.0f, -1.0f, -0.2f, 0.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f, 1.0f, 0.2f,
+        0.0f };
+    const float whole[] = { -1.0f, -1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f, 1.0f };
+    BufferDesc bufferDesc;
+    bufferDesc.size = sizeof(sides);
+    bufferDesc.data = sides;
+    const BufferHandle listVertices = driver->createBuffer(bufferDesc);
+    bufferDesc.size = sizeof(whole);
+    bufferDesc.data = whole;
+    const BufferHandle stripVertices = driver->createBuffer(bufferDesc);
+
+    pump(window);
+    driver->beginFrame();
+    driver->beginRenderPass(RenderPassDesc());
+    driver->bindPipeline(list);
+    driver->bindVertexBuffer(0, listVertices, 0);
+    driver->draw(6, 0);
+    driver->endRenderPass();
+    CHECK(pixelIs(40, 120, 255, 0, 0));
+    CHECK(pixelIs(280, 120, 255, 255, 255));
+    driver->beginRenderPass(RenderPassDesc());
+    driver->bindPipeline(strip);
+    driver->bindVertexBuffer(0, stripVertices, 0);
+    driver->draw(4, 0);
+    driver->endRenderPass();
+    CHECK(pixelIs(80, 60, 255, 0, 0));
+    CHECK(pixelIs(240, 180, 0, 255, 0));
+    driver->endFrame();
+    driver->present();
+    CHECK(messages == 0);
+    if (messages) printf("unexpected: %s\n", lastMessage);
+    messages = 0;
+
+    driver->destroy(listVertices);
+    driver->destroy(stripVertices);
+    driver->destroy(list);
+    driver->destroy(strip);
+    driver->destroy(vertex);
+    driver->destroy(fragment);
 }
 
 void checkPitchedUploads(Driver* driver)
@@ -4126,6 +4189,7 @@ int main(int argc, char** argv)
         checkListLimit(driver, window);
         checkMemoryUsage(driver);
         checkAliasing(driver, window);
+        checkProvokingVertex(driver, window);
         checkSmallWrites(driver);
         checkWritesAfterCopies(driver);
         checkReadbackReuse(driver);

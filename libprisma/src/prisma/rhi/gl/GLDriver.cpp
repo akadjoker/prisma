@@ -1102,6 +1102,7 @@ public:
         if (compilesInBackground()) glMaxShaderCompilerThreadsKHR(kCompilerThreads);
         glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
         glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+        glProvokingVertex(GL_FIRST_VERTEX_CONVENTION);
 #endif
     }
 

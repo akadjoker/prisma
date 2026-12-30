@@ -49,6 +49,8 @@ Next
 * Vulkan refuses a vertex, tessellation, geometry or fragment shader with writable storage on
   a device without the stores feature of that stage, which was invalid Vulkan. Declare what a
   shader only reads ``readonly``. New ``Caps::storageWritesInVertexStages``.
+* OpenGL takes ``flat`` varyings from the first vertex of the primitive, as Vulkan and
+  Direct3D 12 do. It took the last one. OpenGL ES and WebGL still do.
 
 v0.1.0
 ------

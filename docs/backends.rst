@@ -13,6 +13,10 @@ Null             Any                                        No GPU
 
 Android, web and native Windows execution still need verification.
 
+A ``flat`` varying has the value of the first vertex of its primitive. OpenGL ES
+and WebGL have no call to choose it and take the last one: give every vertex of a
+primitive the same value where a shader has to run there too.
+
 Capabilities
 ------------
 

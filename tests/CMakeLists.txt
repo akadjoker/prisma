@@ -31,6 +31,7 @@ if(PRISMA_OPENGL AND TARGET platform AND PRISMA_SHADER_TOOLS AND NOT WIN32)
   target_link_libraries(test_driver PRIVATE prisma platform)
   prisma_shaders(test_driver
     shaders/plain.vert shaders/red.frag shaders/flat.vert shaders/flat.frag
+    shaders/provoking.vert shaders/provoking.frag
     shaders/textured.vert shaders/textured.frag shaders/scaled.frag
     shaders/two_targets.frag shaders/instanced.vert shaders/instanced.frag shaders/index_probe.vert
     shaders/no_buffer.vert shaders/array.frag shaders/cube.frag shaders/volume.frag
