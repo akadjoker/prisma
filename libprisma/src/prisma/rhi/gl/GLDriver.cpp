@@ -44,6 +44,8 @@ struct GLBuffer
     GLuint versions[kVersions] = {};
     bool mapped = false;
     bool copyOnUnmap = false;
+    // Set by replaceBuffer: no updates of parts until the whole buffer is written again.
+    bool replaced = false;
     std::uint32_t mapOffset = 0;
     ct::Vector<unsigned char> mapCopy;
     // Small writes one after the other, not sent yet.
@@ -1289,6 +1291,15 @@ public:
             log("updateBuffer: invalid buffer handle or range, or the buffer is mapped");
             return;
         }
+        if (buffer->replaced)
+        {
+            if (offset != 0 || size != buffer->size)
+            {
+                log("updateBuffer: after replaceBuffer only the whole buffer can be updated");
+                return;
+            }
+            buffer->replaced = false;
+        }
         settleBarriers(GL_ALL_BARRIER_BITS);
         const std::uint32_t kSmallWrite = 4096;
         if (!buffer->stream && size <= kSmallWrite)
@@ -1312,6 +1323,30 @@ public:
         writeData(*buffer, offset, data, size);
     }
 
+    void replaceBuffer(BufferHandle handle, const void* data, std::uint32_t size) override
+    {
+        if (passActive_)
+        {
+            log("replaceBuffer: not allowed inside a render pass");
+            return;
+        }
+        GLBuffer* buffer = buffers_.get(handleCast<BufferSlot>(handle));
+        if (!buffer || buffer->mapped || !data || size > buffer->size)
+        {
+            log("replaceBuffer: invalid buffer handle or size, or the buffer is mapped");
+            return;
+        }
+        buffer->replaced = true;
+        // Small writes not sent yet are all replaced or undefined now.
+        buffer->writes.clear();
+        if (size == 0) return;
+        settleBarriers(GL_ALL_BARRIER_BITS);
+        if (buffer->stream && buffer->updatedFrame != frameNumber_)
+            rotateStreamBuffer(buffer, 0, size, true);
+        buffer->writtenEnd = size;
+        writeData(*buffer, 0, data, size);
+    }
+
     void* mapBuffer(BufferHandle handle, std::uint32_t offset, std::uint32_t size) override
     {
         settleWrites(GL_ALL_BARRIER_BITS);
@@ -1323,11 +1358,17 @@ public:
                 "render pass");
             return nullptr;
         }
+        if (buffer->replaced && (offset != 0 || size != buffer->size))
+        {
+            log("mapBuffer: after replaceBuffer only the whole buffer can be mapped");
+            return nullptr;
+        }
         if (buffer->copyOnUnmap)
         {
             buffer->mapCopy.resize(size);
             buffer->mapOffset = offset;
             buffer->mapped = true;
+            buffer->replaced = false;
             return buffer->mapCopy.data();
         }
         if (buffer->stream && buffer->updatedFrame != frameNumber_)
@@ -1342,6 +1383,7 @@ public:
             return nullptr;
         }
         buffer->mapped = true;
+        buffer->replaced = false;
         return pointer;
     }
 
@@ -4441,11 +4483,13 @@ private:
         return &framebuffers_[framebuffers_.size() - 1];
     }
 
-    void rotateStreamBuffer(GLBuffer* buffer, std::uint32_t offset, std::uint32_t size)
+    // discard: the rest of the contents is not kept.
+    void rotateStreamBuffer(GLBuffer* buffer, std::uint32_t offset, std::uint32_t size,
+            bool discard = false)
     {
         const std::uint32_t next = (buffer->current + 1) % GLBuffer::kVersions;
         const std::uint32_t end = offset + size;
-        const bool whole = offset == 0 && size == buffer->size;
+        const bool whole = discard || (offset == 0 && size == buffer->size);
         const bool created = buffer->versions[next] == 0;
         if (created)
         {
@@ -4464,7 +4508,7 @@ private:
             glBufferData(target, buffer->size, nullptr, GL_STREAM_DRAW);
         }
         if (created || whole) buffer->staged &= static_cast<std::uint8_t>(~(1u << next));
-        if (offset > 0 || end < buffer->writtenEnd)
+        if (!whole && (offset > 0 || end < buffer->writtenEnd))
             buffer->staged |= static_cast<std::uint8_t>(1u << next);
         glBindBuffer(GL_COPY_WRITE_BUFFER, buffer->versions[next]);
         if (!whole)

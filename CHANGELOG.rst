@@ -54,6 +54,14 @@ Next
 * Vulkan no longer enables ``VK_EXT_swapchain_colorspace`` when the platform asks for no
   ``VK_KHR_surface``, which it depends on: the validation layer reported it at each off-screen
   start.
+* New ``Driver::replaceBuffer`` replaces the whole contents of a buffer, for data written anew
+  each time. Vulkan writes it once, into memory the GPU is not reading, where ``updateBuffer``
+  writes a copy of its own first; OpenGL does not copy the rest of a ``Stream`` buffer to its
+  next version. Until the whole buffer is written again, updates and mappings of a part are
+  refused. Also in the zenc binding (``zp_buffer_replace_*``).
+* Vulkan keeps a copy of a ``Dynamic`` or ``Stream`` buffer only once there is something to
+  keep: a buffer created without data has none until the first ``updateBuffer`` or
+  ``mapBuffer``, and ``replaceBuffer`` frees it.
 
 v0.1.0
 ------

@@ -277,6 +277,30 @@ void t_zp_buffer_update_u8(Slot* a)
             n::arr<unsigned char>(a[2]), c3);
 }
 
+void t_zp_buffer_replace_f32(Slot* a)
+{
+    const int32_t c2 = clampCount(a[2].i32, n::arrLen<float>(a[1]));
+    zp_buffer_replace_f32(static_cast<unsigned int>(a[0].i32), n::arr<float>(a[1]), c2);
+}
+
+void t_zp_buffer_replace_i32(Slot* a)
+{
+    const int32_t c2 = clampCount(a[2].i32, n::arrLen<int>(a[1]));
+    zp_buffer_replace_i32(static_cast<unsigned int>(a[0].i32), n::arr<int>(a[1]), c2);
+}
+
+void t_zp_buffer_replace_u16(Slot* a)
+{
+    const int32_t c2 = clampCount(a[2].i32, n::arrLen<unsigned short>(a[1]));
+    zp_buffer_replace_u16(static_cast<unsigned int>(a[0].i32), n::arr<unsigned short>(a[1]), c2);
+}
+
+void t_zp_buffer_replace_u8(Slot* a)
+{
+    const int32_t c2 = clampCount(a[2].i32, n::arrLen<unsigned char>(a[1]));
+    zp_buffer_replace_u8(static_cast<unsigned int>(a[0].i32), n::arr<unsigned char>(a[1]), c2);
+}
+
 void t_zp_buffer_map(Slot* a)
 {
     n::setUnsigned(a[0], zp_buffer_map(static_cast<unsigned int>(a[0].i32), zc::cnum(a[1].i32),
@@ -1019,6 +1043,10 @@ extern const zvm::NativeEntry gZprismaNatives[] = {
     { "zp_buffer_update_i32", t_zp_buffer_update_i32 },
     { "zp_buffer_update_u16", t_zp_buffer_update_u16 },
     { "zp_buffer_update_u8", t_zp_buffer_update_u8 },
+    { "zp_buffer_replace_f32", t_zp_buffer_replace_f32 },
+    { "zp_buffer_replace_i32", t_zp_buffer_replace_i32 },
+    { "zp_buffer_replace_u16", t_zp_buffer_replace_u16 },
+    { "zp_buffer_replace_u8", t_zp_buffer_replace_u8 },
     { "zp_buffer_map", t_zp_buffer_map },
     { "zp_buffer_map_write_f32", t_zp_buffer_map_write_f32 },
     { "zp_buffer_map_write_i32", t_zp_buffer_map_write_i32 },

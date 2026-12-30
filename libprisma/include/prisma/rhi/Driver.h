@@ -43,6 +43,15 @@ public:
     virtual SamplerHandle createSampler(const SamplerDesc& desc) = 0;
     virtual void updateBuffer(BufferHandle handle, std::uint32_t offset, const void* data,
             std::uint32_t size) = 0;
+    // Replaces the contents from offset 0: the bytes past size are undefined afterwards. Until
+    // the next replaceBuffer, or an updateBuffer or mapBuffer of the whole buffer, an
+    // updateBuffer or mapBuffer of a part of it is an error that changes nothing. Draws recorded
+    // before keep their data. Not inside a render pass. Direct3D 12 and Null take it as an
+    // updateBuffer and do not check what follows.
+    virtual void replaceBuffer(BufferHandle handle, const void* data, std::uint32_t size)
+    {
+        updateBuffer(handle, 0, data, size);
+    }
     // updateBuffer in two steps, without a copy of the data: returns where to write the size
     // bytes at offset, whose previous contents are lost. Write all of them, then unmapBuffer in
     // the same frame before any other call that uses the buffer. Not inside a render pass;
@@ -69,8 +78,8 @@ public:
     }
     // The GPU address of the buffer's contents that the commands recorded next will see
     // (Caps::bufferAddress), 0 without the cap. Dynamic and Stream buffers move to another
-    // address when updated or mapped, so take it again after each update. A buffer the GPU may
-    // have written stays where it is: a draw or dispatch with a shader that writes through
+    // address when updated, replaced or mapped, so take it again after each of those. A buffer the
+    // GPU may have written stays where it is: a draw or dispatch with a shader that writes through
     // addresses counts as writing every buffer whose address was taken before it was recorded.
     // Inside a compute pass, a dispatch whose shader uses addresses waits for every earlier
     // dispatch of the pass. Threads recording command lists may call it.

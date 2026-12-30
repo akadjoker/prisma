@@ -418,6 +418,11 @@ extern "C"
             int count);
     ZPAPI void zp_buffer_update_u8(unsigned int buffer, int offset, const unsigned char* data,
             int count);
+    /* Driver::replaceBuffer: the data replaces the contents from offset 0 */
+    ZPAPI void zp_buffer_replace_f32(unsigned int buffer, const float* data, int count);
+    ZPAPI void zp_buffer_replace_i32(unsigned int buffer, const int* data, int count);
+    ZPAPI void zp_buffer_replace_u16(unsigned int buffer, const unsigned short* data, int count);
+    ZPAPI void zp_buffer_replace_u8(unsigned int buffer, const unsigned char* data, int count);
     /* Driver::mapBuffer: maps size bytes at offset, whose previous contents are lost (false on
        error); write all of them with the zp_buffer_map_write calls (offset in bytes from the start
        of the mapped range), then zp_buffer_unmap in the same frame. */

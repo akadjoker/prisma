@@ -266,6 +266,10 @@ static class ZP
     public static extern void zp_buffer_update_i32(int buffer, int offset, int[] data, int count);
     public static extern void zp_buffer_update_u16(int buffer, int offset, ushort[] data, int count);
     public static extern void zp_buffer_update_u8(int buffer, int offset, byte[] data, int count);
+    public static extern void zp_buffer_replace_f32(int buffer, float[] data, int count);
+    public static extern void zp_buffer_replace_i32(int buffer, int[] data, int count);
+    public static extern void zp_buffer_replace_u16(int buffer, ushort[] data, int count);
+    public static extern void zp_buffer_replace_u8(int buffer, byte[] data, int count);
     public static extern bool zp_buffer_map(int buffer, int offset, int size);
     public static extern void zp_buffer_map_write_f32(int offset, float[] data, int count);
     public static extern void zp_buffer_map_write_i32(int offset, int[] data, int count);

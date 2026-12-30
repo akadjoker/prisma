@@ -14,6 +14,18 @@ Buffers
 ``updateBuffer(handle, offset, data, size)``
    Copies new contents into a range.
 
+``replaceBuffer(handle, data, size)``
+   Replaces the contents from offset 0, for data that is written whole each time.
+   The bytes past ``size`` are undefined afterwards, and draws recorded before keep
+   their data. Vulkan writes straight into memory the GPU is not reading, with no
+   copy of its own in between; OpenGL does not copy the rest of a ``Stream`` buffer
+   to its next version. Not allowed inside a render pass.
+
+   After it, ``updateBuffer`` and ``mapBuffer`` of a part of the buffer are errors
+   that change nothing, until the next ``replaceBuffer`` or an ``updateBuffer`` or
+   ``mapBuffer`` of the whole buffer. Direct3D 12 and Null take ``replaceBuffer``
+   as an ``updateBuffer`` and do not check this.
+
 ``mapBuffer(handle, offset, size)`` / ``unmapBuffer``
    The same without an intermediate copy. The previous contents of the range are
    lost, so write all of it, then unmap in the same frame before any other use of
@@ -28,7 +40,8 @@ Buffers
 
 ``bufferAddress``
    GPU address of the contents (``Caps::bufferAddress``). ``Dynamic`` and
-   ``Stream`` buffers move when updated or mapped, so ask again after each update.
+   ``Stream`` buffers move when updated, replaced or mapped, so ask again after each
+   of those.
    A buffer stays where it is once the GPU may have written it. A draw or dispatch
    whose shader writes through addresses counts as writing every buffer whose
    address was taken before it was recorded.

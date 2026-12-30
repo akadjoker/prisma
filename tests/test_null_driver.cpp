@@ -73,6 +73,10 @@ int main()
         feedbackDesc.feedbackVaryings = nullptr;
         CHECK(!driver->createPipeline(feedbackDesc).valid());
 
+        driver->replaceBuffer(buffer, data, sizeof(data) / 2);
+        CHECK(driver->mapBuffer(buffer, 0, sizeof(data)) != nullptr);
+        driver->unmapBuffer(buffer);
+
         driver->beginFrame();
         driver->beginRenderPass(RenderPassDesc());
         driver->bindPipeline(pipeline);

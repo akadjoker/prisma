@@ -16,8 +16,6 @@
 #include "cube_array.frag.h"
 #include "fill.comp.h"
 #include "flat.frag.h"
-#include "provoking.frag.h"
-#include "provoking.vert.h"
 #include "flat.vert.h"
 #include "frag_coord.frag.h"
 #include "frag_coord_y.frag.h"
@@ -27,6 +25,8 @@
 #include "instanced.vert.h"
 #include "limits.frag.h"
 #include "lod.frag.h"
+#include "provoking.frag.h"
+#include "provoking.vert.h"
 #include <ct/thread.hpp>
 #include <ct/vector.hpp>
 
@@ -2780,6 +2780,250 @@ void checkWritesAfterCopies(Driver* driver)
     messages = 0;
 }
 
+// What replaceBuffer leaves in a buffer, and what it refuses afterwards.
+void checkReplaceContents(Driver* driver)
+{
+    messages = 0;
+    const std::uint32_t kCount = 64;
+    // Direct3D 12 takes replaceBuffer as an update and refuses nothing afterwards.
+    const bool refuses = driver->type() != DriverType::D3D12;
+    const BufferUsage kUsages[] = { BufferUsage::Vertex, BufferUsage::Index, BufferUsage::Uniform,
+        BufferUsage::Storage };
+    const BufferUpdate kUpdates[] = { BufferUpdate::Static, BufferUpdate::Dynamic,
+        BufferUpdate::Stream };
+    const std::uint32_t kSizes[] = { 64, 8, 40, 64, 4, 16, 64, 1, 33, 64 };
+    std::uint32_t values[kCount];
+    const auto fill = [&](std::uint32_t base) {
+        for (std::uint32_t i = 0; i < kCount; ++i) values[i] = base + i;
+    };
+    const auto refused = [&]() {
+        CHECK(messages == 1 && strstr(lastMessage, "replaceBuffer") != nullptr);
+        messages = 0;
+    };
+    for (BufferUsage usage: kUsages)
+    {
+        if (usage == BufferUsage::Storage && !driver->caps().compute) continue;
+        for (BufferUpdate update: kUpdates)
+        {
+            BufferDesc desc;
+            desc.usage = usage;
+            desc.size = kCount * 4;
+            desc.update = update;
+            // With and without initial data.
+            fill(100);
+            const BufferHandle empty = driver->createBuffer(desc);
+            desc.data = values;
+            const BufferHandle buffer = driver->createBuffer(desc);
+            desc.data = nullptr;
+            desc.update = BufferUpdate::Static;
+            const BufferHandle before = driver->createBuffer(desc);
+
+            // On Vulkan a part written to a buffer never written keeps zeros around it.
+            std::uint32_t expected[kCount] = {};
+            expected[9] = 7;
+            driver->beginFrame();
+            driver->updateBuffer(empty, 36, &expected[9], 4);
+            if (driver->type() == DriverType::Vulkan && update != BufferUpdate::Static)
+                CHECK(gpuHolds(driver, empty, usage, expected, kCount));
+
+            // Sizes that shrink and grow, twice in each frame with a use between.
+            std::uint32_t round = 0;
+            for (const std::uint32_t size: kSizes)
+            {
+                const BufferHandle target = round % 2 ? buffer : empty;
+                std::uint32_t first[kCount];
+                fill(1000 * ++round);
+                memcpy(first, values, sizeof(first));
+                driver->replaceBuffer(target, values, size * 4);
+                driver->copyBuffer(target, 0, before, 0, size * 4);
+                fill(1000 * round + 500);
+                driver->replaceBuffer(target, values, size * 4);
+                CHECK(gpuHolds(driver, target, usage, values, size));
+                std::uint32_t read[kCount] = {};
+                CHECK(driver->readBuffer(before, 0, size * 4, read));
+                CHECK(memcmp(read, first, size * 4) == 0);
+                driver->endFrame();
+                driver->present();
+                driver->beginFrame();
+            }
+
+            fill(20000);
+            driver->replaceBuffer(buffer, values, 128);
+            if (refuses)
+            {
+                messages = 0;
+                const std::uint32_t late = 5;
+                driver->updateBuffer(buffer, 0, &late, 4);
+                refused();
+                driver->updateBuffer(buffer, 4, values, desc.size - 4);
+                refused();
+                CHECK(driver->mapBuffer(buffer, 0, 128) == nullptr);
+                refused();
+                CHECK(driver->mapBuffer(buffer, 4, desc.size - 4) == nullptr);
+                refused();
+                CHECK(gpuHolds(driver, buffer, usage, values, 32));
+            }
+
+            // A whole update ends it, then parts may be written again.
+            fill(30000);
+            driver->updateBuffer(buffer, 0, values, desc.size);
+            values[3] = 9;
+            driver->updateBuffer(buffer, 12, &values[3], 4);
+            CHECK(gpuHolds(driver, buffer, usage, values, kCount));
+            driver->endFrame();
+            driver->present();
+
+            // So does a mapping of the whole buffer.
+            driver->beginFrame();
+            driver->replaceBuffer(buffer, values, 16);
+            fill(40000);
+            void* mapped = driver->mapBuffer(buffer, 0, desc.size);
+            CHECK(mapped != nullptr);
+            if (mapped) memcpy(mapped, values, desc.size);
+            driver->unmapBuffer(buffer);
+            values[5] = 11;
+            driver->updateBuffer(buffer, 20, &values[5], 4);
+            // NVIDIA's OpenGL (580.196) loses a partial update that follows a mapping, whether
+            // the buffer was ever replaced or not; storage buffers are written with copies.
+            if (driver->type() != DriverType::OpenGL || usage == BufferUsage::Storage)
+                CHECK(gpuHolds(driver, buffer, usage, values, kCount));
+
+            // Written by the GPU: before the replace, and between it and the whole update.
+            driver->fillBuffer(buffer, 0, 64, 3);
+            fill(50000);
+            driver->replaceBuffer(buffer, values, 96);
+            CHECK(gpuHolds(driver, buffer, usage, values, 24));
+            driver->copyBuffer(before, 0, buffer, 0, 16);
+            driver->fillBuffer(buffer, 0, 16, 4);
+            for (std::uint32_t i = 0; i < 4; ++i) values[i] = 4;
+            CHECK(gpuHolds(driver, buffer, usage, values, 24));
+            fill(60000);
+            driver->replaceBuffer(buffer, values, 96);
+            CHECK(gpuHolds(driver, buffer, usage, values, 24));
+            if (refuses)
+            {
+                driver->updateBuffer(buffer, 0, values, 4);
+                refused();
+            }
+            fill(70000);
+            driver->updateBuffer(buffer, 0, values, desc.size);
+            values[2] = 13;
+            driver->updateBuffer(buffer, 8, &values[2], 4);
+            CHECK(gpuHolds(driver, buffer, usage, values, kCount));
+            // Small writes not sent yet do not land on the new contents.
+            driver->updateBuffer(buffer, 0, expected, 16);
+            fill(80000);
+            driver->replaceBuffer(buffer, values, desc.size);
+            CHECK(gpuHolds(driver, buffer, usage, values, kCount));
+            driver->replaceBuffer(buffer, values, 0);
+            CHECK(messages == 0);
+
+            driver->replaceBuffer(buffer, nullptr, 4);
+            driver->replaceBuffer(buffer, values, desc.size + 4);
+            driver->replaceBuffer(BufferHandle(), values, 4);
+            driver->beginRenderPass(RenderPassDesc());
+            driver->replaceBuffer(buffer, values, 4);
+            driver->endRenderPass();
+            CHECK(messages == 4);
+            messages = 0;
+            CHECK(gpuHolds(driver, buffer, usage, values, kCount));
+            driver->endFrame();
+            driver->present();
+
+            driver->destroy(before);
+            driver->destroy(buffer);
+            driver->destroy(empty);
+        }
+    }
+    CHECK(messages == 0);
+    if (messages) printf("unexpected: %s\n", lastMessage);
+    messages = 0;
+}
+
+// Draws that follow one another in a frame see the contents replaced before each, over enough
+// frames for the versions to be used again.
+void checkReplaceDraws(Driver* driver, PlatformWindow* window, PipelineHandle flat)
+{
+    messages = 0;
+    const float places[] = { -1.0f, -1.0f, 0.0f, -1.0f, 0.0f, 1.0f, -1.0f, 1.0f, 0.0f, -1.0f, 1.0f,
+        -1.0f, 1.0f, 1.0f, 0.0f, 1.0f };
+    const std::uint16_t left[] = { 0, 1, 2, 0, 2, 3 };
+    const std::uint16_t right[] = { 4, 5, 6, 4, 6, 7 };
+    float sides[2][12];
+    for (int side = 0; side < 2; ++side)
+        for (int i = 0; i < 6; ++i)
+            memcpy(&sides[side][i * 2], &places[(side ? right : left)[i] * 2], sizeof(float) * 2);
+    const Params green = { { 0.0f, 1.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f, 0.0f } };
+    const Params red = { { 1.0f, 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f, 0.0f, 0.0f } };
+
+    for (BufferUpdate update: { BufferUpdate::Static, BufferUpdate::Dynamic, BufferUpdate::Stream })
+    {
+        BufferDesc desc;
+        desc.size = sizeof(places);
+        desc.data = places;
+        const BufferHandle corners = driver->createBuffer(desc);
+        desc.data = nullptr;
+        desc.update = update;
+        desc.size = 256;
+        const BufferHandle vertices = driver->createBuffer(desc);
+        desc.usage = BufferUsage::Index;
+        const BufferHandle indices = driver->createBuffer(desc);
+        desc.usage = BufferUsage::Uniform;
+        const BufferHandle params = driver->createBuffer(desc);
+        for (int frame = 0; frame < 12; ++frame)
+        {
+            const Params& first = frame % 2 ? red : green;
+            const Params& second = frame % 2 ? green : red;
+            pump(window);
+            driver->beginFrame();
+            driver->replaceBuffer(vertices, sides[0], sizeof(sides[0]));
+            driver->replaceBuffer(params, &first, sizeof(Params));
+            const auto bind = [&](BufferHandle corners) {
+                driver->bindPipeline(flat);
+                driver->bindUniformBuffer(2, params, 0, sizeof(Params));
+                driver->bindVertexBuffer(0, corners, 0);
+            };
+            driver->beginRenderPass(RenderPassDesc());
+            bind(vertices);
+            driver->draw(6, 0);
+            driver->endRenderPass();
+            driver->replaceBuffer(vertices, sides[1], sizeof(sides[1]));
+            driver->replaceBuffer(params, &second, sizeof(Params));
+            driver->beginRenderPass(keep(RenderPassDesc()));
+            bind(vertices);
+            driver->draw(6, 0);
+            driver->endRenderPass();
+            CHECK(pixelIs(80, 120, frame % 2 ? 255 : 0, frame % 2 ? 0 : 255, 0));
+            CHECK(pixelIs(240, 120, frame % 2 ? 0 : 255, frame % 2 ? 255 : 0, 0));
+
+            driver->replaceBuffer(indices, left, sizeof(left));
+            driver->beginRenderPass(RenderPassDesc());
+            bind(corners);
+            driver->bindIndexBuffer(indices);
+            driver->drawIndexed(6, 0);
+            driver->endRenderPass();
+            driver->replaceBuffer(indices, right, sizeof(right));
+            driver->replaceBuffer(params, &first, sizeof(Params));
+            driver->beginRenderPass(keep(RenderPassDesc()));
+            bind(corners);
+            driver->bindIndexBuffer(indices);
+            driver->drawIndexed(6, 0);
+            driver->endRenderPass();
+            CHECK(pixelIs(80, 120, frame % 2 ? 0 : 255, frame % 2 ? 255 : 0, 0));
+            CHECK(pixelIs(240, 120, frame % 2 ? 255 : 0, frame % 2 ? 0 : 255, 0));
+            driver->endFrame();
+            driver->present();
+        }
+        driver->destroy(params);
+        driver->destroy(indices);
+        driver->destroy(vertices);
+        driver->destroy(corners);
+    }
+    CHECK(messages == 0);
+    if (messages) printf("unexpected: %s\n", lastMessage);
+    messages = 0;
+}
+
 // Readbacks destroyed early or late hand their buffers on to later ones: each still holds what
 // the source held when it was asked for.
 void checkReadbackReuse(Driver* driver)
@@ -4199,6 +4443,8 @@ int main(int argc, char** argv)
         checkProvokingVertex(driver, window);
         checkSmallWrites(driver);
         checkWritesAfterCopies(driver);
+        checkReplaceContents(driver);
+        checkReplaceDraws(driver, window, flat);
         checkReadbackReuse(driver);
         checkDepthTextures(driver, window);
         checkPipelineExtras(driver, window);

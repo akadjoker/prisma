@@ -1759,6 +1759,43 @@ extern "C"
         bufferUpdate(buffer, offset, data, count, 1, "zp_buffer_update_u8");
     }
 
+    static void bufferReplace(unsigned int buffer, const void* data, int count, int elementSize,
+            const char* what)
+    {
+        Driver* d = driver(what);
+        if (d == nullptr || !outsidePass(what))
+        {
+            return;
+        }
+        if (data == nullptr || count < 0)
+        {
+            setError("%s: count %d", what, count);
+            return;
+        }
+        d->replaceBuffer(handle<BufferHandle>(buffer), data,
+                static_cast<uint32_t>(count) * static_cast<uint32_t>(elementSize));
+    }
+
+    void zp_buffer_replace_f32(unsigned int buffer, const float* data, int count)
+    {
+        bufferReplace(buffer, data, count, 4, "zp_buffer_replace_f32");
+    }
+
+    void zp_buffer_replace_i32(unsigned int buffer, const int* data, int count)
+    {
+        bufferReplace(buffer, data, count, 4, "zp_buffer_replace_i32");
+    }
+
+    void zp_buffer_replace_u16(unsigned int buffer, const unsigned short* data, int count)
+    {
+        bufferReplace(buffer, data, count, 2, "zp_buffer_replace_u16");
+    }
+
+    void zp_buffer_replace_u8(unsigned int buffer, const unsigned char* data, int count)
+    {
+        bufferReplace(buffer, data, count, 1, "zp_buffer_replace_u8");
+    }
+
     bool zp_buffer_map(unsigned int buffer, int offset, int size)
     {
         Driver* d = driver("zp_buffer_map");

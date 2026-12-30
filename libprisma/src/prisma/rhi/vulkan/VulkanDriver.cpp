@@ -104,9 +104,12 @@ struct VulkanBuffer
     // In the list of buffers the next shader that writes through addresses may write.
     mutable bool listed = false;
     BufferVersions versions;
+    // Empty while nothing needs the contents: never written, or replaced since.
     ct::Vector<unsigned char> shadow;
     // End of what was ever written: the bytes past it are still the zeros of creation.
     std::uint32_t written = 0;
+    // Set by replaceBuffer: no updates of parts until the whole buffer is written again.
+    bool replaced = false;
     bool mapped = false;
     std::uint32_t mapOffset = 0;
     std::uint32_t mapSize = 0;
@@ -1469,15 +1472,15 @@ public:
         const bool visible = desc.update != BufferUpdate::Static;
         if (!createVersion(buffer, desc.debugName, visible)) return BufferHandle();
         buffer.gpuWritten = !visible;
-        if (visible)
+        if (visible && desc.data)
         {
             buffer.shadow.resize(desc.size);
-            if (desc.data) memcpy(buffer.shadow.data(), desc.data, desc.size);
-            else
-                memset(buffer.shadow.data(), 0, desc.size);
-            memcpy(buffer.versions[0].mapped, buffer.shadow.data(), desc.size);
-            buffer.written = desc.data ? desc.size : 0;
+            memcpy(buffer.shadow.data(), desc.data, desc.size);
+            memcpy(buffer.versions[0].mapped, desc.data, desc.size);
+            buffer.written = desc.size;
         }
+        else if (visible)
+            memset(buffer.versions[0].mapped, 0, desc.size);
         if (desc.data && !visible)
         {
             const VkBuffer staging = stagingBuffer(desc.data, desc.size);
@@ -1622,14 +1625,51 @@ public:
             log("updateBuffer: invalid buffer handle or range, or the buffer is mapped");
             return;
         }
+        if (buffer->replaced)
+        {
+            if (offset != 0 || size != buffer->size)
+            {
+                log("updateBuffer: after replaceBuffer only the whole buffer can be updated");
+                return;
+            }
+            buffer->replaced = false;
+        }
         if (buffer->gpuWritten)
         {
             const VkBuffer staging = stagingBuffer(data, size);
             if (staging) recordBufferWrite(*buffer, offset, size, staging);
             return;
         }
+        ensureShadow(*buffer);
         memcpy(buffer->shadow.data() + offset, data, size);
         commitShadow(*buffer, offset, size);
+    }
+
+    void replaceBuffer(BufferHandle handle, const void* data, std::uint32_t size) override
+    {
+        if (r().passActive_)
+        {
+            log("replaceBuffer: not allowed inside a render pass");
+            return;
+        }
+        VulkanBuffer* buffer = buffers_.get(handleCast<BufferSlot>(handle));
+        if (!buffer || buffer->mapped || !data || size > buffer->size)
+        {
+            log("replaceBuffer: invalid buffer handle or size, or the buffer is mapped");
+            return;
+        }
+        buffer->replaced = true;
+        if (buffer->shadow.size()) buffer->shadow = ct::Vector<unsigned char>();
+        if (size == 0) return;
+        if (buffer->gpuWritten)
+        {
+            const VkBuffer staging = stagingBuffer(data, size);
+            if (staging) recordBufferWrite(*buffer, 0, size, staging);
+            return;
+        }
+        if (size > buffer->written) buffer->written = size;
+        moveToFreeVersion(*buffer);
+        memcpy(buffer->versions[buffer->current].mapped, data, size);
     }
 
     void* mapBuffer(BufferHandle handle, std::uint32_t offset, std::uint32_t size) override
@@ -1642,7 +1682,12 @@ public:
                 "render pass");
             return nullptr;
         }
-        void* pointer = buffer->shadow.data() + offset;
+        if (buffer->replaced && (offset != 0 || size != buffer->size))
+        {
+            log("mapBuffer: after replaceBuffer only the whole buffer can be mapped");
+            return nullptr;
+        }
+        void* pointer = nullptr;
         if (buffer->gpuWritten)
         {
             VulkanBuffer staging;
@@ -1656,6 +1701,12 @@ public:
             buffer->mapStaging = staging.versions[0];
             pointer = buffer->mapStaging.mapped;
         }
+        else
+        {
+            ensureShadow(*buffer);
+            pointer = buffer->shadow.data() + offset;
+        }
+        buffer->replaced = false;
         buffer->mapped = true;
         buffer->mapOffset = offset;
         buffer->mapSize = size;
@@ -1712,12 +1763,30 @@ public:
         stagingUsed(size);
     }
 
+    void ensureShadow(VulkanBuffer& buffer)
+    {
+        if (buffer.shadow.size()) return;
+        buffer.shadow.resize(buffer.size);
+        memset(buffer.shadow.data(), 0, buffer.size);
+    }
+
     // The shadow already holds the new bytes of the range: they reach a version the GPU is not
     // reading, or a fresh one with the whole shadow.
     void commitShadow(VulkanBuffer& buffer, std::uint32_t offset, std::uint32_t size)
     {
-        Recording& rec = r();
         if (offset + size > buffer.written) buffer.written = offset + size;
+        if (moveToFreeVersion(buffer))
+            memcpy(buffer.versions[buffer.current].mapped, buffer.shadow.data(), buffer.written);
+        else
+            memcpy(static_cast<char*>(buffer.versions[buffer.current].mapped) + offset,
+                    buffer.shadow.data() + offset, size);
+    }
+
+    // Before the CPU writes: when commands may read the current version, makes another one
+    // current, whose contents the caller writes. False when the current one stays.
+    bool moveToFreeVersion(VulkanBuffer& buffer)
+    {
+        Recording& rec = r();
         const std::uint32_t previous = buffer.current;
         // Commands may read the address without the driver knowing when.
         if (buffer.addressed) markUsed(buffer.versions[previous].lastUsedFrame, frameNumber_);
@@ -1745,7 +1814,6 @@ public:
             }
             if (next != previous)
             {
-                memcpy(buffer.versions[next].mapped, buffer.shadow.data(), buffer.written);
                 buffer.versions[next].lastUsedFrame = kNeverUsed;
                 buffer.current = next;
                 if (buffer.addressed)
@@ -1757,11 +1825,10 @@ public:
                 rec.indexDirty_ = true;
                 rec.uniformDirty_ = true;
                 rec.storageDirty_ = true;
-                return;
+                return true;
             }
         }
-        memcpy(static_cast<char*>(buffer.versions[buffer.current].mapped) + offset,
-                buffer.shadow.data() + offset, size);
+        return false;
     }
 
     ShaderHandle createShader(const ShaderDesc& desc) override
