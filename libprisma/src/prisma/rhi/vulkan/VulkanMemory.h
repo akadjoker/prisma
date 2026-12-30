@@ -35,8 +35,18 @@ public:
     void init(VkPhysicalDevice physicalDevice, VkDevice device, bool deviceAddress = false);
     void shutdown();
 
+    // Takes a type with every flag of wanted and of preferred; when there is none, one with every
+    // flag of wanted (device local is given up last).
     bool allocate(const VkMemoryRequirements& requirements, VkMemoryPropertyFlags wanted,
-            VulkanMemoryKind kind, VulkanAllocation* allocation);
+            VulkanMemoryKind kind, VulkanAllocation* allocation,
+            VkMemoryPropertyFlags preferred = 0);
+    // Memory the CPU reads back: cached, coherent when such a type exists. As VMA's
+    // HOST_ACCESS_RANDOM, which Wicked Engine uses for Usage::READBACK: without cached memory every
+    // CPU read of a write-combined type goes to the device. Falls back to coherent memory.
+    bool allocateReadback(const VkMemoryRequirements& requirements, VulkanMemoryKind kind,
+            VulkanAllocation* allocation);
+    // Before the CPU reads memory the device wrote; nothing to do for a coherent type.
+    void invalidate(const VulkanAllocation& allocation) const;
     void free(const VulkanAllocation& allocation);
 
     // Bytes of device memory this allocator holds in a heap.
@@ -84,6 +94,7 @@ private:
     std::uint32_t nextId_ = 1;
     bool deviceAddress_ = false;
     mutable ct::Atomic<std::uint64_t> heapBytes_[VK_MAX_MEMORY_HEAPS];
+    VkDeviceSize atom_ = 1;
 };
 
 } // namespace prisma
