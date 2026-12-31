@@ -5192,8 +5192,12 @@ private:
         const VkMemoryPropertyFlags wanted =
                 visible ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
                         : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-        if (!memory_.allocate(requirements, wanted, VulkanMemoryKind::Buffer,
-                    &version.allocation) ||
+        // Only read by the processor: without its cache every read goes over the bus.
+        const bool cached = visible && buffer.vkUsage == VK_BUFFER_USAGE_TRANSFER_DST_BIT &&
+                            memory_.allocate(requirements, wanted | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                                    VulkanMemoryKind::Buffer, &version.allocation);
+        if ((!cached && !memory_.allocate(requirements, wanted, VulkanMemoryKind::Buffer,
+                                &version.allocation)) ||
                 vkBindBufferMemory(device_, version.buffer, version.allocation.memory,
                         version.allocation.offset) != VK_SUCCESS)
         {
