@@ -6829,6 +6829,7 @@ private:
                 timestampMask_ = families[family].timestampValidBits >= 64
                                          ? ~0ull
                                          : (1ull << families[family].timestampValidBits) - 1;
+                snprintf(caps_.deviceName, sizeof(caps_.deviceName), "%s", properties.deviceName);
                 caps_.versionMajor = VK_API_VERSION_MAJOR(properties.apiVersion);
                 caps_.versionMinor = VK_API_VERSION_MINOR(properties.apiVersion);
                 caps_.maxTextureSize = properties.limits.maxImageDimension2D;

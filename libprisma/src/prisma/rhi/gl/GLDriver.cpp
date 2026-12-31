@@ -869,6 +869,9 @@ public:
 #else
         caps_.compute = true;
 #endif
+        if (const GLubyte* renderer = glGetString(GL_RENDERER))
+            snprintf(caps_.deviceName, sizeof(caps_.deviceName), "%s",
+                    reinterpret_cast<const char*>(renderer));
         caps_.versionMajor = static_cast<std::uint32_t>(major);
         caps_.versionMinor = static_cast<std::uint32_t>(minor);
 #ifdef __EMSCRIPTEN__

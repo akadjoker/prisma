@@ -94,6 +94,8 @@ struct Caps
     // storage buffers and storage textures one compute shader can use together
     std::uint32_t maxComputeOutputResources = 0;
     float maxAnisotropy = 1.0f;
+    // The name the device gives itself: GL_RENDERER, or the Vulkan deviceName.
+    char deviceName[256] = {};
 };
 
 } // namespace prisma
