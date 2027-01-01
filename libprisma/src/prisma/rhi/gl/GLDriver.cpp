@@ -841,6 +841,11 @@ public:
         }
 #endif
         programBinaries_ = caps_.pipelineCache && (blobs_.retrieve || blobs_.insert);
+        for (const GLenum name: { GL_VENDOR, GL_RENDERER, GL_VERSION })
+        {
+            const char* text = reinterpret_cast<const char*>(glGetString(name));
+            if (text) driverHash_.add(text, strlen(text) + 1);
+        }
         if (debug_)
         {
             glEnable(GL_DEBUG_OUTPUT);
@@ -3840,9 +3845,9 @@ private:
         hash[1] = content.second;
     }
 
-    static GLBlobKey blobKey(const GLProgramKey& key)
+    GLBlobKey blobKey(const GLProgramKey& key) const
     {
-        GLContentHash content;
+        GLContentHash content = driverHash_;
         content.add(key.bytes.data(), key.bytes.size());
         GLBlobKey blob;
         blob.hash[0] = content.first;
@@ -4941,6 +4946,7 @@ private:
     bool webProfile_;
     BlobCache blobs_;
     bool programBinaries_ = false;
+    GLContentHash driverHash_;
     ct::Vector<unsigned char> blobBuffer_;
     ct::Vector<unsigned char> uploadScratch_;
     GLuint emptyFragment_ = 0;
