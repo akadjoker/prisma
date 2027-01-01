@@ -194,6 +194,9 @@ struct VulkanGraphicsState
 struct VulkanPendingPipeline
 {
     VulkanGraphicsState state;
+    bool compute = false;
+    VkComputePipelineCreateInfo computeInfo = {};
+    VulkanSpecialization computeConstants;
     ct::Vector<char> name;
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkResult result = VK_NOT_READY;
@@ -1499,6 +1502,21 @@ public:
 
     PipelineHandle createComputePipeline(const ComputePipelineDesc& desc) override
     {
+        return makeCompute(desc, nullptr);
+    }
+
+    PipelineHandle createComputePipelineDeferred(const ComputePipelineDesc& desc) override
+    {
+        if (!ct::Thread::kAvailable) return createComputePipeline(desc);
+        VulkanPendingPipeline* pending = new VulkanPendingPipeline();
+        pending->compute = true;
+        const PipelineHandle handle = makeCompute(desc, pending);
+        if (!handle.valid()) delete pending;
+        return handle;
+    }
+
+    PipelineHandle makeCompute(const ComputePipelineDesc& desc, VulkanPendingPipeline* pending)
+    {
         const VulkanShader* shader = shaders_.get(handleCast<ShaderSlot>(desc.shader));
         bool valid = shader && shader->stage == ShaderStage::Compute &&
                      desc.uniformBlockCount <= ComputePipelineDesc::kMaxUniformBlocks &&
@@ -1592,17 +1610,37 @@ public:
             info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
             info.stage.module = shader->module;
             info.stage.pName = "main";
-            VulkanSpecialization specialization;
+            VulkanSpecialization local;
+            VulkanSpecialization& specialization = pending ? pending->computeConstants : local;
             info.stage.pSpecializationInfo = specialization.fill(desc.specializationConstants,
                     desc.specializationConstantCount, &shader, 1);
             info.layout = pipeline.layout;
-            created = vkCreateComputePipelines(device_, pipelineCache_, 1, &info, nullptr,
-                              &pipeline.pipeline) == VK_SUCCESS;
+            if (pending) pending->computeInfo = info;
+            else
+                created = vkCreateComputePipelines(device_, pipelineCache_, 1, &info, nullptr,
+                                  &pipeline.pipeline) == VK_SUCCESS;
         }
         if (!created)
         {
             log("createComputePipeline: could not create the pipeline or its layouts");
             return PipelineHandle();
+        }
+        if (pending)
+        {
+            if (desc.debugName)
+            {
+                pending->name.resize(strlen(desc.debugName) + 1);
+                memcpy(pending->name.data(), desc.debugName, pending->name.size());
+            }
+            pipeline.pending = pending;
+            const PipelineHandle handle = handleCast<PipelineHandle>(pipelines_.insert(pipeline));
+            startPipelineThreads();
+            pipelineThreads_->submit([this, pending] {
+                pending->result = vkCreateComputePipelines(device_, pipelineCache_, 1,
+                        &pending->computeInfo, nullptr, &pending->pipeline);
+                pending->done.store(true);
+            });
+            return handle;
         }
         setName(VK_OBJECT_TYPE_PIPELINE, (std::uint64_t) pipeline.pipeline, desc.debugName);
         ++pipelinesCreated_;
@@ -2073,6 +2111,14 @@ public:
         delete pending;
     }
 
+    void startPipelineThreads()
+    {
+        if (pipelineThreads_) return;
+        const unsigned cores = ct::Thread::hardware_concurrency();
+        pipelineThreads_ =
+                new ct::ThreadPool(cores > 2 * kPipelineThreads ? kPipelineThreads : 2);
+    }
+
     void waitForPending()
     {
         if (!pipelineThreads_) return;
@@ -2486,12 +2532,7 @@ public:
                 memcpy(pending->name.data(), desc.debugName, pending->name.size());
             }
             pipeline.pending = pending;
-            if (!pipelineThreads_)
-            {
-                const unsigned cores = ct::Thread::hardware_concurrency();
-                pipelineThreads_ =
-                        new ct::ThreadPool(cores > 2 * kPipelineThreads ? kPipelineThreads : 2);
-            }
+            startPipelineThreads();
             const std::uint64_t key = shaderKey(desc);
             if (!joinGroup(key, pending))
                 pipelineThreads_->submit([this, key, pending] { buildGroup(key, pending); });

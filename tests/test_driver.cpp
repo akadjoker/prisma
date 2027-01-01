@@ -408,7 +408,10 @@ void checkBlobCache(DriverDesc desc, PlatformWindow* window)
             computeDesc.storageBufferCount = 1;
             computeDesc.storageBuffers[0].name = "Results";
             computeDesc.storageBuffers[0].slot = 0;
-            compute = driver->createComputePipeline(computeDesc);
+            compute = driver->createComputePipelineDeferred(computeDesc);
+            PipelineStatus status = driver->pipelineStatus(compute);
+            while (status == PipelineStatus::Pending) status = driver->pipelineStatus(compute);
+            CHECK(status == PipelineStatus::Ready);
             BufferDesc resultsDesc;
             resultsDesc.usage = BufferUsage::Storage;
             resultsDesc.size = sizeof(std::uint32_t) * 4;
@@ -4169,7 +4172,17 @@ int main(int argc, char** argv)
         messages = 0;
         ShaderDesc broken;
         broken.source = "this is not a shader";
-        CHECK(!driver->createShader(broken).valid());
+        broken.debugName = "broken shader";
+        const ShaderHandle refused = driver->createShader(broken);
+        // A driver that compiles in the background only tells when a pipeline is linked.
+        if (refused.valid())
+        {
+            PipelineDesc brokenPipeline;
+            brokenPipeline.vertexShader = refused;
+            brokenPipeline.debugName = "broken pipeline";
+            CHECK(!driver->createPipeline(brokenPipeline).valid());
+            driver->destroy(refused);
+        }
         CHECK(messages >= 1);
 
         BufferDesc bufferDesc;

@@ -62,6 +62,7 @@ struct GLBinding
 
 struct GLShader
 {
+    char name[64] = {};
     GLuint id = 0;
     GLuint innerId = 0;
     ShaderStage stage = ShaderStage::Vertex;
@@ -441,6 +442,8 @@ struct GLPendingLink
     };
 
     PipelineDesc desc;
+    ComputePipelineDesc compute;
+    bool isCompute = false;
     GLuint program = 0;
     std::atomic<std::uint32_t> state{ kRunning };
     bool byDriver = false; // compiled and linked by the driver's own threads
@@ -472,6 +475,38 @@ struct GLPendingLink
         for (std::uint32_t i = 0; i < desc.textureCount; ++i) keep(desc.textures[i].name);
         for (std::uint32_t i = 0; i < desc.storageBufferCount; ++i)
             keep(desc.storageBuffers[i].name);
+    }
+
+    void keepNames(const ComputePipelineDesc& source)
+    {
+        compute = source;
+        isCompute = true;
+        std::size_t total = compute.debugName ? strlen(compute.debugName) + 1 : 0;
+        for (std::uint32_t i = 0; i < compute.uniformBlockCount; ++i)
+            total += strlen(compute.uniformBlocks[i].name) + 1;
+        for (std::uint32_t i = 0; i < compute.textureCount; ++i)
+            total += strlen(compute.textures[i].name) + 1;
+        for (std::uint32_t i = 0; i < compute.storageBufferCount; ++i)
+            total += strlen(compute.storageBuffers[i].name) + 1;
+        for (std::uint32_t i = 0; i < compute.storageTextureCount; ++i)
+            total += strlen(compute.storageTextures[i].name) + 1;
+        names.resize(total);
+        std::size_t used = 0;
+        const auto keep = [&](const char*& name) {
+            if (!name) return;
+            const std::size_t length = strlen(name) + 1;
+            memcpy(names.data() + used, name, length);
+            name = names.data() + used;
+            used += length;
+        };
+        keep(compute.debugName);
+        for (std::uint32_t i = 0; i < compute.uniformBlockCount; ++i)
+            keep(compute.uniformBlocks[i].name);
+        for (std::uint32_t i = 0; i < compute.textureCount; ++i) keep(compute.textures[i].name);
+        for (std::uint32_t i = 0; i < compute.storageBufferCount; ++i)
+            keep(compute.storageBuffers[i].name);
+        for (std::uint32_t i = 0; i < compute.storageTextureCount; ++i)
+            keep(compute.storageTextures[i].name);
     }
 
     bool done() const
@@ -1193,7 +1228,7 @@ public:
         return handleCast<BufferHandle>(buffers_.insert(buffer));
     }
 
-    PipelineHandle createComputePipeline(const ComputePipelineDesc& desc) override
+    bool beginCompute(const ComputePipelineDesc& desc, GLPipeline& pipeline)
     {
         const GLShader* shader = shaders_.get(handleCast<ShaderSlot>(desc.shader));
         if (!caps_.compute || !shader || shader->stage != ShaderStage::Compute ||
@@ -1210,10 +1245,9 @@ public:
         {
             log("createComputePipeline: compute not supported, invalid shader, too many bindings "
                 "or specialization constants, or a binding without a name");
-            return PipelineHandle();
+            return false;
         }
 
-        GLPipeline pipeline;
         pipeline.compute = true;
         const GLBlobKey key = programBinaries_ ? blobKey(computeKey(desc, *shader)) : GLBlobKey();
         if (programBinaries_ && blobs_.retrieve) pipeline.program = loadProgram(key);
@@ -1222,26 +1256,38 @@ public:
         {
             const GLuint id = specializeShader(*shader, false, desc.specializationConstants,
                     desc.specializationConstantCount, desc.debugName);
-            if (!id) return PipelineHandle();
+            if (!id) return false;
             pipeline.program = glCreateProgram();
             retrievable(pipeline.program);
             glAttachShader(pipeline.program, id);
-            glLinkProgram(pipeline.program);
-            glDetachShader(pipeline.program, id);
             if (id != shader->id) glDeleteShader(id);
+        }
+        return true;
+    }
+
+    bool finishCompute(const ComputePipelineDesc& desc, GLPipeline& pipeline)
+    {
+        const GLShader* shader = shaders_.get(handleCast<ShaderSlot>(desc.shader));
+        if (!shader)
+        {
+            log("createComputePipeline: the shader was destroyed before the pipeline was linked");
+            glDeleteProgram(pipeline.program);
+            return false;
         }
         GLint linked = GL_FALSE;
         glGetProgramiv(pipeline.program, GL_LINK_STATUS, &linked);
+        if (!pipeline.binary) detachShaders(pipeline.program, !linked);
         if (!linked)
         {
+            reportShader(*shader, desc.debugName);
             char message[1024];
             glGetProgramInfoLog(pipeline.program, sizeof(message), nullptr, message);
             log(message);
             glDeleteProgram(pipeline.program);
-            return PipelineHandle();
+            return false;
         }
         if (!pipeline.binary && programBinaries_ && blobs_.insert)
-            storeProgram(key, pipeline.program);
+            storeProgram(blobKey(computeKey(desc, *shader)), pipeline.program);
         label(GL_PROGRAM, pipeline.program, desc.debugName);
 
         for (std::uint32_t i = 0; i < desc.uniformBlockCount; ++i)
@@ -1276,8 +1322,36 @@ public:
         {
             state_.programDeleted(pipeline.program);
             glDeleteProgram(pipeline.program);
-            return PipelineHandle();
+            return false;
         }
+        return true;
+    }
+
+    PipelineHandle createComputePipeline(const ComputePipelineDesc& desc) override
+    {
+        GLPipeline pipeline;
+        if (!beginCompute(desc, pipeline)) return PipelineHandle();
+        if (!pipeline.binary) glLinkProgram(pipeline.program);
+        if (!finishCompute(desc, pipeline)) return PipelineHandle();
+        return handleCast<PipelineHandle>(pipelines_.insert(pipeline));
+    }
+
+    PipelineHandle createComputePipelineDeferred(const ComputePipelineDesc& desc) override
+    {
+        if (!compilesInBackground()) return createComputePipeline(desc);
+        GLPipeline pipeline;
+        if (!beginCompute(desc, pipeline)) return PipelineHandle();
+        if (pipeline.binary)
+        {
+            if (!finishCompute(desc, pipeline)) return PipelineHandle();
+            return handleCast<PipelineHandle>(pipelines_.insert(pipeline));
+        }
+        GLPendingLink* link = new GLPendingLink();
+        link->keepNames(desc);
+        link->program = pipeline.program;
+        link->byDriver = true;
+        glLinkProgram(pipeline.program);
+        pipeline.pending = link;
         return handleCast<PipelineHandle>(pipelines_.insert(pipeline));
     }
 
@@ -1455,15 +1529,17 @@ public:
         }
         GLShader shader;
         shader.stage = desc.stage;
+        snprintf(shader.name, sizeof shader.name, "%s", desc.debugName ? desc.debugName : "");
+        const bool wait = !compilesInBackground();
         hashText(desc.source, shader.textHash);
         if (desc.innerSource) hashText(desc.innerSource, shader.textHash + 2);
         const GLenum type = toGLShaderType(desc.stage);
-        shader.id = compileShader(type, desc.source, desc.debugName);
+        shader.id = compileShader(type, desc.source, desc.debugName, wait);
         if (!shader.id) return ShaderHandle();
         if (desc.innerSource &&
                 (desc.stage == ShaderStage::Vertex || desc.stage == ShaderStage::TessEval))
         {
-            shader.innerId = compileShader(type, desc.innerSource, desc.debugName);
+            shader.innerId = compileShader(type, desc.innerSource, desc.debugName, wait);
             if (!shader.innerId)
             {
                 glDeleteShader(shader.id);
@@ -2158,6 +2234,8 @@ public:
         if (!shared) detachShaders(pipeline.program, !linked);
         if (!linked)
         {
+            for (const GLShader* stage: { vertex, fragment, geometry, control, evaluation })
+                if (stage) reportShader(*stage, desc.debugName);
             char message[1024];
             glGetProgramInfoLog(pipeline.program, sizeof(message), nullptr, message);
             log(message);
@@ -2500,6 +2578,14 @@ public:
         if (!link) return PipelineStatus::Ready;
         if (!link->done()) return PipelineStatus::Pending;
         pipeline->pending = nullptr;
+        if (link->isCompute)
+        {
+            const bool made = finishCompute(link->compute, *pipeline);
+            delete link;
+            if (made) return PipelineStatus::Ready;
+            pipeline->program = 0;
+            return PipelineStatus::Failed;
+        }
         if (link->byDriver) finishLink(link->desc, pipeline->program);
         const bool finished = finishPipeline(link->desc, *pipeline, link->byDriver);
         if (finished && !link->byDriver) keepProgram(programKey(link->desc), pipeline->program);
@@ -3971,9 +4057,28 @@ private:
         memcpy(text.data(), source, length);
     }
 
-    GLuint compileShader(GLenum type, const char* source, const char* name)
+    GLuint compileShader(GLenum type, const char* source, const char* name, bool wait = true)
     {
-        return compileShader(type, 1, &source, nullptr, name);
+        return compileShader(type, 1, &source, nullptr, name, wait);
+    }
+
+    // Asks only when a link failed: the answer waits for the compile.
+    void reportShader(const GLShader& shader, const char* pipeline)
+    {
+        for (const GLuint id: { shader.id, shader.innerId })
+        {
+            if (!id) continue;
+            GLint compiled = GL_FALSE;
+            glGetShaderiv(id, GL_COMPILE_STATUS, &compiled);
+            if (compiled) continue;
+            char message[1200];
+            int used = snprintf(message, sizeof message, "shader '%s' of pipeline '%s': ",
+                    shader.name, pipeline ? pipeline : "");
+            if (used < 0 || used > 200) used = 200;
+            glGetShaderInfoLog(id, static_cast<GLsizei>(sizeof message) - used, nullptr,
+                    message + used);
+            log(message);
+        }
     }
 
     // The shader compiled again with the pipeline's values for its constant_id constants, defined

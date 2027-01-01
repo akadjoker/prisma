@@ -28,6 +28,11 @@ public:
         return handle.valid() ? PipelineStatus::Ready : PipelineStatus::Failed;
     }
     virtual PipelineHandle createComputePipeline(const ComputePipelineDesc& desc) = 0;
+    // The compute form of createPipelineDeferred.
+    virtual PipelineHandle createComputePipelineDeferred(const ComputePipelineDesc& desc)
+    {
+        return createComputePipeline(desc);
+    }
     virtual TextureHandle createTexture(const TextureDesc& desc) = 0;
     // Another texture over the same contents, read and written as format, one of the source's
     // TextureDesc::viewFormats (Caps::textureViews). It has the source's type, size, mips, layers
